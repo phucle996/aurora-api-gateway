@@ -52,6 +52,12 @@ typedef struct {
   ngx_flag_t  need_body_filter;
   ngx_flag_t  headers_delayed;
   ngx_flag_t  body_done;
+  ngx_flag_t  capture_body_prefix;
+  ngx_flag_t  capture_body_sha256;
+  ngx_flag_t  has_body_sha256;
+  ngx_flag_t  sha256_aborted;
+  ngx_flag_t  body_read_done;
+  ngx_flag_t  body_wait_pending;
 
   uint32_t    plan_id;
   uint64_t    generation;
@@ -63,6 +69,14 @@ typedef struct {
   uint64_t    conn_token;
   void       *cache_pin_ptr;
 
+  uint8_t    *body_prefix;
+  size_t      body_prefix_len;
+  size_t      body_prefix_cap;
+  uint64_t    max_sha256_bytes;
+  uint64_t    sha256_bytes_seen;
+  AuroraSha256Ctx sha256_ctx;
+  uint8_t     body_sha256[32];
+
   ngx_str_t   upstream_target;
   ngx_chain_t *buffered_head;
   ngx_chain_t *buffered_tail;
@@ -71,9 +85,10 @@ typedef struct {
   ngx_msec_t  start_msec;
 } ngx_http_gateway_ctx_t;
 
-extern ngx_module_t                  ngx_http_gateway_module;
+extern ngx_module_t                    ngx_http_gateway_module;
 extern ngx_http_output_header_filter_pt ngx_http_next_header_filter;
 extern ngx_http_output_body_filter_pt   ngx_http_next_body_filter;
+extern ngx_http_request_body_filter_pt  ngx_http_next_request_body_filter;
 
 /* Bridge primitives shared across phase translation units (bridge.c) */
 void                   *ngx_http_gateway_pool_alloc(void *alloc_ctx, size_t len);
@@ -87,8 +102,9 @@ void                    ngx_http_gateway_apply_header_mutations(ngx_pool_t *pool
                                                                  const AuroraHeader *hdrs,
                                                                  uint32_t count);
 
-/* Phase 1: Ingress access checks & dynamic upstream variable (phase_ingress.c) */
+/* Phase 1: Ingress access checks, optional body prefix filter, & upstream variable (phase_ingress.c) */
 ngx_int_t ngx_http_gateway_ingress_handler(ngx_http_request_t *r);
+ngx_int_t ngx_http_gateway_request_body_filter(ngx_http_request_t *r, ngx_chain_t *in);
 ngx_int_t ngx_http_gateway_variable_upstream(ngx_http_request_t *r,
                                              ngx_http_variable_value_t *v,
                                              uintptr_t data);

@@ -318,6 +318,47 @@ pub fn compute_sha256(payload: &[u8]) -> [u8; 32] {
     out
 }
 
+/// Fixed 256-byte C-compatible POD storage wrapping `ring::digest::Context` for streaming SHA-256.
+#[repr(C, align(8))]
+pub struct StreamingSha256Storage {
+    pub words: [u64; 32],
+}
+
+const _: () = assert!(!std::mem::needs_drop::<digest::Context>());
+const _: () = assert!(std::mem::size_of::<digest::Context>() <= std::mem::size_of::<StreamingSha256Storage>());
+const _: () = assert!(std::mem::align_of::<digest::Context>() <= std::mem::align_of::<StreamingSha256Storage>());
+
+/// Initializes a streaming SHA-256 context directly in caller-owned POD memory (0 heap alloc).
+#[inline]
+pub unsafe fn streaming_sha256_init(storage: *mut StreamingSha256Storage) {
+    // SAFETY: Caller passes aligned non-null storage of >= size_of::<digest::Context>().
+    unsafe {
+        storage.cast::<digest::Context>().write(digest::Context::new(&digest::SHA256));
+    }
+}
+
+/// Feeds an incremental chunk into a previously initialized `StreamingSha256Storage`.
+#[inline]
+pub unsafe fn streaming_sha256_update(storage: *mut StreamingSha256Storage, data: &[u8]) {
+    if data.is_empty() {
+        return;
+    }
+    // SAFETY: Caller initialized `storage` via `streaming_sha256_init` and has not finished it yet.
+    let ctx = unsafe { &mut *storage.cast::<digest::Context>() };
+    ctx.update(data);
+}
+
+/// Finalizes a `StreamingSha256Storage` into a 32-byte digest.
+#[inline]
+pub unsafe fn streaming_sha256_finish(storage: *mut StreamingSha256Storage) -> [u8; 32] {
+    // SAFETY: Caller moves initialized context out once (`digest::Context` has no Drop glue).
+    let ctx = unsafe { storage.cast::<digest::Context>().read() };
+    let d = ctx.finish();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(d.as_ref());
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

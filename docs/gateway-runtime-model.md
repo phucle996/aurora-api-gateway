@@ -1,6 +1,6 @@
 # Gateway runtime model
 
-This document describes implemented ownership boundaries. The authoritative phase ordering and supported hooks are in [the NGINX pipeline](../adapters/nginx/src/pipeline.c) and [adapter extension sources](../adapters/nginx/src/extensions).
+This document describes implemented ownership boundaries. The authoritative phase ordering and supported hooks are in [the NGINX module dispatcher](../adapters/nginx/src/module.c) and [phase handlers](../adapters/nginx/src/).
 
 ## Request path
 

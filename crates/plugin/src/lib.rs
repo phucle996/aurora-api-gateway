@@ -25,8 +25,9 @@ pub use background::{BackgroundPlane, BackgroundPlugin};
 pub use bundle::{
     BUNDLE_SCHEMA_VERSION, BUNDLE_SHM_WIRE_MAGIC, CompiledBundlePayload, CompiledBundleSnapshot,
     CompiledGatewaySpace, CompiledRoutePlan, DEFAULT_MAX_COMPRESS_BODY_BYTES, EGRESS_FLAG_BODY,
-    EGRESS_FLAG_HEAD, MAX_INLINE_PLUGINS_PER_ROUTE, RoutePlanConfig, compile_bundle,
-    compile_bundle_from_shm, pack_compiled_bundle_shm, pack_snapshot_to_shm,
+    EGRESS_FLAG_HEAD, INGRESS_FLAG_BODY, INGRESS_FLAG_BODY_SHA256, MAX_INLINE_PLUGINS_PER_ROUTE,
+    RoutePlanConfig, compile_bundle, compile_bundle_from_shm, pack_compiled_bundle_shm,
+    pack_snapshot_to_shm,
 };
 pub use capability::{AccessLevel, Direction, PluginCapability, SupportedProtocols};
 pub use config::{OutboundTlsConfig, PluginConfig};

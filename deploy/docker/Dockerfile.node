@@ -86,8 +86,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     jq \
     gettext-base \
     && useradd -r -s /bin/false nginx \
-    && mkdir -p /var/log/nginx /var/cache/nginx /run/aurora /var/lib/aurora /etc/nginx /opt/aurora-dependencies /opt/nginx/usr/sbin /opt/modules \
+    && mkdir -p /var/log/nginx /var/cache/nginx /run/aurora /var/lib/aurora /var/lib/aurora-policy /var/lib/aurora-routing /etc/aurora /etc/nginx /opt/aurora-dependencies /opt/nginx/usr/sbin /opt/modules \
     && rm -rf /var/lib/apt/lists/*
+
+ENV WORKER_MODE=control-plane \
+    LOCAL_SPEC_FILE=/etc/aurora/dataplane.json
 
 COPY --from=gateway-builder /opt/bin/aurora-gateway /usr/local/bin/aurora-gateway
 COPY --from=rust-builder /app/target/release/aurora-control-worker /usr/local/bin/aurora-control-worker

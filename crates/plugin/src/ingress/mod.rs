@@ -130,6 +130,11 @@ pub trait PreUpstreamPlugin: Send + Sync {
     fn task_weight(&self) -> u8;
 
     #[inline]
+    fn body_hash_limit(&self) -> u64 {
+        0
+    }
+
+    #[inline]
     fn etp_id(&self) -> Option<&str> {
         None
     }
@@ -174,6 +179,22 @@ impl IngressPlugin {
             Self::Guard(p) => p.capability(),
             Self::Request(p) => p.capability(),
         }
+    }
+
+    /// Maximum payload size (in bytes) eligible for streaming SHA-256 verification on this plugin.
+    #[inline]
+    pub fn body_hash_limit(&self) -> u64 {
+        match self {
+            Self::Guard(_) => 0,
+            Self::Request(p) => p.body_hash_limit(),
+        }
+    }
+
+    /// Returns `true` if this plugin inspects raw request body bytes (32 KB prefix) rather than
+    /// delegating body hashing solely to streaming SHA-256.
+    #[inline]
+    pub fn needs_body_prefix(&self) -> bool {
+        !self.capability().is_payload_passthrough() && self.body_hash_limit() == 0
     }
 
     #[inline]

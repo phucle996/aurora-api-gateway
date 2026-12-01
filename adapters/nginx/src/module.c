@@ -19,6 +19,7 @@
 
 ngx_http_output_header_filter_pt ngx_http_next_header_filter;
 ngx_http_output_body_filter_pt   ngx_http_next_body_filter;
+ngx_http_request_body_filter_pt  ngx_http_next_request_body_filter;
 
 static ngx_event_t sync_timer;
 static ngx_str_t   gateway_upstream_var_name = ngx_string("gateway_upstream");
@@ -129,6 +130,9 @@ static ngx_int_t ngx_http_gateway_postconfiguration(ngx_conf_t *cf) {
 
   ngx_http_next_body_filter = ngx_http_top_body_filter;
   ngx_http_top_body_filter  = ngx_http_gateway_body_filter;
+
+  ngx_http_next_request_body_filter = ngx_http_top_request_body_filter;
+  ngx_http_top_request_body_filter  = ngx_http_gateway_request_body_filter;
 
   /* Registering an explicit LOG_PHASE handler avoids hijacking ngx_http_log_module access logs. */
   h = ngx_array_push(&cmcf->phases[NGX_HTTP_LOG_PHASE].handlers);

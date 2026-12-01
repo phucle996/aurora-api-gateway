@@ -7,11 +7,14 @@
 #include <unistd.h>
 
 _Static_assert(sizeof(AuroraHeader) == 40, "AuroraHeader ABI mismatch");
-_Static_assert(sizeof(AuroraIngressInput) == 152, "AuroraIngressInput ABI mismatch");
+_Static_assert(sizeof(AuroraSha256Ctx) == 256, "AuroraSha256Ctx ABI mismatch");
+_Static_assert(sizeof(AuroraIngressInput) == 176, "AuroraIngressInput ABI mismatch");
 _Static_assert(sizeof(AuroraIngressOutcome) == 2720, "AuroraIngressOutcome ABI mismatch");
 _Static_assert(sizeof(AuroraEgressInput) == 264, "AuroraEgressInput ABI mismatch");
 _Static_assert(sizeof(AuroraEgressOutcome) == 2616, "AuroraEgressOutcome ABI mismatch");
 _Static_assert(sizeof(AuroraLogInput) == 120, "AuroraLogInput ABI mismatch");
+_Static_assert(offsetof(AuroraIngressInput, req_body) == 152, "ingress req_body offset mismatch");
+_Static_assert(offsetof(AuroraIngressInput, req_body_sha256) == 168, "ingress req_body_sha256 offset mismatch");
 _Static_assert(offsetof(AuroraIngressOutcome, request_id) == 72, "request_id offset mismatch");
 _Static_assert(offsetof(AuroraIngressOutcome, ingress_time_nanos) == 80, "ingress_time_nanos offset mismatch");
 _Static_assert(offsetof(AuroraIngressOutcome, headers) == 160, "ingress headers offset mismatch");

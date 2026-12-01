@@ -105,6 +105,84 @@ static ngx_int_t send_ingress_response(ngx_http_request_t *r,
   return NGX_DONE;
 }
 
+static void aurora_ingress_body_handler(ngx_http_request_t *r) {
+  ngx_http_gateway_ctx_t *ctx = ngx_http_get_module_ctx(r, ngx_http_gateway_module);
+  if (ctx == NULL) {
+    return;
+  }
+  if (ctx->capture_body_sha256 && !ctx->sha256_aborted) {
+    aurora_sha256_finish(&ctx->sha256_ctx, ctx->body_sha256);
+    ctx->has_body_sha256 = 1;
+  }
+  ctx->capture_body_prefix = 0;
+  ctx->capture_body_sha256 = 0;
+  ctx->body_read_done      = 1;
+  ctx->body_wait_pending   = 0;
+  r->preserve_body         = 1;
+  r->write_event_handler   = ngx_http_core_run_phases;
+  ngx_http_core_run_phases(r);
+}
+
+ngx_int_t ngx_http_gateway_request_body_filter(ngx_http_request_t *r, ngx_chain_t *in) {
+  ngx_http_gateway_ctx_t *ctx = ngx_http_get_module_ctx(r, ngx_http_gateway_module);
+  if (ctx == NULL || (!ctx->capture_body_prefix && !ctx->capture_body_sha256)) {
+    return ngx_http_next_request_body_filter(r, in);
+  }
+
+  for (ngx_chain_t *cl = in; cl != NULL; cl = cl->next) {
+    if (cl->buf == NULL || !ngx_buf_in_memory(cl->buf)) {
+      continue;
+    }
+    size_t chunk_len = (size_t)(cl->buf->last - cl->buf->pos);
+    if (chunk_len == 0) {
+      continue;
+    }
+
+    if (ctx->capture_body_prefix && ctx->body_prefix_len < AURORA_INGRESS_MAX_BODY_BYTES) {
+      if (ctx->body_prefix == NULL) {
+        size_t cap = AURORA_INGRESS_MAX_BODY_BYTES;
+        if (!r->headers_in.chunked && r->headers_in.content_length_n > 0
+            && (size_t)r->headers_in.content_length_n < cap) {
+          cap = (size_t)r->headers_in.content_length_n;
+        }
+        ctx->body_prefix = ngx_pnalloc(r->pool, cap);
+        if (ctx->body_prefix == NULL) {
+          ctx->capture_body_prefix = 0;
+        } else {
+          ctx->body_prefix_cap = cap;
+        }
+      }
+      if (ctx->body_prefix != NULL) {
+        size_t remain = ctx->body_prefix_cap - ctx->body_prefix_len;
+        size_t take   = (chunk_len < remain) ? chunk_len : remain;
+        if (take > 0) {
+          ngx_memcpy(ctx->body_prefix + ctx->body_prefix_len, cl->buf->pos, take);
+          ctx->body_prefix_len += take;
+        }
+        if (ctx->body_prefix_len >= ctx->body_prefix_cap) {
+          ctx->capture_body_prefix = 0;
+        }
+      }
+    }
+
+    if (ctx->capture_body_sha256 && !ctx->sha256_aborted) {
+      if ((uint64_t)chunk_len > ctx->max_sha256_bytes - ctx->sha256_bytes_seen) {
+        ctx->sha256_aborted      = 1;
+        ctx->capture_body_sha256 = 0;
+      } else {
+        aurora_sha256_update(&ctx->sha256_ctx, cl->buf->pos, chunk_len);
+        ctx->sha256_bytes_seen += (uint64_t)chunk_len;
+      }
+    }
+
+    if (!ctx->capture_body_prefix && !ctx->capture_body_sha256) {
+      break;
+    }
+  }
+
+  return ngx_http_next_request_body_filter(r, in);
+}
+
 /* Isolated noinline frame avoids 5.5 KiB stack probe when gateway is off or already resolved. */
 static AURORA_NOINLINE ngx_int_t execute_ingress_phase(ngx_http_request_t *r,
                                                        ngx_http_gateway_ctx_t *ctx) {
@@ -113,11 +191,47 @@ static AURORA_NOINLINE ngx_int_t execute_ingress_phase(ngx_http_request_t *r,
     aurora_in_flight_enter();
   }
 
+  ngx_str_t host = ngx_http_gateway_extract_host(r);
+  ngx_flag_t has_req_body =
+      (r == r->main && (r->headers_in.content_length_n > 0 || r->headers_in.chunked)) ? 1 : 0;
+
+  if (has_req_body && !ctx->body_read_done) {
+    uint64_t max_sha256_bytes = 0;
+    uint32_t body_flags       = aurora_ingress_body_policy(
+        host.data, host.len, r->uri.data, r->uri.len, &max_sha256_bytes);
+
+    ngx_flag_t need_prefix = (body_flags & AURORA_INGRESS_FLAG_BODY) != 0;
+    ngx_flag_t need_sha256 = (body_flags & AURORA_INGRESS_FLAG_BODY_SHA256) != 0
+        && max_sha256_bytes > 0
+        && (r->headers_in.chunked || (uint64_t)r->headers_in.content_length_n <= max_sha256_bytes);
+
+    if (need_prefix || need_sha256) {
+      ctx->capture_body_prefix = need_prefix;
+      ctx->capture_body_sha256 = need_sha256;
+      ctx->max_sha256_bytes    = max_sha256_bytes;
+      ctx->sha256_bytes_seen   = 0;
+      ctx->sha256_aborted      = 0;
+      if (need_sha256) {
+        aurora_sha256_init(&ctx->sha256_ctx);
+      }
+      ctx->body_wait_pending = 1;
+
+      ngx_int_t brc = ngx_http_read_client_request_body(r, aurora_ingress_body_handler);
+      if (brc >= NGX_HTTP_SPECIAL_RESPONSE) {
+        ctx->capture_body_prefix = 0;
+        ctx->capture_body_sha256 = 0;
+        ctx->body_wait_pending   = 0;
+        return brc;
+      }
+      ngx_http_finalize_request(r, NGX_DONE);
+      return NGX_DONE;
+    }
+  }
+
   AuroraHeader in_hdrs[AURORA_MAX_HEADERS];
   uint32_t     in_hdrs_count = 0;
   ngx_http_gateway_collect_headers(&r->headers_in.headers, in_hdrs, &in_hdrs_count);
 
-  ngx_str_t host      = ngx_http_gateway_extract_host(r);
   ngx_str_t client_ip = r->connection->addr_text;
 
   AuroraIngressInput in;
@@ -147,6 +261,9 @@ static AURORA_NOINLINE ngx_int_t execute_ingress_phase(ngx_http_request_t *r,
   /* Entropy is generated lock-free inside Rust SplitMix64; skip glibc mutex-locked random(). */
   in.random_seed      = 0;
   in.now_ms           = (uint64_t)ngx_current_msec;
+  in.req_body         = ctx->body_prefix;
+  in.req_body_len     = ctx->body_prefix_len;
+  in.req_body_sha256  = ctx->has_body_sha256 ? ctx->body_sha256 : NULL;
 
   AuroraIngressOutcome out;
   ngx_memzero(&out, sizeof(out));
@@ -217,6 +334,9 @@ ngx_int_t ngx_http_gateway_ingress_handler(ngx_http_request_t *r) {
   if (ctx->ingress_done) {
     return ctx->ingress_responded ? NGX_DONE : NGX_DECLINED;
   }
+  if (ctx->body_wait_pending) {
+    return NGX_DONE;
+  }
 
   return execute_ingress_phase(r, ctx);
 }
@@ -236,8 +356,12 @@ ngx_int_t ngx_http_gateway_variable_upstream(ngx_http_request_t *r,
   }
   /* Call execute_ingress_phase directly because enabled + ctx are already verified above. */
   if (!ctx->ingress_done) {
+    if (ctx->body_wait_pending) {
+      v->not_found = 1;
+      return NGX_ERROR;
+    }
     ngx_int_t rc = execute_ingress_phase(r, ctx);
-    if (rc == NGX_ERROR || rc >= NGX_HTTP_SPECIAL_RESPONSE || ctx->ingress_responded) {
+    if (rc == NGX_ERROR || rc == NGX_DONE || rc >= NGX_HTTP_SPECIAL_RESPONSE || ctx->ingress_responded) {
       v->not_found = 1;
       return NGX_ERROR;
     }

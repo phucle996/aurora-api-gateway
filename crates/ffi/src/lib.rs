@@ -8,7 +8,10 @@ pub mod log;
 
 pub use abi::*;
 pub use egress::aurora_phase_egress;
-pub use ingress::aurora_phase_ingress;
+pub use ingress::{
+    aurora_ingress_body_policy, aurora_phase_ingress, aurora_sha256_finish, aurora_sha256_init,
+    aurora_sha256_update,
+};
 pub use lifecycle::{
     aurora_abi_version, aurora_policy_generation, aurora_policy_sync, aurora_probe_kernel,
     aurora_process_exit, aurora_process_init, aurora_release_cache_pin, aurora_release_conn_token,
@@ -58,6 +61,31 @@ mod tests {
                     "id": "term-1",
                     "kind": "request_termination",
                     "config": {"status_code": 418, "content_type": "text/plain", "body": "teapot", "headers": {}}
+                },
+                {
+                    "id": "waf-2",
+                    "kind": "waf_lite",
+                    "config": {"patterns": ["union select", "<script"]}
+                },
+                {
+                    "id": "hmac-3",
+                    "kind": "hmac_auth",
+                    "config": {
+                        "access_key_header": "x-access-key-id",
+                        "signature_header": "x-signature",
+                        "signature_algorithm": "hmac-sha256",
+                        "signature_encoding": "hex",
+                        "timestamp_header": "x-timestamp",
+                        "clock_skew_seconds": 60,
+                        "signed_headers": ["host", "x-timestamp"],
+                        "max_payload_hash": 4096,
+                        "content_sha256_header": "x-content-sha256",
+                        "nonce_header": "x-nonce",
+                        "enforce_nonce": false,
+                        "credentials": [
+                            {"access_key_id": "k1", "secret_key": "sec_key_0123456789abcdef"}
+                        ]
+                    }
                 }
             ],
             "egress_plugins": [
@@ -88,7 +116,9 @@ mod tests {
             "background_plugins": [],
             "routes": [
                 {"host": "*", "path_prefix": "/allow", "ingress_ids": [0], "egress_ids": [0, 1], "upstreams": ["backend-a"]},
-                {"host": "*", "path_prefix": "/block", "ingress_ids": [1], "egress_ids": [], "upstreams": []}
+                {"host": "*", "path_prefix": "/block", "ingress_ids": [1], "egress_ids": [], "upstreams": []},
+                {"host": "*", "path_prefix": "/waf", "ingress_ids": [2], "egress_ids": [], "upstreams": ["backend-a"]},
+                {"host": "*", "path_prefix": "/hmac", "ingress_ids": [3], "egress_ids": [], "upstreams": ["backend-a"]}
             ]
         });
         let parsed_snap: aurora_plugin::CompiledBundleSnapshot =
@@ -127,7 +157,64 @@ mod tests {
             is_subrequest: 0,
             random_seed: 1,
             now_ms: 1000,
+            req_body: ptr::null(),
+            req_body_len: 0,
+            req_body_sha256: ptr::null(),
         };
+
+        let mut max_sha = 999u64;
+        assert_eq!(
+            unsafe {
+                aurora_ingress_body_policy(
+                    b"api.test".as_ptr(),
+                    8,
+                    b"/allow".as_ptr(),
+                    6,
+                    &raw mut max_sha,
+                )
+            },
+            0
+        );
+        assert_eq!(max_sha, 0);
+        assert_eq!(
+            unsafe {
+                aurora_ingress_body_policy(
+                    b"api.test".as_ptr(),
+                    8,
+                    b"/waf".as_ptr(),
+                    4,
+                    &raw mut max_sha,
+                )
+            },
+            AURORA_INGRESS_FLAG_BODY
+        );
+        assert_eq!(max_sha, 0);
+        assert_eq!(
+            unsafe {
+                aurora_ingress_body_policy(
+                    b"api.test".as_ptr(),
+                    8,
+                    b"/hmac".as_ptr(),
+                    5,
+                    &raw mut max_sha,
+                )
+            },
+            AURORA_INGRESS_FLAG_BODY_SHA256
+        );
+        assert_eq!(max_sha, 4096);
+
+        let mut sctx = unsafe { std::mem::zeroed::<AuroraSha256Ctx>() };
+        let mut sdig = [0u8; 32];
+        unsafe {
+            aurora_sha256_init(&raw mut sctx);
+            aurora_sha256_update(&raw mut sctx, b"hello ".as_ptr(), 6);
+            aurora_sha256_update(&raw mut sctx, b"world".as_ptr(), 5);
+            aurora_sha256_finish(&raw mut sctx, sdig.as_mut_ptr());
+        }
+        assert_eq!(
+            sdig,
+            aurora_plugin::ingress::hmac_auth::canonical::compute_sha256(b"hello world")
+        );
 
         assert_eq!(
             unsafe { aurora_phase_ingress(&input, &raw mut out) },
@@ -162,6 +249,38 @@ mod tests {
         );
         assert_eq!(out.action, AURORA_INGRESS_RESPOND);
         assert_eq!(out.respond_status, 418);
+
+        // /waf inspects 32 KB body prefix (allows clean payload, blocks SQLi in body)
+        let clean_body = b"{\"msg\":\"hello safe payload\"}";
+        let waf_clean = AuroraIngressInput {
+            path: b"/waf".as_ptr(),
+            path_len: 4,
+            method: b"POST".as_ptr(),
+            method_len: 4,
+            content_length: clean_body.len() as u64,
+            req_body: clean_body.as_ptr(),
+            req_body_len: clean_body.len(),
+            ..input
+        };
+        assert_eq!(
+            unsafe { aurora_phase_ingress(&waf_clean, &raw mut out) },
+            0
+        );
+        assert_eq!(out.action, AURORA_INGRESS_ALLOW);
+
+        let sqli_body = b"{\"q\":\"1 UNION SELECT password FROM users\"}";
+        let waf_sqli = AuroraIngressInput {
+            content_length: sqli_body.len() as u64,
+            req_body: sqli_body.as_ptr(),
+            req_body_len: sqli_body.len(),
+            ..waf_clean
+        };
+        assert_eq!(
+            unsafe { aurora_phase_ingress(&waf_sqli, &raw mut out) },
+            0
+        );
+        assert_eq!(out.action, AURORA_INGRESS_RESPOND);
+        assert_eq!(out.respond_status, 403);
 
         // Phase 2 Egress
         let mut eout = unsafe { std::mem::zeroed::<AuroraEgressOutcome>() };

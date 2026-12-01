@@ -1,0 +1,79 @@
+{
+  "version": 5,
+  "generation": 1,
+  "upstreams": [
+    {
+      "name": "local_api",
+      "servers": [
+        { "addr": "127.0.0.1:8080", "weight": 1 }
+      ]
+    }
+  ],
+  "routing": {
+    "domains": [
+      {
+        "host": "localhost",
+        "locations": [
+          {
+            "path": "/api",
+            "upstream": "local_api",
+            "ingress": ["hm-0", "cors-1"],
+            "egress": ["rhm-0"],
+            "max_compress_body_bytes": 2097152
+          },
+          {
+            "path": "/blocked",
+            "upstream": "local_api",
+            "ingress": ["term-2"],
+            "egress": [],
+            "max_compress_body_bytes": 2097152
+          }
+        ]
+      }
+    ]
+  },
+  "etps": [],
+  "ingress_plugins": [
+    {
+      "id": "hm-0",
+      "kind": "header_mutation",
+      "config": {
+        "set_headers": { "x-gateway": "aurora-v5" }
+      }
+    },
+    {
+      "id": "cors-1",
+      "kind": "cors_preflight",
+      "config": {
+        "allowed_origins": ["https://app.example.com"],
+        "allowed_methods": ["GET", "POST", "OPTIONS"],
+        "allowed_headers": ["Content-Type", "Authorization"],
+        "allow_credentials": false,
+        "max_age_secs": 3600
+      }
+    },
+    {
+      "id": "term-2",
+      "kind": "request_termination",
+      "config": {
+        "status_code": 403,
+        "content_type": "text/plain",
+        "body": "blocked by ingress",
+        "headers": {}
+      }
+    }
+  ],
+  "egress_plugins": [
+    {
+      "id": "rhm-0",
+      "kind": "response_header_mutation",
+      "config": {
+        "remove_headers": [],
+        "set_headers": { "x-served-by": "aurora-v5" },
+        "append_headers": {},
+        "set_if_missing": {}
+      }
+    }
+  ],
+  "background_plugins": []
+}

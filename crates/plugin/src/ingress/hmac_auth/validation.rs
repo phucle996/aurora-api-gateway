@@ -48,8 +48,10 @@ pub struct HmacAuthConfig {
     pub clock_skew_seconds: u64,
     /// Ordered list of header names participating in the canonical signature.
     pub signed_headers: Vec<String>,
-    /// Whether to enforce SHA-256 digest verification on request payload.
-    pub validate_request_body: bool,
+    /// Maximum payload size (in bytes) eligible for gateway SHA-256 hashing (`0` disables body
+    /// hashing and uses `UNSIGNED-PAYLOAD`). Payloads exceeding this threshold skip hashing and
+    /// verify against client-signed `content_sha256_header`.
+    pub max_payload_hash: u64,
     /// Header containing pre-computed SHA-256 payload digest for streaming requests (e.g. "x-content-sha256").
     pub content_sha256_header: String,
     /// Header containing unique single-use request nonce (e.g. "x-nonce").
@@ -233,7 +235,7 @@ mod tests {
             "timestamp_header": "x-timestamp",
             "clock_skew_seconds": 60,
             "signed_headers": ["host", "x-timestamp", "x-nonce"],
-            "validate_request_body": true,
+            "max_payload_hash": 4096,
             "content_sha256_header": "x-content-sha256",
             "nonce_header": "x-nonce",
             "enforce_nonce": true,
@@ -263,7 +265,7 @@ mod tests {
             "timestamp_header": "x-timestamp",
             "clock_skew_seconds": 60,
             "signed_headers": ["host", "x-nonce"],
-            "validate_request_body": true,
+            "max_payload_hash": 4096,
             "content_sha256_header": "x-content-sha256",
             "nonce_header": "x-nonce",
             "enforce_nonce": false,
@@ -290,7 +292,7 @@ mod tests {
             "timestamp_header": "x-timestamp",
             "clock_skew_seconds": 60,
             "signed_headers": ["x-timestamp"],
-            "validate_request_body": false,
+            "max_payload_hash": 0,
             "content_sha256_header": "x-content-sha256",
             "nonce_header": "x-nonce",
             "enforce_nonce": false,
@@ -321,7 +323,7 @@ mod tests {
             "timestamp_header": "x-timestamp",
             "clock_skew_seconds": 60,
             "signed_headers": ["x-timestamp"],
-            "validate_request_body": false,
+            "max_payload_hash": 0,
             "content_sha256_header": "x-content-sha256",
             "nonce_header": "x-nonce",
             "enforce_nonce": false,

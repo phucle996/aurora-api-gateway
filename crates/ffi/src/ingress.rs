@@ -1,10 +1,11 @@
 //! Phase 1 Hook: `aurora_phase_ingress` (`ffi::ingress`).
 
 use crate::abi::{
-    AURORA_HEADER_OP_SET, AURORA_INGRESS_ALLOW, AURORA_INGRESS_RESPOND, AURORA_MAX_HEADERS,
-    AURORA_RAW_HEADER_STACK_CAP, AURORA_RESPOND_CACHE_HIT, AURORA_RESPOND_REDIRECT,
-    AURORA_RESPOND_STATUS, AuroraHeader, AuroraIngressInput, AuroraIngressOutcome, alloc_and_copy,
-    c_slice, emit_directives, load_raw_headers, push_synthetic_raw_header, raw_headers_view,
+    AURORA_HEADER_OP_SET, AURORA_INGRESS_ALLOW, AURORA_INGRESS_MAX_BODY_BYTES,
+    AURORA_INGRESS_RESPOND, AURORA_MAX_HEADERS, AURORA_RAW_HEADER_STACK_CAP,
+    AURORA_RESPOND_CACHE_HIT, AURORA_RESPOND_REDIRECT, AURORA_RESPOND_STATUS, AuroraHeader,
+    AuroraIngressInput, AuroraIngressOutcome, AuroraSha256Ctx, alloc_and_copy, c_slice,
+    emit_directives, load_raw_headers, push_synthetic_raw_header, raw_headers_view,
 };
 use crate::lifecycle::load_active_space;
 use aurora_engine::header::RawHeader;
@@ -12,8 +13,97 @@ use aurora_engine::lut::STATUS_SPECS;
 use aurora_engine::request_id::{entropy, next_request_id, timestamp_nanos};
 use aurora_engine::{Action, Body, L7Request, X_REQUEST_ID, current_unix_nano};
 use aurora_observability::global_metrics_ref;
+use aurora_plugin::ingress::hmac_auth::canonical::{
+    streaming_sha256_finish, streaming_sha256_init, streaming_sha256_update,
+};
+use bytes::Bytes;
 use http::{Method, Uri, Version};
 use std::mem::MaybeUninit;
+
+/// Returns pre-computed ingress body policy bitmask (`AURORA_INGRESS_FLAG_*`) and maximum
+/// payload size (bytes) eligible for streaming SHA-256 verification on the matched route.
+///
+/// Called by NGINX `ACCESS_PHASE` only when a request carries a body so header-only routes
+/// never touch socket request bodies.
+///
+/// # Safety
+/// `host` and `path` must be null or readable for `host_len` and `path_len` bytes;
+/// `out_max_sha256_bytes` may be null or must point to a valid aligned `u64`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aurora_ingress_body_policy(
+    host: *const u8,
+    host_len: usize,
+    path: *const u8,
+    path_len: usize,
+    out_max_sha256_bytes: *mut u64,
+) -> u32 {
+    if !out_max_sha256_bytes.is_null() {
+        unsafe { *out_max_sha256_bytes = 0 };
+    }
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let Some(space) = load_active_space() else {
+            return 0u32;
+        };
+        let host_bytes = unsafe { c_slice(host, host_len) };
+        let path_bytes = unsafe { c_slice(path, path_len) };
+        let Some(plan_id) = space.lookup_plan(host_bytes, path_bytes) else {
+            return 0u32;
+        };
+        let idx = plan_id as usize;
+        if !out_max_sha256_bytes.is_null() {
+            let max_hash = space.route_max_payload_hash.get(idx).copied().unwrap_or(0);
+            unsafe { *out_max_sha256_bytes = max_hash };
+        }
+        space
+            .plans
+            .get(idx)
+            .map(|p| p.ingress_flags as u32)
+            .unwrap_or(0)
+    }));
+    res.unwrap_or(0)
+}
+
+/// Initializes a caller-owned `AuroraSha256Ctx` POD buffer for incremental body hashing.
+///
+/// # Safety
+/// `ctx` must be non-null and suitably aligned for `AuroraSha256Ctx`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aurora_sha256_init(ctx: *mut AuroraSha256Ctx) {
+    if ctx.is_null() {
+        return;
+    }
+    unsafe { streaming_sha256_init(ctx) };
+}
+
+/// Feeds an incremental chunk into an initialized `AuroraSha256Ctx`.
+///
+/// # Safety
+/// `ctx` must have been initialized via `aurora_sha256_init`; `data` must be readable for `len` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aurora_sha256_update(
+    ctx: *mut AuroraSha256Ctx,
+    data: *const u8,
+    len: usize,
+) {
+    if ctx.is_null() || data.is_null() || len == 0 {
+        return;
+    }
+    let slice = unsafe { c_slice(data, len) };
+    unsafe { streaming_sha256_update(ctx, slice) };
+}
+
+/// Finalizes an initialized `AuroraSha256Ctx` into `out32` (32-byte digest).
+///
+/// # Safety
+/// `ctx` must have been initialized via `aurora_sha256_init`; `out32` must be writable for 32 bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aurora_sha256_finish(ctx: *mut AuroraSha256Ctx, out32: *mut u8) {
+    if ctx.is_null() || out32.is_null() {
+        return;
+    }
+    let digest = unsafe { streaming_sha256_finish(ctx) };
+    unsafe { std::ptr::copy_nonoverlapping(digest.as_ptr(), out32, 32) };
+}
 
 /// Phase 1 Ingress FFI entry point (`NGX_HTTP_ACCESS_PHASE`).
 ///
@@ -127,7 +217,22 @@ unsafe fn run_ingress_inner(input: &AuroraIngressInput, out: &mut AuroraIngressO
     headers.insert("x-request-id", req_id_hdr.as_bytes());
     headers.set_ingress_time_nanos(ingress_ns);
 
-    let mut req = L7Request::new(method, uri, Version::HTTP_11, headers, Body::Empty);
+    let req_body_bytes = unsafe { c_slice(input.req_body, input.req_body_len) };
+    let body = if req_body_bytes.is_empty() {
+        Body::Empty
+    } else {
+        let cap = req_body_bytes.len().min(AURORA_INGRESS_MAX_BODY_BYTES);
+        Body::Bytes(Bytes::copy_from_slice(&req_body_bytes[..cap]))
+    };
+
+    let mut req = L7Request::new(method, uri, Version::HTTP_11, headers, body);
+    req.body_truncated = req_body_bytes.len() > AURORA_INGRESS_MAX_BODY_BYTES
+        || input.content_length > req.body.len() as u64;
+    if !input.req_body_sha256.is_null() {
+        let mut digest = [0u8; 32];
+        unsafe { std::ptr::copy_nonoverlapping(input.req_body_sha256, digest.as_mut_ptr(), 32) };
+        req.body_sha256 = Some(digest);
+    }
     let client_ip_str = std::str::from_utf8(unsafe { c_slice(input.client_ip, input.client_ip_len) })
         .unwrap_or("");
     req.state.client_ip = aurora_engine::lut::ip::parse_ip_u128(client_ip_str.as_bytes()).unwrap_or(0);

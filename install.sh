@@ -360,6 +360,8 @@ if [ ! -f /etc/aurora/control-worker.env ]; then
   echo "==> Generating default environment in /etc/aurora/control-worker.env..."
   cat > /etc/aurora/control-worker.env << WORKER_ENV_EOF
 # Aurora API Gateway Control Worker Environment
+WORKER_MODE=control-plane
+# LOCAL_SPEC_FILE=/etc/aurora/dataplane.json
 CONTROLLER_URL=http://127.0.0.1:8080
 GRPC_URL=http://127.0.0.1:9099
 AUTH_TOKEN=
@@ -526,6 +528,7 @@ Wants=network-online.target aurora-gateway.service
 [Service]
 Type=simple
 User=root
+Environment="WORKER_MODE=control-plane"
 Environment="CONTROLLER_URL=http://127.0.0.1:8080"
 Environment="GRPC_URL=http://127.0.0.1:9099"
 Environment="GATEWAY_BIN=/usr/local/bin/aurora-gateway"

@@ -66,7 +66,7 @@ install: build
 	fi
 	if [ ! -f /etc/aurora/control-worker.env ]; then \
 		echo "==> Generating /etc/aurora/control-worker.env..."; \
-		printf "CONTROLLER_URL=http://127.0.0.1:8080\nGRPC_URL=http://127.0.0.1:9099\nAUTH_TOKEN=\nGATEWAY_BIN=/usr/local/bin/aurora-gateway\nGATEWAY_CONF=/etc/nginx/nginx.conf\nPOLICY_DIR=/var/lib/aurora-policy\nROUTING_DIR=/var/lib/aurora-routing\n" > /etc/aurora/control-worker.env; \
+		printf "WORKER_MODE=control-plane\n# LOCAL_SPEC_FILE=/etc/aurora/dataplane.json\nCONTROLLER_URL=http://127.0.0.1:8080\nGRPC_URL=http://127.0.0.1:9099\nAUTH_TOKEN=\nGATEWAY_BIN=/usr/local/bin/aurora-gateway\nGATEWAY_CONF=/etc/nginx/nginx.conf\nPOLICY_DIR=/var/lib/aurora-policy\nROUTING_DIR=/var/lib/aurora-routing\n" > /etc/aurora/control-worker.env; \
 		chmod 600 /etc/aurora/control-worker.env; \
 	fi
 	install -m 644 deploy/systemd/aurora-controller.service     /etc/systemd/system/aurora-controller.service

@@ -127,6 +127,10 @@ pub struct L7Request<'a> {
     pub version: Version,
     pub headers: HeaderView<'a>,
     pub body: Body,
+    /// True when dataplane capped `body` at ingress prefix limit (`content_length > body.len()`).
+    pub body_truncated: bool,
+    /// Optional streaming SHA-256 digest across full request body computed at FFI/C boundary.
+    pub body_sha256: Option<[u8; 32]>,
     pub ingress_time_nanos: u64,
     pub state: RequestState,
 }
@@ -149,6 +153,8 @@ impl<'a> L7Request<'a> {
             version,
             headers,
             body,
+            body_truncated: false,
+            body_sha256: None,
             ingress_time_nanos,
             state: RequestState::default().with_method(state_method),
         }

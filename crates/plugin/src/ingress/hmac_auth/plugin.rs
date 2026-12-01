@@ -85,7 +85,7 @@ pub struct HmacAuthPlugin {
     is_base64_encoding: bool,
     is_sha512: bool,
     enforce_nonce: bool,
-    validate_request_body: bool,
+    max_payload_hash: u64,
     clock_skew_seconds: u64,
     credentials: CredentialTable,
     nonce_cache: Option<NonceCache>,
@@ -159,7 +159,7 @@ impl HmacAuthPlugin {
             is_base64_encoding,
             is_sha512,
             enforce_nonce: config.enforce_nonce,
-            validate_request_body: config.validate_request_body,
+            max_payload_hash: config.max_payload_hash,
             clock_skew_seconds: config.clock_skew_seconds,
             credentials,
             nonce_cache,
@@ -195,13 +195,24 @@ impl HmacAuthPlugin {
         req: &L7Request<'_>,
         stack_buf: &'buf mut [u8; 64],
     ) -> Option<&'buf [u8]> {
-        if !self.validate_request_body {
+        if self.max_payload_hash == 0 {
             return Some(b"UNSIGNED-PAYLOAD");
         }
 
         let header_val = req.headers.get_prehashed(&self.content_sha256_header);
 
-        if !req.body.is_empty() {
+        if let Some(ref prehashed) = req.body_sha256 {
+            format_hex_to_buf(prehashed, stack_buf);
+            if !verify_content_sha256(header_val, stack_buf) {
+                return None;
+            }
+            return Some(stack_buf.as_slice());
+        }
+
+        if !req.body.is_empty()
+            && !req.body_truncated
+            && (req.body.len() as u64) <= self.max_payload_hash
+        {
             let digest = compute_sha256(req.body.as_slice());
             format_hex_to_buf(&digest, stack_buf);
             if !verify_content_sha256(header_val, stack_buf) {
@@ -209,14 +220,16 @@ impl HmacAuthPlugin {
             }
             Some(stack_buf.as_slice())
         } else {
-            let has_unbuffered_payload = req
-                .headers
-                .get_prehashed(&KEY_CONTENT_LENGTH)
-                .and_then(parse_u64_bytes)
-                .is_some_and(|len| len > 0)
+            let has_unbuffered_or_large_payload = req.body_truncated
+                || (req.body.len() as u64) > self.max_payload_hash
+                || req
+                    .headers
+                    .get_prehashed(&KEY_CONTENT_LENGTH)
+                    .and_then(parse_u64_bytes)
+                    .is_some_and(|len| len > 0)
                 || req.headers.contains_prehashed(&KEY_TRANSFER_ENCODING);
 
-            if has_unbuffered_payload && let Some(val) = header_val {
+            if has_unbuffered_or_large_payload && let Some(val) = header_val {
                 let client_hash = val.trim_ascii();
                 if client_hash.len() == 64 {
                     for (i, &b) in client_hash.iter().enumerate() {
@@ -344,11 +357,16 @@ impl PreUpstreamPlugin for HmacAuthPlugin {
 
     #[inline(always)]
     fn capability(&self) -> PluginCapability {
-        if self.validate_request_body {
+        if self.max_payload_hash > 0 {
             PluginCapability::new(AccessLevel::Write, AccessLevel::Read)
         } else {
             PluginCapability::header_only(AccessLevel::Write)
         }
+    }
+
+    #[inline(always)]
+    fn body_hash_limit(&self) -> u64 {
+        self.max_payload_hash
     }
 
     #[inline(always)]
@@ -387,7 +405,7 @@ mod tests {
                 "x-timestamp".to_string(),
                 "x-nonce".to_string(),
             ],
-            validate_request_body: validate_body,
+            max_payload_hash: if validate_body { 4096 } else { 0 },
             content_sha256_header: "x-content-sha256".to_string(),
             nonce_header: "x-nonce".to_string(),
             enforce_nonce,
@@ -651,5 +669,62 @@ mod tests {
             Action::Continue
         ));
         assert!(!req.headers.contains_key("x-consumer-id"));
+    }
+
+    #[test]
+    fn test_hmac_auth_skips_hashing_above_max_payload_hash_and_verifies_prehashed() {
+        let plugin = make_test_plugin(true, false); // max_payload_hash = 4096
+        let signed_headers = ["host", "x-timestamp", "x-nonce"];
+        let large_body: &'static [u8] = &[b'x'; 5000];
+        let full_digest = compute_sha256(large_body);
+        let full_hex = to_hex(&full_digest);
+
+        // 1. Payload > max_payload_hash (5000 > 4096) with matching client x-content-sha256
+        // must skip hashing the partial/truncated buffer and succeed.
+        let mut req_large = make_signed_req(
+            Method::POST,
+            "/v1/upload",
+            Version::HTTP_11,
+            large_body,
+            "nonce-large-01",
+            &signed_headers,
+        );
+        req_large
+            .headers
+            .insert("x-content-sha256", full_hex.as_bytes());
+        req_large.body_truncated = true;
+        let mut target = 1;
+        assert!(matches!(
+            plugin.on_upstream_request(&mut req_large, &mut target),
+            Action::Continue
+        ));
+
+        // 2. Prehashed streaming SHA-256 digest from NGINX matches and passes even with Body::Empty.
+        let mut req_prehashed = make_signed_req(
+            Method::POST,
+            "/v1/upload",
+            Version::HTTP_11,
+            large_body,
+            "nonce-large-02",
+            &signed_headers,
+        );
+        req_prehashed
+            .headers
+            .insert("x-content-sha256", full_hex.as_bytes());
+        req_prehashed.body = Body::Empty;
+        req_prehashed.body_sha256 = Some(full_digest);
+        assert!(matches!(
+            plugin.on_upstream_request(&mut req_prehashed, &mut target),
+            Action::Continue
+        ));
+
+        // 3. Tampered streaming SHA-256 digest fails 401.
+        let mut wrong_digest = full_digest;
+        wrong_digest[0] ^= 0xff;
+        req_prehashed.body_sha256 = Some(wrong_digest);
+        assert!(matches!(
+            plugin.on_upstream_request(&mut req_prehashed, &mut target),
+            Action::Status(InternalStatus::Unauthorized)
+        ));
     }
 }

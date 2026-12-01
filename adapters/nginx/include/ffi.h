@@ -29,6 +29,14 @@
 #define AURORA_HEADER_OP_ADD 1
 #define AURORA_HEADER_OP_REMOVE 2
 
+#define AURORA_INGRESS_FLAG_BODY (1U << 0)
+#define AURORA_INGRESS_FLAG_BODY_SHA256 (1U << 1)
+#define AURORA_INGRESS_MAX_BODY_BYTES (32U * 1024U)
+
+typedef struct {
+  uint64_t words[32];
+} AuroraSha256Ctx;
+
 #define AURORA_DEFAULT_MAX_COMPRESS_BYTES (2U * 1024U * 1024U)
 
 typedef void *(*aurora_alloc_fn)(void *ctx, size_t len);
@@ -67,6 +75,9 @@ typedef struct {
   uint32_t            is_subrequest;
   uint32_t            random_seed;
   uint64_t            now_ms;
+  const uint8_t      *req_body;
+  size_t              req_body_len;
+  const uint8_t      *req_body_sha256;
 } AuroraIngressInput;
 
 typedef struct {
@@ -192,6 +203,14 @@ uint32_t aurora_shm_publish_bundle(uint64_t generation, const uint8_t *data, siz
 void     aurora_release_conn_token(uint64_t token);
 void     aurora_release_cache_pin(void *cache_pin_ptr);
 
+uint32_t aurora_ingress_body_policy(const uint8_t *host,
+                                    size_t         host_len,
+                                    const uint8_t *path,
+                                    size_t         path_len,
+                                    uint64_t      *out_max_sha256_bytes);
+void     aurora_sha256_init(AuroraSha256Ctx *ctx);
+void     aurora_sha256_update(AuroraSha256Ctx *ctx, const uint8_t *data, size_t len);
+void     aurora_sha256_finish(AuroraSha256Ctx *ctx, uint8_t out32[32]);
 uint32_t aurora_phase_ingress(const AuroraIngressInput *in, AuroraIngressOutcome *out);
 uint32_t aurora_phase_egress(const AuroraEgressInput *in, AuroraEgressOutcome *out);
 uint32_t aurora_phase_log(const AuroraLogInput *in);

@@ -32,6 +32,12 @@ pub const AURORA_HEADER_OP_SET: u8 = 0;
 pub const AURORA_HEADER_OP_ADD: u8 = 1;
 pub const AURORA_HEADER_OP_REMOVE: u8 = 2;
 
+pub const AURORA_INGRESS_FLAG_BODY: u32 = 1 << 0;
+pub const AURORA_INGRESS_FLAG_BODY_SHA256: u32 = 1 << 1;
+pub const AURORA_INGRESS_MAX_BODY_BYTES: usize = 32 * 1024;
+
+pub type AuroraSha256Ctx = aurora_plugin::ingress::hmac_auth::canonical::StreamingSha256Storage;
+
 pub type AuroraAllocFn = unsafe extern "C" fn(ctx: *mut c_void, len: usize) -> *mut u8;
 
 #[repr(C)]
@@ -85,6 +91,9 @@ pub struct AuroraIngressInput {
     pub is_subrequest: u32,
     pub random_seed: u32,
     pub now_ms: u64,
+    pub req_body: *const u8,
+    pub req_body_len: usize,
+    pub req_body_sha256: *const u8,
 }
 
 #[repr(C)]
@@ -357,12 +366,15 @@ mod tests {
     #[test]
     fn test_abi_struct_layout() {
         assert_eq!(size_of::<AuroraHeader>(), 40);
-        assert_eq!(size_of::<AuroraIngressInput>(), 152);
+        assert_eq!(size_of::<AuroraSha256Ctx>(), 256);
+        assert_eq!(size_of::<AuroraIngressInput>(), 176);
         assert_eq!(size_of::<AuroraIngressOutcome>(), 2720);
         assert_eq!(size_of::<AuroraEgressInput>(), 264);
         assert_eq!(size_of::<AuroraEgressOutcome>(), 2616);
         assert_eq!(size_of::<AuroraLogInput>(), 120);
 
+        assert_eq!(offset_of!(AuroraIngressInput, req_body), 152);
+        assert_eq!(offset_of!(AuroraIngressInput, req_body_sha256), 168);
         assert_eq!(offset_of!(AuroraIngressOutcome, request_id), 72);
         assert_eq!(offset_of!(AuroraIngressOutcome, ingress_time_nanos), 80);
         assert_eq!(offset_of!(AuroraIngressOutcome, headers), 160);
