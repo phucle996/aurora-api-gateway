@@ -5,9 +5,20 @@ use tokio::signal;
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
-#[tokio::main]
-async fn main() -> Result<()> {
-    // 1. Setup structured logging for control-worker runtime diagnostics
+/// Configures Linux `SCHED_OTHER` with mild positive niceness so the control-worker
+/// stays responsive for JSON sync without ever competing against NGINX traffic workers.
+fn apply_control_plane_scheduling() {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        let param = libc::sched_param { sched_priority: 0 };
+        let _ = libc::sched_setscheduler(0, libc::SCHED_OTHER, &param);
+        let _ = libc::nice(5);
+    }
+}
+
+fn main() -> Result<()> {
+    apply_control_plane_scheduling();
+
     tracing_subscriber::registry()
         .with(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -16,23 +27,27 @@ async fn main() -> Result<()> {
         .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))
         .init();
 
-    // 2. Load Configuration
     let cfg = Arc::new(Config::load());
 
-    // 3. Initialize Application Composition Root
-    let app = Arc::new(App::new(cfg).await?);
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_name("aurora-ctrl")
+        .on_thread_start(apply_control_plane_scheduling)
+        .enable_all()
+        .build()?;
 
-    // 4. Setup Graceful Shutdown Signal Handler
-    let shutdown = CancellationToken::new();
-    let shutdown_trigger = shutdown.clone();
+    rt.block_on(async move {
+        let app = Arc::new(App::new(cfg).await?);
+        let shutdown = CancellationToken::new();
+        let trigger = shutdown.clone();
 
-    tokio::spawn(async move {
-        wait_for_shutdown_signal().await;
-        shutdown_trigger.cancel();
-    });
+        tokio::spawn(async move {
+            wait_for_shutdown_signal().await;
+            trigger.cancel();
+        });
 
-    // 5. Run Application until shutdown
-    app.run(shutdown).await
+        app.run(shutdown).await
+    })
 }
 
 async fn wait_for_shutdown_signal() {

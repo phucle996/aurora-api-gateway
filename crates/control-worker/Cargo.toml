@@ -42,7 +42,8 @@ tokio-util = "0.7"
 libc = "0.2"
 uuid = { version = "1", features = ["v4"] }
 aurora-engine = { path = "../engine" }
-aurora-extensions = { path = "../extensions" }
+aurora-etp = { path = "../etp" }
+aurora-plugin = { path = "../plugin" }
 x509-parser = "0.18"
 
 [build-dependencies]

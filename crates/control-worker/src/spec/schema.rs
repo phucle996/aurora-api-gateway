@@ -1,57 +1,237 @@
-use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
-
-use super::materialize::ExtensionInstanceSpec;
 use super::materialize::l4::L4Spec;
 use super::materialize::route::RoutingSpec;
 use super::materialize::tls::CertificateSpec;
 use super::materialize::upstream::UpstreamSpec;
+use aurora_etp::EtpEntryConfig;
+use aurora_plugin::{
+    BUNDLE_SCHEMA_VERSION, CompiledBundleSnapshot, DEFAULT_MAX_COMPRESS_BODY_BYTES,
+    MAX_INLINE_PLUGINS_PER_ROUTE, PluginConfig, RoutePlanConfig,
+};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 
-/// Root Declarative Manifest representing the entire desired state of the cluster gateway.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
-#[serde(deny_unknown_fields)]
-pub struct Spec {
+fn default_version() -> u32 {
+    BUNDLE_SCHEMA_VERSION
+}
+
+fn default_max_compress_bytes() -> u32 {
+    DEFAULT_MAX_COMPRESS_BODY_BYTES
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct SpecRouteConfig {
+    pub host: String,
+    pub path_prefix: String,
     #[serde(default)]
+    pub ingress: Vec<String>,
+    #[serde(default)]
+    pub egress: Vec<String>,
+    #[serde(default)]
+    pub upstreams: Vec<String>,
+    #[serde(default = "default_max_compress_bytes")]
+    pub max_compress_body_bytes: u32,
+}
+
+/// Unified Dataplane v5 Node JSON Specification.
+///
+/// Consumed identically in `--mode local` (standalone JSON file) and `--mode control-plane` (gRPC).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct Spec {
+    #[serde(default = "default_version")]
     pub version: u32,
     #[serde(default)]
     pub release_id: u64,
     #[serde(default)]
-    pub generated_at: String,
-    #[serde(default)]
-    pub node_id: String,
+    pub generation: u64,
 
-    #[serde(default)]
-    pub extensions: Vec<ExtensionInstanceSpec>,
-
+    // --- NGINX OS Infrastructure ---
     #[serde(default)]
     pub upstreams: Vec<UpstreamSpec>,
-
     #[serde(default)]
     pub upstreams_conf: Option<String>,
-
     #[serde(default)]
     pub routing: RoutingSpec,
-
     #[serde(default)]
     pub routing_conf: Option<String>,
-
     #[serde(default)]
     pub certificates: Vec<CertificateSpec>,
-
     #[serde(default)]
     pub l4: Option<L4Spec>,
+
+    // --- Dataplane v5 ETP + Plugin Bundle ---
+    #[serde(default)]
+    pub etps: Vec<EtpEntryConfig>,
+    #[serde(default)]
+    pub ingress_plugins: Vec<PluginConfig>,
+    #[serde(default)]
+    pub egress_plugins: Vec<PluginConfig>,
+    #[serde(default)]
+    pub background_plugins: Vec<PluginConfig>,
+    #[serde(default)]
+    pub routes: Vec<SpecRouteConfig>,
+}
+
+fn index_plugin_ids<'a>(
+    phase: &str,
+    plugins: &'a [PluginConfig],
+) -> Result<HashMap<&'a str, u16>, String> {
+    if plugins.len() > u16::MAX as usize {
+        return Err(format!("{phase}_plugins count exceeds u16::MAX"));
+    }
+    let mut map = HashMap::with_capacity(plugins.len());
+    for (idx, cfg) in plugins.iter().enumerate() {
+        let id = cfg.id.trim();
+        if id.is_empty() {
+            return Err(format!("{phase}_plugins[{idx}] has empty id"));
+        }
+        if map.insert(id, idx as u16).is_some() {
+            return Err(format!("Duplicate {phase} plugin id '{id}'"));
+        }
+    }
+    Ok(map)
+}
+
+fn resolve_route_ids(
+    phase: &str,
+    host: &str,
+    path: &str,
+    names: &[String],
+    lookup: &HashMap<&str, u16>,
+) -> Result<Vec<u16>, String> {
+    let mut out = Vec::with_capacity(names.len());
+    for name in names {
+        let Some(&idx) = lookup.get(name.as_str()) else {
+            return Err(format!(
+                "Route '{host}{path}' references unknown {phase} plugin id '{name}'"
+            ));
+        };
+        out.push(idx);
+    }
+    Ok(out)
 }
 
 impl Spec {
     pub fn parse_json(raw: &str) -> Result<Self, serde_json::Error> {
         serde_json::from_str(raw)
     }
+
+    pub fn effective_generation(&self) -> u64 {
+        if self.generation != 0 {
+            self.generation
+        } else if self.release_id != 0 {
+            self.release_id
+        } else {
+            1
+        }
+    }
+
+    /// Compiles string plugin IDs into dense sequential `u16` indices (`0..N-1`) and
+    /// produces a `CompiledBundleSnapshot` ready for SHM publication.
+    pub fn to_compiled_snapshot(&self) -> Result<CompiledBundleSnapshot, String> {
+        let ingress_idx = index_plugin_ids("ingress", &self.ingress_plugins)?;
+        let egress_idx = index_plugin_ids("egress", &self.egress_plugins)?;
+
+        let compiled_routes = if !self.routes.is_empty() {
+            let mut out = Vec::with_capacity(self.routes.len());
+            for r in &self.routes {
+                let ingress_ids = resolve_route_ids(
+                    "ingress",
+                    &r.host,
+                    &r.path_prefix,
+                    &r.ingress,
+                    &ingress_idx,
+                )?;
+                let egress_ids = resolve_route_ids(
+                    "egress",
+                    &r.host,
+                    &r.path_prefix,
+                    &r.egress,
+                    &egress_idx,
+                )?;
+                let total = ingress_ids.len() + egress_ids.len();
+                if total > MAX_INLINE_PLUGINS_PER_ROUTE {
+                    return Err(format!(
+                        "Route '{}{}' attaches {} plugins (max {} inline per cache line)",
+                        r.host, r.path_prefix, total, MAX_INLINE_PLUGINS_PER_ROUTE
+                    ));
+                }
+                out.push(RoutePlanConfig {
+                    host: r.host.clone(),
+                    path_prefix: r.path_prefix.clone(),
+                    ingress_ids,
+                    egress_ids,
+                    upstreams: r.upstreams.clone(),
+                    max_compress_body_bytes: if r.max_compress_body_bytes == 0 {
+                        DEFAULT_MAX_COMPRESS_BODY_BYTES
+                    } else {
+                        r.max_compress_body_bytes
+                    },
+                });
+            }
+            out
+        } else {
+            let mut derived = Vec::new();
+            for domain in &self.routing.domains {
+                for loc in &domain.locations {
+                    let upstreams = if loc.upstream.trim().is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![loc.upstream.clone()]
+                    };
+                    let ingress_ids = resolve_route_ids(
+                        "ingress",
+                        &domain.host,
+                        &loc.path,
+                        &loc.ingress,
+                        &ingress_idx,
+                    )?;
+                    let egress_ids = resolve_route_ids(
+                        "egress",
+                        &domain.host,
+                        &loc.path,
+                        &loc.egress,
+                        &egress_idx,
+                    )?;
+                    let total = ingress_ids.len() + egress_ids.len();
+                    if total > MAX_INLINE_PLUGINS_PER_ROUTE {
+                        return Err(format!(
+                            "Route '{}{}' attaches {} plugins (max {} inline per cache line)",
+                            domain.host, loc.path, total, MAX_INLINE_PLUGINS_PER_ROUTE
+                        ));
+                    }
+                    derived.push(RoutePlanConfig {
+                        host: domain.host.clone(),
+                        path_prefix: loc.path.clone(),
+                        ingress_ids,
+                        egress_ids,
+                        upstreams,
+                        max_compress_body_bytes: if loc.max_compress_body_bytes == 0 {
+                            DEFAULT_MAX_COMPRESS_BODY_BYTES
+                        } else {
+                            loc.max_compress_body_bytes
+                        },
+                    });
+                }
+            }
+            derived
+        };
+
+        Ok(CompiledBundleSnapshot {
+            version: BUNDLE_SCHEMA_VERSION,
+            generation: self.effective_generation(),
+            etps: self.etps.clone(),
+            ingress_plugins: self.ingress_plugins.clone(),
+            egress_plugins: self.egress_plugins.clone(),
+            background_plugins: self.background_plugins.clone(),
+            routes: compiled_routes,
+        })
+    }
 }
 
-/// Compute hex-encoded SHA-256 hash of byte slice.
-pub fn compute_sha256(content: &[u8]) -> String {
+pub fn compute_sha256(data: &[u8]) -> String {
     let mut hasher = Sha256::new();
-    hasher.update(content);
+    hasher.update(data);
     hex::encode(hasher.finalize())
 }
 
@@ -60,59 +240,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_spec_json_roundtrip() {
-        let json_str = r#"{
-  "version": 1,
-  "release_id": 100,
-  "node_id": "node-01",
-  "extensions": [
-    {
-      "instance_id": "prometheus",
-      "key": "builtin/prometheus",
-      "version": 1,
-      "manifest_digest": "catalog-digest",
-      "config_json": "{\"port\":9145,\"prometheus\":{\"enabled\":true,\"path\":\"/metrics\"},\"otlp\":{\"enabled\":true,\"endpoint\":\"http://otel-collector:4317\",\"interval_secs\":15}}"
-    }
-  ],
-  "upstreams": [
-    {
-      "name": "api_backend",
-      "servers": [
-        {
-          "addr": "10.0.0.1:8080",
-          "weight": 1
-        }
-      ]
-    }
-  ],
-  "routing": {
-    "domains": [
-      {
-        "host": "example.com",
-        "locations": [
-          {
-            "path": "/",
-            "upstream": "api_backend"
-          }
-        ]
-      }
-    ]
-  }
-}"#;
+    fn test_parse_json_v5_compiles_string_plugin_ids_to_dense_u16() {
+        let raw = r#"{
+            "version": 5,
+            "release_id": 42,
+            "ingress_plugins": [
+                {"id": "hm0", "kind": "header_mutation", "config": {"set_headers": {"x-a": "1"}}},
+                {"id": "qwe", "kind": "request_termination", "config": {"status_code": 200, "body": "ok", "content_type": "text/plain", "headers": {}}}
+            ],
+            "routing": {
+                "domains": [{
+                    "host": "api.local",
+                    "locations": [{
+                        "path": "/health",
+                        "upstream": "pool_a",
+                        "ingress": ["qwe", "hm0"]
+                    }]
+                }]
+            }
+        }"#;
 
-        let spec = Spec::parse_json(json_str).expect("parse json");
-        assert_eq!(spec.release_id, 100);
-        assert_eq!(spec.node_id, "node-01");
-        assert_eq!(spec.extensions.len(), 1);
-        let metrics = &spec.extensions[0];
-        assert_eq!(metrics.key, "builtin/prometheus");
-        assert!(metrics.config_json.contains("port"));
-        assert_eq!(spec.upstreams.len(), 1);
-        assert_eq!(spec.routing.domains.len(), 1);
-
-        let hash1 = compute_sha256(json_str.as_bytes());
-        let hash2 = compute_sha256(json_str.as_bytes());
-        assert_eq!(hash1, hash2);
-        assert_eq!(hash1.len(), 64);
+        let spec = Spec::parse_json(raw).unwrap();
+        let snap = spec.to_compiled_snapshot().unwrap();
+        assert_eq!(snap.generation, 42);
+        assert_eq!(snap.routes.len(), 1);
+        assert_eq!(snap.routes[0].host, "api.local");
+        assert_eq!(snap.routes[0].ingress_ids, vec![1, 0]);
+        let space = aurora_plugin::compile_bundle(&snap, None)
+            .expect("compiled snapshot validates cleanly");
+        assert_eq!(space.ingress[1].id(), "qwe");
+        assert_eq!(space.plans[0].ingress_slice(), &[1, 0]);
     }
 }

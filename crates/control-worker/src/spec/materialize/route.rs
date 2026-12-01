@@ -23,6 +23,7 @@ pub struct DomainRoutingSpec {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct LocationRoutingSpec {
     pub path: String,
+    #[serde(default)]
     pub upstream: String,
     #[serde(default)]
     pub strip_path: bool,
@@ -31,7 +32,11 @@ pub struct LocationRoutingSpec {
     #[serde(default)]
     pub priority: i32,
     #[serde(default)]
-    pub plugins_json: Option<String>,
+    pub ingress: Vec<String>,
+    #[serde(default)]
+    pub egress: Vec<String>,
+    #[serde(default)]
+    pub max_compress_body_bytes: u32,
     #[serde(default)]
     pub origin_tls: Option<OriginTLSSpec>,
 }
@@ -365,11 +370,8 @@ mod tests {
                         locations: vec![LocationRoutingSpec {
                             path: "/".to_string(),
                             upstream: "pool_a".to_string(),
-                            strip_path: false,
-                            websocket: false,
                             priority: 10,
-                            plugins_json: None,
-                            origin_tls: None,
+                            ..Default::default()
                         }],
                     },
                     DomainRoutingSpec {
@@ -377,11 +379,8 @@ mod tests {
                         locations: vec![LocationRoutingSpec {
                             path: "/".to_string(),
                             upstream: "pool_b".to_string(),
-                            strip_path: false,
-                            websocket: false,
                             priority: 10,
-                            plugins_json: None,
-                            origin_tls: None,
+                            ..Default::default()
                         }],
                     },
                 ],

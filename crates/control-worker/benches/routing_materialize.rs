@@ -136,8 +136,7 @@ fn bench_routing_materialize_100_routes() -> BenchResult {
                 strip_path: l_idx % 2 == 0,
                 websocket: l_idx == 4,
                 priority: 100 - (l_idx * 10),
-                plugins_json: None,
-                origin_tls: None,
+                ..Default::default()
             })
             .collect();
         domains.push(DomainRoutingSpec {

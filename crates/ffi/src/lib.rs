@@ -1,58 +1,260 @@
-//! Aurora Gateway FFI - Phase-Driven C ABI Bridge.
-//!
-//! Exclusively reflects the 5 core HTTP phases and substrates:
-//! - Phase 1: Ingress Access Phase (`phases::access`)
-//! - Phase 2: Content Phase (`phases::content`)
-//! - Phase 3: Header Filter Phase (`phases::header_filter`)
-//! - Phase 4: Body Filter Phase (`phases::body_filter`)
-//! - Phase 5: Log Phase (`phases::log`)
-//! - Substrate: Policy Shared Memory Hot-Swap (`shm`)
-//! - Substrate: Companion Shadow Worker Thread (`shadow`)
-//! - Substrate: Polymorphic Extension Lifecycle (`lifecycle`)
+//! Aurora FFI v5 — 3-Phase C↔Rust ABI Surface (`aurora-ffi`).
 
+pub mod abi;
+pub mod egress;
+pub mod ingress;
 pub mod lifecycle;
-pub mod phases;
-pub mod shadow;
-pub mod shm;
+pub mod log;
 
-pub use lifecycle::*;
-pub use phases::*;
-pub use shadow::*;
-pub use shm::*;
-
-/// Returns current ABI version (4).
-#[unsafe(no_mangle)]
-pub extern "C" fn aurora_gateway_abi_version() -> u32 {
-    4
-}
+pub use abi::*;
+pub use egress::aurora_phase_egress;
+pub use ingress::aurora_phase_ingress;
+pub use lifecycle::{
+    aurora_abi_version, aurora_policy_generation, aurora_policy_sync, aurora_probe_kernel,
+    aurora_process_exit, aurora_process_init, aurora_release_cache_pin, aurora_release_conn_token,
+    aurora_shm_publish_bundle,
+};
+pub use log::{
+    aurora_in_flight_count, aurora_in_flight_enter, aurora_in_flight_leave, aurora_phase_log,
+};
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use libc::c_void;
+    use std::ptr;
 
-    #[test]
-    fn test_abi_version() {
-        assert_eq!(aurora_gateway_abi_version(), 4);
+    struct VecArena(Vec<Vec<u8>>);
+
+    unsafe extern "C" fn test_alloc(ctx: *mut c_void, len: usize) -> *mut u8 {
+        let arena = unsafe { &mut *(ctx as *mut VecArena) };
+        let mut buf = vec![0u8; len];
+        let ptr = buf.as_mut_ptr();
+        arena.0.push(buf);
+        ptr
     }
 
     #[test]
-    fn test_polymorphic_extension_lifecycle() {
-        let ip_policy = br#"{"schema_version":1,"generation":42,"rules":[{"id":101,"priority":1,"action":"block","networks":["192.168.1.0/24"],"host":"*","path_prefix":"/api","method":"*","schedule":"always","expires_at":0,"log":true,"reputation":false,"alert":false}]}"#;
+    fn test_ffi_v5_end_to_end_with_ported_plugins() {
+        let shm_path = format!("/tmp/aurora_ffi_v5_port_test_{}.shm", std::process::id());
+        let _ = std::fs::remove_file(&shm_path);
 
-        let mut engine = std::ptr::null_mut();
-        let ret = unsafe {
-            aurora_gateway_extension_create(
-                AURORA_EXT_IP_RESTRICTION as u32,
-                ip_policy.as_ptr(),
-                ip_policy.len(),
-                &mut engine,
-            )
+        assert_eq!(aurora_abi_version(), 5);
+        assert_eq!(lifecycle::init_worker_with_shm_path(0, &shm_path), 0);
+
+        let bundle = serde_json::json!({
+            "version": 5,
+            "generation": 42,
+            "etps": [],
+            "ingress_plugins": [
+                {
+                    "id": "hm-0",
+                    "kind": "header_mutation",
+                    "config": {
+                        "set_headers": {"x-gateway": "aurora-v5"}
+                    }
+                },
+                {
+                    "id": "term-1",
+                    "kind": "request_termination",
+                    "config": {"status_code": 418, "content_type": "text/plain", "body": "teapot", "headers": {}}
+                }
+            ],
+            "egress_plugins": [
+                {
+                    "id": "rhm-0",
+                    "kind": "response_header_mutation",
+                    "config": {
+                        "remove_headers": [],
+                        "set_headers": {"x-served-by": "aurora-v5"},
+                        "append_headers": {},
+                        "set_if_missing": {}
+                    }
+                },
+                {
+                    "id": "comp-1",
+                    "kind": "response_compression",
+                    "config": {
+                        "algorithms": ["gzip"],
+                        "min_length_bytes": 64,
+                        "gzip_level": 6,
+                        "brotli_level": 2,
+                        "zstd_level": 1,
+                        "zstd_dict": null,
+                        "content_types": ["application/json", "text/"]
+                    }
+                }
+            ],
+            "background_plugins": [],
+            "routes": [
+                {"host": "*", "path_prefix": "/allow", "ingress_ids": [0], "egress_ids": [0, 1], "upstreams": ["backend-a"]},
+                {"host": "*", "path_prefix": "/block", "ingress_ids": [1], "egress_ids": [], "upstreams": []}
+            ]
+        });
+        let parsed_snap: aurora_plugin::CompiledBundleSnapshot =
+            serde_json::from_value(bundle).expect("valid snapshot json");
+        let bytes = aurora_plugin::pack_snapshot_to_shm(&parsed_snap)
+            .expect("pack_snapshot_to_shm ok");
+        assert_eq!(
+            unsafe { aurora_shm_publish_bundle(42, bytes.as_ptr(), bytes.len()) },
+            0
+        );
+        aurora_policy_sync();
+        assert_eq!(aurora_policy_generation(), 42);
+
+        let mut arena = VecArena(Vec::new());
+        let mut out = unsafe { std::mem::zeroed::<AuroraIngressOutcome>() };
+        let input = AuroraIngressInput {
+            alloc_fn: Some(test_alloc),
+            alloc_ctx: (&raw mut arena).cast(),
+            in_headers: ptr::null(),
+            in_headers_count: 0,
+            _pad0: 0,
+            client_ip: b"10.0.0.1".as_ptr(),
+            client_ip_len: 8,
+            host: b"api.test".as_ptr(),
+            host_len: 8,
+            path: b"/allow".as_ptr(),
+            path_len: 6,
+            method: b"GET".as_ptr(),
+            method_len: 3,
+            query: ptr::null(),
+            query_len: 0,
+            content_length: 0,
+            header_length: 120,
+            is_https: 1,
+            is_websocket: 0,
+            is_subrequest: 0,
+            random_seed: 1,
+            now_ms: 1000,
         };
-        assert_eq!(ret, 0);
-        assert!(!engine.is_null());
 
-        unsafe {
-            aurora_gateway_extension_destroy(AURORA_EXT_IP_RESTRICTION as u32, engine);
+        assert_eq!(
+            unsafe { aurora_phase_ingress(&input, &raw mut out) },
+            0
+        );
+        assert_eq!(out.action, AURORA_INGRESS_ALLOW);
+        assert_eq!(out.plan_id, 0);
+        assert_ne!(out.request_id, 0);
+        assert_ne!(out.ingress_time_nanos, 0);
+        assert_eq!(out.headers_count, 2);
+        let req_id_saved = out.request_id;
+        let ingress_ns_saved = out.ingress_time_nanos;
+        let emited_names: Vec<&str> = out.headers[..out.headers_count as usize]
+            .iter()
+            .map(|h| unsafe {
+                std::str::from_utf8(std::slice::from_raw_parts(h.name, h.name_len as usize))
+                    .unwrap()
+            })
+            .collect();
+        assert!(emited_names.contains(&"x-request-id"));
+        assert!(emited_names.contains(&"x-gateway"));
+
+        // /block short-circuits in straight-through array
+        let block_in = AuroraIngressInput {
+            path: b"/block".as_ptr(),
+            path_len: 6,
+            ..input
+        };
+        assert_eq!(
+            unsafe { aurora_phase_ingress(&block_in, &raw mut out) },
+            0
+        );
+        assert_eq!(out.action, AURORA_INGRESS_RESPOND);
+        assert_eq!(out.respond_status, 418);
+
+        // Phase 2 Egress
+        let mut eout = unsafe { std::mem::zeroed::<AuroraEgressOutcome>() };
+        let body = b"{\"message\":\"hello compressed aurora v5 world hello compressed aurora v5 world hello compressed aurora v5 world\"}";
+        let ein = AuroraEgressInput {
+            stage: AURORA_EGRESS_STAGE_HEAD,
+            plan_id: 0,
+            generation: 42,
+            upstream_status: 200,
+            is_websocket: 0,
+            has_content_encoding: 0,
+            _pad0: 0,
+            req_headers: ptr::null(),
+            req_headers_count: 0,
+            _pad1: 0,
+            resp_headers: ptr::null(),
+            resp_headers_count: 0,
+            _pad2: 0,
+            host: b"api.test".as_ptr(),
+            host_len: 8,
+            path: b"/allow".as_ptr(),
+            path_len: 6,
+            method: b"GET".as_ptr(),
+            method_len: 3,
+            query: ptr::null(),
+            query_len: 0,
+            content_type: b"application/json".as_ptr(),
+            content_type_len: 16,
+            content_length: body.len(),
+            accept_encoding: b"gzip".as_ptr(),
+            accept_encoding_len: 4,
+            cache_control: ptr::null(),
+            cache_control_len: 0,
+            etag: ptr::null(),
+            etag_len: 0,
+            req_origin: ptr::null(),
+            req_origin_len: 0,
+            body: ptr::null(),
+            body_len: 0,
+            is_last_chunk: 0,
+            compression_algo: 0,
+            now_ms: 1000,
+            alloc_ctx: (&raw mut arena).cast(),
+            alloc_fn: Some(test_alloc),
+        };
+        assert_eq!(unsafe { aurora_phase_egress(&ein, &raw mut eout) }, 0);
+        assert_eq!(eout.action, AURORA_EGRESS_MUTATED);
+        assert!(eout.headers_count >= 1);
+        assert_eq!(eout.need_body_filter, 1);
+        for h in &eout.headers[..eout.headers_count as usize] {
+            let name = unsafe {
+                std::str::from_utf8(std::slice::from_raw_parts(h.name, h.name_len as usize))
+                    .unwrap()
+            };
+            assert_ne!(name, "x-request-id", "x-request-id must not be injected on egress response");
         }
+
+        let mut ein_body = ein;
+        ein_body.stage = AURORA_EGRESS_STAGE_BODY;
+        ein_body.body = body.as_ptr();
+        ein_body.body_len = body.len();
+        ein_body.is_last_chunk = 1;
+        ein_body.compression_algo = eout.compression_algo;
+        assert_eq!(unsafe { aurora_phase_egress(&ein_body, &raw mut eout) }, 0);
+        assert!(eout.out_body_len > 0 && eout.out_body_len < body.len());
+
+        // Phase 3 Log
+        aurora_in_flight_enter();
+        assert_eq!(aurora_in_flight_count(), 1);
+        aurora_in_flight_leave();
+        assert_eq!(aurora_in_flight_count(), 0);
+        let lin = AuroraLogInput {
+            generation: 42,
+            plan_id: 0,
+            status: 200,
+            _pad0: 0,
+            duration_us: 1200,
+            bytes_in: 128,
+            bytes_out: eout.out_body_len as u64,
+            method: b"GET".as_ptr(),
+            method_len: 3,
+            host: b"api.test".as_ptr(),
+            host_len: 8,
+            path: b"/allow".as_ptr(),
+            path_len: 6,
+            client_ip: b"10.0.0.1".as_ptr(),
+            client_ip_len: 8,
+            request_id: req_id_saved,
+            ingress_time_nanos: ingress_ns_saved,
+        };
+        assert_eq!(unsafe { aurora_phase_log(&lin) }, 0);
+
+        aurora_process_exit();
+        let _ = std::fs::remove_file(&shm_path);
     }
 }
