@@ -1,65 +1,104 @@
-#ifndef GATEWAY_H
-#define GATEWAY_H
+/*
+ *                         +-----------+
+ *                         | module.c  |  config, hooks, 50ms timer
+ *                         +-----+-----+
+ *                               |
+ *          +--------------------+--------------------+
+ *          v                    v                    v
+ *   +-------------+      +-------------+      +-----------+
+ *   |phase_ingress|      |phase_egress |      | phase_log |
+ *   +------+------+      +------+------+      +-----+-----+
+ *          |                    |                   |
+ *          v                    v                   v
+ *   aurora_phase_        aurora_phase_       aurora_phase_
+ *     ingress()            egress()            log() / sync()
+ *          \                    |                  /
+ *           +-------------------+-----------------+
+ *                               v
+ *                         +-----------+
+ *                         | bridge.c  |  r->pool, ctx [152B], headers, cleanup
+ *                         +-----------+
+ */
+
+#ifndef AURORA_GATEWAY_H
+#define AURORA_GATEWAY_H
 
 #include <ngx_config.h>
 #include <ngx_core.h>
 #include <ngx_http.h>
+
 #include "ffi.h"
 
+/* Keep heavy multi-kilobyte FFI stack frames out of pass-through fast paths. */
+#if defined(__GNUC__) || defined(__clang__)
+#define AURORA_NOINLINE __attribute__((noinline))
+#else
+#define AURORA_NOINLINE
+#endif
+
+typedef struct {
+  ngx_flag_t enabled;
+  ngx_str_t  default_upstream;
+} ngx_http_gateway_loc_conf_t;
+
 /*
- * Cấu hình Gateway cho từng location / server block trong NGINX.
- * Hoàn toàn là Phase Bridge, không chứa bất kỳ logic hay cấu hình của extension nào.
+ * Per-request state anchored on r->pool so early aborts, subrequests, and
+ * cross-phase metadata survive without heap allocations or global tables.
  */
 typedef struct {
-  ngx_flag_t enabled; /* Bật/tắt Gateway (on/off) */
-} ngx_http_gateway_conf_t;
+  ngx_flag_t  ingress_done;
+  ngx_flag_t  ingress_responded;
+  ngx_flag_t  in_flight_active;
+  ngx_flag_t  need_body_filter;
+  ngx_flag_t  headers_delayed;
+  ngx_flag_t  body_done;
 
-typedef struct {
-  ngx_str_t target_upstream;
-  ngx_str_t orig_path;
-  ngx_uint_t evaluated;
-  ngx_uint_t in_flight_entered;
-  ngx_uint_t from_cache;
-  uint32_t route_mask;
-  uint32_t compression_algorithm;
-  size_t orig_content_length;
+  uint32_t    plan_id;
+  uint64_t    generation;
+  uint64_t    request_id;
+  uint64_t    ingress_time_nanos;
+
+  uint32_t    compression_algo;
+  uint32_t    max_compress_body_bytes;
+  uint64_t    conn_token;
+  void       *cache_pin_ptr;
+
+  ngx_str_t   upstream_target;
+  ngx_chain_t *buffered_head;
+  ngx_chain_t *buffered_tail;
+  size_t      buffered_bytes;
+
+  ngx_msec_t  start_msec;
 } ngx_http_gateway_ctx_t;
 
-extern ngx_module_t ngx_http_gateway_module;
-
-typedef struct {
-  AuroraReleaseToken token;
-} ngx_http_gateway_conn_token_ctx_t;
-
-void ngx_http_gateway_conn_token_req_cleanup(void *data);
-
-/* Pipeline Access Phase Handler */
-ngx_int_t ngx_http_gateway_handler(ngx_http_request_t *r);
-
-/* Egress Filter Handlers */
+extern ngx_module_t                  ngx_http_gateway_module;
 extern ngx_http_output_header_filter_pt ngx_http_next_header_filter;
 extern ngx_http_output_body_filter_pt   ngx_http_next_body_filter;
-ngx_int_t ngx_http_gateway_header_filter(ngx_http_request_t *r);
-ngx_int_t ngx_http_gateway_body_filter(ngx_http_request_t *r, ngx_chain_t *in);
 
-/* Shared: header lookup callback */
-uint32_t ngx_http_gateway_header_lookup(void *ctx, const uint8_t *name,
-                                        size_t name_len,
-                                        const uint8_t **out_val,
-                                        size_t *out_val_len);
+/* Bridge primitives shared across phase translation units (bridge.c) */
+void                   *ngx_http_gateway_pool_alloc(void *alloc_ctx, size_t len);
+ngx_http_gateway_ctx_t *ngx_http_gateway_ensure_ctx(ngx_http_request_t *r);
+ngx_str_t               ngx_http_gateway_extract_host(const ngx_http_request_t *r);
+void                    ngx_http_gateway_collect_headers(const ngx_list_t *list,
+                                                         AuroraHeader *out,
+                                                         uint32_t *out_count);
+void                    ngx_http_gateway_apply_header_mutations(ngx_pool_t *pool,
+                                                                 ngx_list_t *list,
+                                                                 const AuroraHeader *hdrs,
+                                                                 uint32_t count);
 
-/* NGINX Variable Getters */
-ngx_int_t ngx_http_gateway_variables(ngx_conf_t *cf);
+/* Phase 1: Ingress access checks & dynamic upstream variable (phase_ingress.c) */
+ngx_int_t ngx_http_gateway_ingress_handler(ngx_http_request_t *r);
 ngx_int_t ngx_http_gateway_variable_upstream(ngx_http_request_t *r,
                                              ngx_http_variable_value_t *v,
                                              uintptr_t data);
 
-/* Content and Telemetry Handlers */
-char *ngx_http_gateway_metrics_directive(ngx_conf_t *cf, ngx_command_t *cmd,
-                                         void *conf);
-char *ngx_http_gateway_std_log_directive(ngx_conf_t *cf, ngx_command_t *cmd,
-                                         void *conf);
-ngx_int_t ngx_http_gateway_metrics_handler(ngx_http_request_t *r);
-ngx_int_t ngx_http_gateway_log_handler(ngx_http_request_t *r);
+/* Phase 2: Egress header/body filters (phase_egress.c) */
+ngx_int_t ngx_http_gateway_header_filter(ngx_http_request_t *r);
+ngx_int_t ngx_http_gateway_body_filter(ngx_http_request_t *r, ngx_chain_t *in);
 
-#endif /* GATEWAY_H */
+/* Phase 3 & background worker policy sync (phase_log.c) */
+ngx_int_t ngx_http_gateway_log_handler(ngx_http_request_t *r);
+void      ngx_http_gateway_policy_sync_timer_handler(ngx_event_t *ev);
+
+#endif

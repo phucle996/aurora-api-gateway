@@ -1,0 +1,262 @@
+/*
+ *  NGX_HTTP_ACCESS_PHASE
+ *    |
+ *    v
+ *  ingress_handler(r) --[!enabled]------> NGX_DECLINED
+ *    |                 --[ingress_done]--> NGX_DONE / NGX_DECLINED
+ *    | (0-probe fast exit)
+ *    v
+ *  execute_ingress_phase(r, ctx)  [AURORA_NOINLINE, 5.5 KiB frame]
+ *    |--> aurora_in_flight_enter()
+ *    |--> aurora_phase_ingress(&in, &out)
+ *           |
+ *           +--[RESPOND]--> release(conn_token) --> send_header
+ *           |                                         |-- header_only/err --> finalize_request -> NGX_DONE
+ *           |                                         |-- body_len == 0   --> send_special(LAST) -> finalize -> DONE
+ *           |                                         '-- body_len > 0    --> output_filter(chain) -> finalize -> DONE
+ *           |
+ *           '--[ALLOW]----> upstream_target, limit_rate, rewrite(r->uri, r->args), dirty headers
+ *                             --> NGX_DECLINED (next NGINX phase)
+ */
+
+#include "gateway.h"
+
+static ngx_int_t send_ingress_response(ngx_http_request_t *r,
+                                       ngx_http_gateway_ctx_t *ctx,
+                                       const AuroraIngressOutcome *out) {
+  ngx_int_t status = (ngx_int_t)(out->respond_status ? out->respond_status : NGX_HTTP_FORBIDDEN);
+  /* Mark responded before filtering so Phase 2 skips egress transforms on gateway-generated replies. */
+  ctx->ingress_responded = 1;
+  ctx->cache_pin_ptr     = out->cache_pin_ptr;
+
+  r->headers_out.status = (ngx_uint_t)status;
+  ngx_http_gateway_apply_header_mutations(
+      r->pool, &r->headers_out.headers, out->headers, out->headers_count);
+
+  if (out->respond_kind == AURORA_RESPOND_REDIRECT && out->location != NULL
+      && out->location_len > 0) {
+    ngx_table_elt_t *loc = ngx_list_push(&r->headers_out.headers);
+    if (loc != NULL) {
+      ngx_memzero(loc, sizeof(*loc));
+      loc->hash       = 1;
+      ngx_str_set(&loc->key, "Location");
+      loc->value.len  = out->location_len;
+      loc->value.data = (u_char *)out->location;
+      r->headers_out.location = loc;
+    }
+  }
+
+  if (out->www_authenticate && status == NGX_HTTP_UNAUTHORIZED) {
+    ngx_table_elt_t *wa = ngx_list_push(&r->headers_out.headers);
+    if (wa != NULL) {
+      ngx_memzero(wa, sizeof(*wa));
+      wa->hash = 1;
+      ngx_str_set(&wa->key, "WWW-Authenticate");
+      ngx_str_set(&wa->value, "Bearer");
+      r->headers_out.www_authenticate = wa;
+    }
+  }
+
+  if (out->content_type != NULL && out->content_type_len > 0) {
+    r->headers_out.content_type.len     = out->content_type_len;
+    r->headers_out.content_type.data    = (u_char *)out->content_type;
+    r->headers_out.content_type_len     = out->content_type_len;
+    r->headers_out.content_type_lowcase = NULL;
+  }
+
+  r->headers_out.content_length_n = (off_t)out->respond_body_len;
+  ngx_int_t rc = ngx_http_send_header(r);
+
+  /*
+   * ngx_http_core_access_phase exits run_phases cleanly on NGX_DONE without calling
+   * ngx_http_finalize_request; finalize explicitly here so LOG_PHASE, keep-alive reuse,
+   * HTTP/2 END_STREAM, and NGX_AGAIN write-event continuation all execute properly.
+   */
+  if (rc == NGX_ERROR || rc > NGX_OK || r->header_only) {
+    ngx_http_finalize_request(r, rc);
+    return NGX_DONE;
+  }
+
+  if (out->respond_body_len == 0) {
+    ngx_int_t sp_rc = ngx_http_send_special(r, NGX_HTTP_LAST);
+    ngx_http_finalize_request(r, sp_rc);
+    return NGX_DONE;
+  }
+
+  ngx_buf_t *b = ngx_calloc_buf(r->pool);
+  if (b == NULL) {
+    /* Headers are already on the wire; finalize with NGX_ERROR instead of returning a second 500. */
+    ngx_http_finalize_request(r, NGX_ERROR);
+    return NGX_DONE;
+  }
+  b->pos      = (u_char *)out->respond_body;
+  b->last     = (u_char *)out->respond_body + out->respond_body_len;
+  b->memory   = 1;
+  /* Subrequests must not emit last_buf so NGINX does not prematurely terminate the main stream. */
+  b->last_buf      = (r == r->main) ? 1 : 0;
+  b->last_in_chain = 1;
+
+  ngx_chain_t chain;
+  chain.buf  = b;
+  chain.next = NULL;
+
+  ngx_int_t out_rc = ngx_http_output_filter(r, &chain);
+  ngx_http_finalize_request(r, out_rc);
+  return NGX_DONE;
+}
+
+/* Isolated noinline frame avoids 5.5 KiB stack probe when gateway is off or already resolved. */
+static AURORA_NOINLINE ngx_int_t execute_ingress_phase(ngx_http_request_t *r,
+                                                       ngx_http_gateway_ctx_t *ctx) {
+  if (!ctx->in_flight_active) {
+    ctx->in_flight_active = 1;
+    aurora_in_flight_enter();
+  }
+
+  AuroraHeader in_hdrs[AURORA_MAX_HEADERS];
+  uint32_t     in_hdrs_count = 0;
+  ngx_http_gateway_collect_headers(&r->headers_in.headers, in_hdrs, &in_hdrs_count);
+
+  ngx_str_t host      = ngx_http_gateway_extract_host(r);
+  ngx_str_t client_ip = r->connection->addr_text;
+
+  AuroraIngressInput in;
+  ngx_memzero(&in, sizeof(in));
+  in.alloc_fn         = ngx_http_gateway_pool_alloc;
+  in.alloc_ctx        = r->pool;
+  in.in_headers       = in_hdrs;
+  in.in_headers_count = in_hdrs_count;
+  in.client_ip        = client_ip.data;
+  in.client_ip_len    = client_ip.len;
+  in.host             = host.data;
+  in.host_len         = host.len;
+  in.path             = r->uri.data;
+  in.path_len         = r->uri.len;
+  in.method           = r->method_name.data;
+  in.method_len       = r->method_name.len;
+  in.query            = r->args.data;
+  in.query_len        = r->args.len;
+  in.content_length   =
+      (r->headers_in.content_length_n > 0) ? (uint64_t)r->headers_in.content_length_n : 0;
+  in.header_length    = (uint64_t)r->request_length;
+#if (NGX_HTTP_SSL)
+  in.is_https         = (r->connection->ssl != NULL) ? 1 : 0;
+#endif
+  in.is_websocket     = (r->headers_in.upgrade != NULL) ? 1 : 0;
+  in.is_subrequest    = (r != r->main) ? 1 : 0;
+  /* Entropy is generated lock-free inside Rust SplitMix64; skip glibc mutex-locked random(). */
+  in.random_seed      = 0;
+  in.now_ms           = (uint64_t)ngx_current_msec;
+
+  AuroraIngressOutcome out;
+  ngx_memzero(&out, sizeof(out));
+
+  if (aurora_phase_ingress(&in, &out) != 0) {
+    return NGX_HTTP_INTERNAL_SERVER_ERROR;
+  }
+
+  ctx->ingress_done       = 1;
+  ctx->plan_id            = out.plan_id;
+  ctx->generation         = out.generation;
+  ctx->conn_token         = out.conn_token;
+  ctx->request_id         = out.request_id;
+  ctx->ingress_time_nanos = out.ingress_time_nanos;
+
+  if (out.action == AURORA_INGRESS_RESPOND) {
+    /* Return any acquired concurrency lease before flushing a local error/redirect body. */
+    if (ctx->conn_token != 0) {
+      aurora_release_conn_token(ctx->conn_token);
+      ctx->conn_token = 0;
+    }
+    return send_ingress_response(r, ctx, &out);
+  }
+
+  if (out.target_upstream != NULL && out.target_upstream_len > 0) {
+    ctx->upstream_target.data = (u_char *)out.target_upstream;
+    ctx->upstream_target.len  = out.target_upstream_len;
+  }
+  if (out.rate_limit_bytes_per_sec > 0) {
+    r->limit_rate = (size_t)out.rate_limit_bytes_per_sec;
+  }
+  if (out.rewrite_uri != NULL && out.rewrite_uri_len > 0) {
+    const u_char *qmark = ngx_strlchr((u_char *)out.rewrite_uri,
+                                      (u_char *)out.rewrite_uri + out.rewrite_uri_len, '?');
+    if (qmark != NULL) {
+      r->uri.data  = (u_char *)out.rewrite_uri;
+      r->uri.len   = (size_t)(qmark - out.rewrite_uri);
+      r->args.data = (u_char *)(qmark + 1);
+      r->args.len  = out.rewrite_uri_len - r->uri.len - 1;
+    } else {
+      r->uri.data  = (u_char *)out.rewrite_uri;
+      r->uri.len   = out.rewrite_uri_len;
+      r->args.len  = 0;
+      r->args.data = NULL;
+    }
+    /* Force ngx_http_proxy_module to rebuild upstream URI from r->uri/r->args rather than unparsed_uri. */
+    r->valid_unparsed_uri = 0;
+  }
+  if (out.headers_count > 0) {
+    ngx_http_gateway_apply_header_mutations(
+        r->pool, &r->headers_in.headers, out.headers, out.headers_count);
+  }
+
+  return NGX_DECLINED;
+}
+
+ngx_int_t ngx_http_gateway_ingress_handler(ngx_http_request_t *r) {
+  ngx_http_gateway_loc_conf_t *lcf = ngx_http_get_module_loc_conf(r, ngx_http_gateway_module);
+  if (lcf == NULL || !lcf->enabled) {
+    return NGX_DECLINED;
+  }
+
+  ngx_http_gateway_ctx_t *ctx = ngx_http_gateway_ensure_ctx(r);
+  if (ctx == NULL) {
+    return NGX_HTTP_INTERNAL_SERVER_ERROR;
+  }
+  /* Guard against re-evaluation during internal redirects or $gateway_upstream pre-resolution. */
+  if (ctx->ingress_done) {
+    return ctx->ingress_responded ? NGX_DONE : NGX_DECLINED;
+  }
+
+  return execute_ingress_phase(r, ctx);
+}
+
+ngx_int_t ngx_http_gateway_variable_upstream(ngx_http_request_t *r,
+                                             ngx_http_variable_value_t *v,
+                                             uintptr_t data) {
+  ngx_http_gateway_loc_conf_t *lcf = ngx_http_get_module_loc_conf(r, ngx_http_gateway_module);
+  if (lcf == NULL || !lcf->enabled) {
+    v->not_found = 1;
+    return NGX_OK;
+  }
+
+  ngx_http_gateway_ctx_t *ctx = ngx_http_gateway_ensure_ctx(r);
+  if (ctx == NULL) {
+    return NGX_ERROR;
+  }
+  /* Call execute_ingress_phase directly because enabled + ctx are already verified above. */
+  if (!ctx->ingress_done) {
+    ngx_int_t rc = execute_ingress_phase(r, ctx);
+    if (rc == NGX_ERROR || rc >= NGX_HTTP_SPECIAL_RESPONSE || ctx->ingress_responded) {
+      v->not_found = 1;
+      return NGX_ERROR;
+    }
+  } else if (ctx->ingress_responded) {
+    v->not_found = 1;
+    return NGX_ERROR;
+  }
+
+  ngx_str_t chosen =
+      (ctx->upstream_target.len > 0) ? ctx->upstream_target : lcf->default_upstream;
+  if (chosen.len == 0) {
+    v->not_found = 1;
+    return NGX_OK;
+  }
+
+  v->len          = (unsigned)chosen.len;
+  v->valid        = 1;
+  v->no_cacheable = 0;
+  v->not_found    = 0;
+  v->data         = chosen.data;
+  return NGX_OK;
+}

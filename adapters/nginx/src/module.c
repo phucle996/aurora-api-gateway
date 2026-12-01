@@ -1,167 +1,175 @@
-#include "gateway.h"
+/*
+ *  [Worker Boot]
+ *    init_process --> aurora_abi_version() == 5 --> aurora_process_init(worker)
+ *                                                       |
+ *                                                       +--> sync_timer (50ms)
+ *
+ *  [HTTP Request Hook Wiring]
+ *    ACCESS_PHASE  ---> ngx_http_gateway_ingress_handler
+ *    $var resolve  ---> ngx_http_gateway_variable_upstream ($gateway_upstream)
+ *    header_filter ---> ngx_http_gateway_header_filter ---> next_header_filter
+ *    body_filter   ---> ngx_http_gateway_body_filter   ---> next_body_filter
+ *    LOG_PHASE     ---> ngx_http_gateway_log_handler    (keeps core access_log)
+ *
+ *  [Worker Exit]
+ *    exit_process  ---> del(sync_timer) --> aurora_process_exit()
+ */
 
-static ngx_int_t ngx_http_gateway_init(ngx_conf_t *cf);
-static void *ngx_http_gateway_create_conf(ngx_conf_t *cf);
-static char *ngx_http_gateway_merge_conf(ngx_conf_t *cf, void *parent,
-                                         void *child);
-static ngx_int_t ngx_http_gateway_init_process(ngx_cycle_t *cycle);
-static void ngx_http_gateway_exit_process(ngx_cycle_t *cycle);
+#include "gateway.h"
 
 ngx_http_output_header_filter_pt ngx_http_next_header_filter;
 ngx_http_output_body_filter_pt   ngx_http_next_body_filter;
 
+static ngx_event_t sync_timer;
+static ngx_str_t   gateway_upstream_var_name = ngx_string("gateway_upstream");
+
+static void      *ngx_http_gateway_create_loc_conf(ngx_conf_t *cf);
+static char      *ngx_http_gateway_merge_loc_conf(ngx_conf_t *cf, void *parent, void *child);
+static ngx_int_t  ngx_http_gateway_preconfiguration(ngx_conf_t *cf);
+static ngx_int_t  ngx_http_gateway_postconfiguration(ngx_conf_t *cf);
+static ngx_int_t  ngx_http_gateway_init_process(ngx_cycle_t *cycle);
+static void       ngx_http_gateway_exit_process(ngx_cycle_t *cycle);
+
 static ngx_command_t ngx_http_gateway_commands[] = {
-    /* Gateway Core Directives */
-    {ngx_string("gateway"),
-     NGX_HTTP_MAIN_CONF | NGX_HTTP_SRV_CONF | NGX_HTTP_LOC_CONF | NGX_CONF_FLAG,
-     ngx_conf_set_flag_slot, NGX_HTTP_LOC_CONF_OFFSET,
-     offsetof(ngx_http_gateway_conf_t, enabled), NULL},
+    {
+        ngx_string("gateway"),
+        NGX_HTTP_MAIN_CONF | NGX_HTTP_SRV_CONF | NGX_HTTP_LOC_CONF | NGX_CONF_FLAG,
+        ngx_conf_set_flag_slot,
+        NGX_HTTP_LOC_CONF_OFFSET,
+        offsetof(ngx_http_gateway_loc_conf_t, enabled),
+        NULL
+    },
+    {
+        ngx_string("gateway_upstream"),
+        NGX_HTTP_SRV_CONF | NGX_HTTP_LOC_CONF | NGX_CONF_TAKE1,
+        ngx_conf_set_str_slot,
+        NGX_HTTP_LOC_CONF_OFFSET,
+        offsetof(ngx_http_gateway_loc_conf_t, default_upstream),
+        NULL
+    },
+    ngx_null_command
+};
 
-    /* Metrics Directive */
-    {ngx_string("gateway_metrics"), NGX_HTTP_LOC_CONF | NGX_CONF_NOARGS,
-     ngx_http_gateway_metrics_directive, 0, 0, NULL},
-
-    /* Standard Stream & Structured Log Directive */
-    {ngx_string("gateway_std_log"),
-     NGX_HTTP_MAIN_CONF | NGX_HTTP_SRV_CONF | NGX_HTTP_LOC_CONF | NGX_CONF_TAKE1,
-     ngx_http_gateway_std_log_directive, 0, 0, NULL},
-
-    ngx_null_command};
-
-static ngx_http_module_t ngx_http_gateway_context = {
-    ngx_http_gateway_variables,   /* preconfiguration */
-    ngx_http_gateway_init,        /* postconfiguration */
-    NULL,                         /* create main configuration */
-    NULL,                         /* init main configuration */
-    NULL,                         /* create server configuration */
-    NULL,                         /* merge server configuration */
-    ngx_http_gateway_create_conf, /* create location configuration */
-    ngx_http_gateway_merge_conf   /* merge location configuration */
+static ngx_http_module_t ngx_http_gateway_module_ctx = {
+    ngx_http_gateway_preconfiguration,
+    ngx_http_gateway_postconfiguration,
+    NULL,
+    NULL,
+    NULL,
+    NULL,
+    ngx_http_gateway_create_loc_conf,
+    ngx_http_gateway_merge_loc_conf
 };
 
 ngx_module_t ngx_http_gateway_module = {
     NGX_MODULE_V1,
-    &ngx_http_gateway_context,     /* module context */
-    ngx_http_gateway_commands,     /* module directives */
-    NGX_HTTP_MODULE,               /* module type */
-    NULL,                          /* init master */
-    NULL,                          /* init module */
-    ngx_http_gateway_init_process, /* init process */
-    NULL,                          /* init thread */
-    NULL,                          /* exit thread */
-    ngx_http_gateway_exit_process, /* exit process */
-    NULL,                          /* exit master */
-    NGX_MODULE_V1_PADDING};
+    &ngx_http_gateway_module_ctx,
+    ngx_http_gateway_commands,
+    NGX_HTTP_MODULE,
+    NULL,
+    NULL,
+    ngx_http_gateway_init_process,
+    NULL,
+    NULL,
+    ngx_http_gateway_exit_process,
+    NULL,
+    NGX_MODULE_V1_PADDING
+};
 
-static void *ngx_http_gateway_create_conf(ngx_conf_t *cf) {
-  ngx_http_gateway_conf_t *conf = ngx_pcalloc(cf->pool, sizeof(*conf));
-  if (conf == NULL) {
+static void *ngx_http_gateway_create_loc_conf(ngx_conf_t *cf) {
+  ngx_http_gateway_loc_conf_t *lcf =
+      ngx_pcalloc(cf->pool, sizeof(ngx_http_gateway_loc_conf_t));
+  if (lcf == NULL) {
     return NULL;
   }
-  conf->enabled = NGX_CONF_UNSET;
-  return conf;
+  lcf->enabled = NGX_CONF_UNSET;
+  return lcf;
 }
 
-static char *ngx_http_gateway_merge_conf(ngx_conf_t *cf, void *parent,
-                                         void *child) {
-  ngx_http_gateway_conf_t *prev = parent, *conf = child;
+static char *ngx_http_gateway_merge_loc_conf(ngx_conf_t *cf, void *parent, void *child) {
+  ngx_http_gateway_loc_conf_t *prev = parent;
+  ngx_http_gateway_loc_conf_t *conf = child;
+
   ngx_conf_merge_value(conf->enabled, prev->enabled, 0);
+  ngx_conf_merge_str_value(conf->default_upstream, prev->default_upstream, "");
   return NGX_CONF_OK;
 }
 
-static ngx_int_t ngx_http_gateway_init(ngx_conf_t *cf) {
-  ngx_http_core_main_conf_t *main;
-  ngx_http_handler_pt *handler;
-
-  /* Kiểm tra phiên bản ABI giữa C adapter và Rust FFI boundary */
-  if (aurora_gateway_abi_version() != 4) {
-    return NGX_ERROR;
-  }
-
-  /* Đăng ký handler vào Access Phase của NGINX */
-  main = ngx_http_conf_get_module_main_conf(cf, ngx_http_core_module);
-  handler = ngx_array_push(&main->phases[NGX_HTTP_ACCESS_PHASE].handlers);
-  if (handler == NULL) {
-    return NGX_ERROR;
-  }
-  *handler = ngx_http_gateway_handler;
-
+static ngx_int_t ngx_http_gateway_preconfiguration(ngx_conf_t *cf) {
   /*
-   * TRIỆT TIÊU HOÀN TOÀN NGINX NATIVE LOG HANDLER:
-   * Loại bỏ toàn bộ handler của ngx_http_log_module khỏi NGX_HTTP_LOG_PHASE.
-   * Ngăn NGINX thực thi ngx_http_log_handler và kiểm tra lcf->off trên hot path,
-   * triệt tiêu hoàn toàn 100% chi phí CPU của module log NGINX cũ dù access_log on hay off.
+   * Mark $gateway_upstream NOCACHEABLE so internal redirects and rewrite loops
+   * re-resolve the upstream target after policy evaluation instead of pinning stale values.
    */
-  main->phases[NGX_HTTP_LOG_PHASE].handlers.nelts = 0;
-
-  /* Đăng ký handler duy nhất vào Log Phase của NGINX */
-  handler = ngx_array_push(&main->phases[NGX_HTTP_LOG_PHASE].handlers);
-  if (handler == NULL) {
+  ngx_http_variable_t *var = ngx_http_add_variable(
+      cf, &gateway_upstream_var_name, NGX_HTTP_VAR_CHANGEABLE | NGX_HTTP_VAR_NOCACHEABLE);
+  if (var == NULL) {
     return NGX_ERROR;
   }
-  *handler = ngx_http_gateway_log_handler;
+  var->get_handler = ngx_http_gateway_variable_upstream;
+  return NGX_OK;
+}
 
-  /* Đăng ký Header Filter và Body Filter vào NGINX filter chain */
+static ngx_int_t ngx_http_gateway_postconfiguration(ngx_conf_t *cf) {
+  ngx_http_core_main_conf_t *cmcf =
+      ngx_http_conf_get_module_main_conf(cf, ngx_http_core_module);
+  if (cmcf == NULL) {
+    return NGX_ERROR;
+  }
+
+  /* Run after rewrite/server matching so final URI and location conf are settled. */
+  ngx_http_handler_pt *h = ngx_array_push(&cmcf->phases[NGX_HTTP_ACCESS_PHASE].handlers);
+  if (h == NULL) {
+    return NGX_ERROR;
+  }
+  *h = ngx_http_gateway_ingress_handler;
+
+  /* Wrap global filter head so our egress headers/body mutations execute before transport write. */
   ngx_http_next_header_filter = ngx_http_top_header_filter;
-  ngx_http_top_header_filter = ngx_http_gateway_header_filter;
+  ngx_http_top_header_filter  = ngx_http_gateway_header_filter;
 
   ngx_http_next_body_filter = ngx_http_top_body_filter;
-  ngx_http_top_body_filter = ngx_http_gateway_body_filter;
+  ngx_http_top_body_filter  = ngx_http_gateway_body_filter;
+
+  /* Registering an explicit LOG_PHASE handler avoids hijacking ngx_http_log_module access logs. */
+  h = ngx_array_push(&cmcf->phases[NGX_HTTP_LOG_PHASE].handlers);
+  if (h == NULL) {
+    return NGX_ERROR;
+  }
+  *h = ngx_http_gateway_log_handler;
 
   return NGX_OK;
 }
 
-/* ========================================================================== */
-/* Process Lifecycle & Out-of-band Policy Sync Timer                          */
-/* ========================================================================== */
-
-static ngx_event_t gateway_policy_sync_event;
-
-static void ngx_http_gateway_policy_sync_handler(ngx_event_t *ev) {
-  aurora_gateway_policy_sync();
-
-  if (!ngx_terminate && !ngx_quit) {
-    ev->cancelable = 1;
-    ngx_add_timer(ev, 50);
-  }
-}
-
 static ngx_int_t ngx_http_gateway_init_process(ngx_cycle_t *cycle) {
-  if (aurora_gateway_process_init((uint32_t)ngx_worker) != 0) {
-    ngx_log_error(NGX_LOG_WARN, cycle->log, 0,
-                  "Gateway: failed to initialize process substrates on worker %ui",
-                  ngx_worker);
+  /*
+   * Guard against binary skew between dynamic .so and libaurora_ffi.a before
+   * touching shared-memory arenas or registering per-worker telemetry lanes.
+   */
+  if (aurora_abi_version() != AURORA_ABI_VERSION) {
+    ngx_log_error(NGX_LOG_EMERG, cycle->log, 0,
+                  "aurora-ffi ABI version mismatch: expected %d, got %ud",
+                  AURORA_ABI_VERSION, aurora_abi_version());
+    return NGX_ERROR;
   }
 
-  if (ngx_worker == 0) {
-    uint32_t caps = aurora_gateway_probe_kernel();
-    ngx_log_error(NGX_LOG_NOTICE, cycle->log, 0,
-                  "Gateway: kernel acceleration capabilities: 0x%04uxd "
-                  "(notsent_lowat=%d, cpu_affinity=%d, busy_poll=%d, user_timeout=%d, fastopen=%d, bbr=%d)",
-                  caps,
-                  (caps & AURORA_CAP_TCP_NOTSENT_LOWAT) != 0,
-                  (caps & AURORA_CAP_SO_INCOMING_CPU) != 0,
-                  (caps & AURORA_CAP_SO_BUSY_POLL) != 0,
-                  (caps & AURORA_CAP_TCP_USER_TIMEOUT) != 0,
-                  (caps & AURORA_CAP_TCP_FASTOPEN) != 0,
-                  (caps & AURORA_CAP_TCP_BBR) != 0);
+  if (aurora_process_init((uint32_t)ngx_worker) != 0) {
+    ngx_log_error(NGX_LOG_EMERG, cycle->log, 0, "aurora_process_init failed");
+    return NGX_ERROR;
   }
 
-  /* Đăng ký timer kiểm tra cập nhật policy out-of-band trong event loop (50ms) */
-  ngx_memzero(&gateway_policy_sync_event, sizeof(ngx_event_t));
-  gateway_policy_sync_event.handler = ngx_http_gateway_policy_sync_handler;
-  gateway_policy_sync_event.log = cycle->log;
-  gateway_policy_sync_event.data = cycle;
-  gateway_policy_sync_event.cancelable = 1;
-  ngx_add_timer(&gateway_policy_sync_event, 50);
+  /* Initial sync timer fires quickly so workers converge promptly after reload/spawn. */
+  ngx_memzero(&sync_timer, sizeof(sync_timer));
+  sync_timer.handler = ngx_http_gateway_policy_sync_timer_handler;
+  sync_timer.log     = cycle->log;
+  sync_timer.data    = NULL;
+  ngx_add_timer(&sync_timer, 50);
 
   return NGX_OK;
 }
 
 static void ngx_http_gateway_exit_process(ngx_cycle_t *cycle) {
-  (void)cycle;
-  if (gateway_policy_sync_event.timer_set) {
-    ngx_del_timer(&gateway_policy_sync_event);
+  if (sync_timer.timer_set) {
+    ngx_del_timer(&sync_timer);
   }
-  aurora_gateway_process_exit();
+  aurora_process_exit();
 }
