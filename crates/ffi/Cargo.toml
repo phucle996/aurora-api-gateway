@@ -22,4 +22,4 @@ bytes = "1.10"
 tokio = { version = "1.43", features = ["rt", "sync", "time", "macros"] }
 
 [dev-dependencies]
-jsonwebtoken = { version = "11", default-features = false, features = ["rust_crypto", "use_pem"] }
+jsonwebtoken = { version = "12", default-features = false, features = ["rust_crypto", "use_pem"] }
