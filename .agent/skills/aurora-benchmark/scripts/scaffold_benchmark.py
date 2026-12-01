@@ -18,22 +18,26 @@ Specification and verified compiler/microbenchmark ledger for [`{id}`]({source_r
 
 ---
 
-## 1. Environment & Measurement Scope
+## 1. Environment & Shaped KVM Baseline Floor
 
-- **CPU Model / Topology**: *[Pending Setup]*
-- **Worker Isolation (`taskset` / `worker_cpu_affinity`)**: *[Pending Setup]*
+- **CPU Model / vCPU Pinning (`vcpupin` 1:1, SMT off)**: *[Pending Setup]*
+- **Active `tc netem` Profile (Mandatory)**: *[TBD]* (e.g. `4ms ± 0.5ms` one-way, `0.02%` loss, `1gbit`)
+- **Guest CPU Steal (`%st`)**: *[TBD]* (Target `< 0.10%`)
+- **Shaped Fabric RTT (`ping` P50 / P99)**: *[TBD]* | **Shaped `iperf3` Ceiling**: *[TBD]*
+- **vPMU Accessible (`perf_event_paranoid <= 2`)**: *[TBD]*
+- **Snapshot Anchor**: `virsh snapshot-revert <vm2> clean-baseline` + `tc qdisc replace` before each proxy candidate and clean revert on exit.
 - **Zero-Alloc Invariant**: Request serving hot path avoids glibc `malloc`/`free` and Rust heap escapes (`audit_asm.py`).
 
 ---
 
-## 2. Benchmark Matrix
+## 2. Benchmark & Comparative A/B Matrix
 
-| Scenario | Workload | Purpose | Status |
-|---|---|---|---|
-| **BM-01: Fast-Path Bypass** | `gateway off;` / empty plugin slices | Verify `0` stack probe & dispatch floor | *[TBD]* |
-| **BM-02: Ingress + Header Marshal** | `N ∈ {{8, 32, 64}}` headers, `SET` mutations | Verify $O(K \\cdot N)$ scan & `r->pool` allocation | *[TBD]* |
-| **BM-03: Egress Body Buffering** | Compressed JSON (`<= 2 MiB`) vs streaming `> 2 MiB` | Verify bounded buffering & fail-open switch | *[TBD]* |
-| **BM-04: Pinned-Core HTTP Delta** | `vanilla NGINX` vs `gateway off` vs `gateway on` (`oha`/`wrk`) | Measure marginal HTTP req/s & P99 delta | *[TBD]* |
+| Scenario / Candidate | Workload | Throughput (req/s) | P50 / P99 (ms) | `%st` / RSS Delta | Status |
+|---|---|---:|---:|---:|---|
+| **BM-00: KVM Fabric + Vanilla NGINX Baseline** | `gateway off;` / direct passthrough | *[TBD]* | *[TBD]* | *[TBD]* | *[TBD]* |
+| **BM-01: Aurora (Fast-Path / 0-Plugin)** | `gateway on;` empty slices | *[TBD]* | *[TBD]* | *[TBD]* | *[TBD]* |
+| **BM-02: Aurora (Ingress + Egress Pipeline)** | `N ∈ {{8, 32, 64}}` headers, plugins active | *[TBD]* | *[TBD]* | *[TBD]* | *[TBD]* |
+| **BM-03: Proxy B Comparison (Envoy / Kong / APISIX)** | Identical traffic after snapshot revert | *[TBD]* | *[TBD]* | *[TBD]* | *[TBD]* |
 
 ---
 

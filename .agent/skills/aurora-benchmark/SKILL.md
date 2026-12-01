@@ -47,8 +47,15 @@ When measuring `ngx_http_gateway_module.so` locally without KVM jitter:
 - Measure 4 baselines: `vanilla NGINX` -> `gateway off;` -> `gateway on; (0-plugin)` -> `gateway on; (hm + gzip)`. The marginal delta isolates real HTTP dispatch + FFI + telemetry cost.
 - Check `/proc/sys/kernel/perf_event_paranoid` before running `perf stat` / `perf record` (Ubuntu hosts with value `4` block unprivileged PMU counters; fall back cleanly to `rusage`, `/proc/<pid>/stat`, `oha --output-format json`, and `audit_asm.py` instead of guessing PMU counts).
 
-### 1.3 Isolated Cloud / Dual-Node Profiling
-See [references/KERNEL_TUNING_GUIDE.md](references/KERNEL_TUNING_GUIDE.md) and [references/PMU_HARDWARE_COUNTERS.md](references/PMU_HARDWARE_COUNTERS.md) when a dedicated dual-node Linux testbed is available (`performance` governor, SMT off, IRQ affinity isolated from worker cores).
+### 1.3 Dual-VM KVM A/B, `tc` Network Emulation & Snapshot Pattern
+When comparing **Aurora** (`Proxy A`) against other gateways (`Vanilla NGINX`, `Envoy`, `Kong`, `APISIX`, `HAProxy`) across two isolated KVM virtual machines (**VM1 = Load Generator**, **VM2 = Gateway DUT**):
+- Follow the pattern in [references/KVM_DUAL_VM_PATTERN.md](references/KVM_DUAL_VM_PATTERN.md) and automate via `scripts/run_kvm_ab.py`:
+  1. Revert VM2 to its clean baseline snapshot (`virsh snapshot-revert <vm2> clean-baseline`) and **apply mandatory `tc netem` shaping** on VM1 & VM2 (never test over unshaped virtio-net memory-bus latency!).
+  2. Measure shaped KVM fabric floor first: verify `tc qdisc show`, guest steal `%st` (`/proc/stat`, target `< 0.10%`), shaped inter-VM `ping` RTT (`L_tc`), capped `iperf3` rate (`B_tc`), and guest `vPMU` (`perf stat`).
+  3. Run candidate proxies sequentially with a **full snapshot revert + VM2 `tc` re-apply between every candidate**, then compute deltas above shaped wire & Vanilla NGINX / Proxy B.
+  4. Clear VM1 `tc` qdisc and revert VM2 back to `clean-baseline` when the suite finishes.
+
+See [references/KERNEL_TUNING_GUIDE.md](references/KERNEL_TUNING_GUIDE.md) and [references/PMU_HARDWARE_COUNTERS.md](references/PMU_HARDWARE_COUNTERS.md) for host/guest tuning (`performance` governor, 1:1 `vcpupin` without SMT overlap, IRQ isolation).
 
 ---
 
@@ -78,7 +85,13 @@ perf report --stdio --no-children > /tmp/perf_report.txt
 python3 .agent/skills/aurora-benchmark/scripts/analyze_perf.py /tmp/perf_report.txt --markdown
 ```
 
-### 2.3 Scaffold `BENCHMARK.md` (`scripts/scaffold_benchmark.py`)
+### 2.3 Run KVM Dual-VM A/B Suite (`scripts/run_kvm_ab.py`)
+```bash
+python3 .agent/skills/aurora-benchmark/scripts/run_kvm_ab.py --print-default-config > /tmp/kvm_suite.json
+python3 .agent/skills/aurora-benchmark/scripts/run_kvm_ab.py --config /tmp/kvm_suite.json --dry-run
+```
+
+### 2.4 Scaffold `BENCHMARK.md` (`scripts/scaffold_benchmark.py`)
 ```bash
 python3 .agent/skills/aurora-benchmark/scripts/scaffold_benchmark.py \
   --name "C ABI Adapter" \
