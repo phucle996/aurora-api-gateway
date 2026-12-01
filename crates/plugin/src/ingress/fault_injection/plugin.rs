@@ -7,7 +7,7 @@
 //!     ├─► 3. Scope check (`IpRangeMatcher` + pre-hashed `FaultHeaderMatchRule`)
 //!     ├─► 4. Single XorShift64* roll (shared across fractional delay and abort thresholds)
 //!     └─► 5. On abort: stamp MSB bypass header `x-velda-fault: abort` in `req.headers`
-//!            and return Action::Status(InternalStatus) (or Delay(dur, Action::Status(..)))
+//!            and return Action::Respond(LocalResponse) (or Delay(dur, Action::Respond(..)))
 //!            -> Protocol crate (`aurora-http1/2/3`, `aurora-grpc`) renders wire status & body
 //! ```
 
@@ -15,8 +15,9 @@ use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use http::StatusCode;
 use http::header::HeaderName;
-use aurora_engine::{Action, InternalStatus, L7Request};
+use aurora_engine::{Action, L7Request, LocalResponse};
 
 use crate::capability::{AccessLevel, PluginCapability, SupportedProtocols};
 use crate::config::PluginConfig;
@@ -153,22 +154,22 @@ impl FaultDelayConfig {
 pub struct FaultAbortConfig {
     /// Pre-computed integer threshold in `0..=u32::MAX`.
     threshold: u32,
-    /// Protocol-agnostic internal status code rendered natively by downstream protocol crates.
-    pub status: InternalStatus,
+    /// HTTP error status code (`400..=599`) returned on abort.
+    pub status: StatusCode,
 }
 
 impl FaultAbortConfig {
-    /// Creates a new validated abort configuration returning an aborted [`InternalStatus`].
-    pub fn new(percentage: f64, status: InternalStatus) -> Result<Self, String> {
+    /// Creates a new validated abort configuration returning an HTTP error [`StatusCode`] (`400..=599`).
+    pub fn new(percentage: f64, status: StatusCode) -> Result<Self, String> {
         if !(0.0..=100.0).contains(&percentage) {
             return Err(format!(
                 "Abort percentage must be between 0.0 and 100.0, got {percentage}"
             ));
         }
-        if !status.is_aborted() {
+        if !(400..=599).contains(&status.as_u16()) {
             return Err(format!(
-                "Abort InternalStatus must be an aborted state, got '{}'",
-                status.as_str()
+                "Abort HTTP status must be between 400 and 599, got {}",
+                status.as_u16()
             ));
         }
         Ok(Self {
@@ -181,10 +182,10 @@ impl FaultAbortConfig {
     #[inline]
     pub fn evaluate_with_roll(
         &self,
-        override_status: Option<InternalStatus>,
+        override_status: Option<StatusCode>,
         roll32: u32,
-    ) -> Option<InternalStatus> {
-        if let Some(status) = override_status.filter(|s| s.is_aborted()) {
+    ) -> Option<StatusCode> {
+        if let Some(status) = override_status.filter(|s| (400..=599).contains(&s.as_u16())) {
             return Some(status);
         }
         if self.threshold == 0 || (self.threshold < u32::MAX && roll32 >= self.threshold) {
@@ -195,7 +196,7 @@ impl FaultAbortConfig {
 
     /// Evaluates whether this request should be aborted.
     #[inline]
-    pub fn evaluate(&self, override_status: Option<InternalStatus>) -> Option<InternalStatus> {
+    pub fn evaluate(&self, override_status: Option<StatusCode>) -> Option<StatusCode> {
         let roll32 = if override_status.is_none() && self.threshold > 0 && self.threshold < u32::MAX
         {
             fast_random_u64() as u32
@@ -306,22 +307,22 @@ impl FaultInjectionPlugin {
         };
 
         let abort_cfg = if cfg.abort.enabled && cfg.abort.percentage > 0 {
-            let status =
-                InternalStatus::from_name(&cfg.abort.internal_status).ok_or_else(|| {
-                    PluginError::Config(format!(
-                        "Plugin '{}': invalid abort.internal_status '{}'",
-                        config.id, cfg.abort.internal_status
-                    ))
-                })?;
+            let status = StatusCode::from_u16(cfg.abort.http_status).map_err(|_| {
+                PluginError::Config(format!(
+                    "Plugin '{}': invalid abort.http_status {}",
+                    config.id, cfg.abort.http_status
+                ))
+            })?;
             Some(
                 FaultAbortConfig::new(cfg.abort.percentage as f64, status).map_err(|e| {
                     PluginError::Config(format!("Plugin '{}': abort error: {e}", config.id))
                 })?,
             )
         } else if cfg.scope.allow_header_override {
-            let default_status = InternalStatus::from_name(&cfg.abort.internal_status)
-                .filter(|s| s.is_aborted())
-                .unwrap_or(InternalStatus::ServiceUnavailable);
+            let default_status = StatusCode::from_u16(cfg.abort.http_status)
+                .ok()
+                .filter(|s| (400..=599).contains(&s.as_u16()))
+                .unwrap_or(StatusCode::SERVICE_UNAVAILABLE);
             Some(FaultAbortConfig::new(0.0, default_status).map_err(|e| {
                 PluginError::Config(format!(
                     "Plugin '{}': abort override init error: {e}",
@@ -399,16 +400,25 @@ impl PreUpstreamPlugin for FaultInjectionPlugin {
             .as_ref()
             .and_then(|a| a.evaluate_with_roll(override_abort, r as u32));
 
-        // Step 5: Stamp bypass header on abort and return Action::Status(InternalStatus).
+        // Step 5: Stamp bypass header on abort and return Action::Respond(LocalResponse).
         match (delay_dur, abort_status) {
             (Some(dur), Some(status)) => {
                 req.headers.insert_bypass_static(b"x-velda-fault", b"abort");
-                Action::delay(dur, Action::Status(status))
+                Action::delay(
+                    dur,
+                    Action::Respond(LocalResponse::from_bytes(
+                        status,
+                        format!("{{\"error\":\"fault_injected\",\"status\":{}}}", status.as_u16()),
+                    )),
+                )
             }
             (Some(dur), None) => Action::delay(dur, Action::Continue),
             (None, Some(status)) => {
                 req.headers.insert_bypass_static(b"x-velda-fault", b"abort");
-                Action::Status(status)
+                Action::Respond(LocalResponse::from_bytes(
+                    status,
+                    format!("{{\"error\":\"fault_injected\",\"status\":{}}}", status.as_u16()),
+                ))
             }
             (None, None) => Action::Continue,
         }
@@ -433,18 +443,18 @@ mod tests {
 
     #[test]
     fn test_abort_config_validation() {
-        assert!(FaultAbortConfig::new(101.0, InternalStatus::ServiceUnavailable).is_err());
-        assert!(FaultAbortConfig::new(-0.1, InternalStatus::ServiceUnavailable).is_err());
-        assert!(FaultAbortConfig::new(100.0, InternalStatus::Completed).is_err());
+        assert!(FaultAbortConfig::new(101.0, StatusCode::SERVICE_UNAVAILABLE).is_err());
+        assert!(FaultAbortConfig::new(-0.1, StatusCode::SERVICE_UNAVAILABLE).is_err());
+        assert!(FaultAbortConfig::new(100.0, StatusCode::OK).is_err());
 
-        let cfg = FaultAbortConfig::new(100.0, InternalStatus::ServiceUnavailable).unwrap();
-        assert_eq!(cfg.evaluate(None), Some(InternalStatus::ServiceUnavailable));
+        let cfg = FaultAbortConfig::new(100.0, StatusCode::SERVICE_UNAVAILABLE).unwrap();
+        assert_eq!(cfg.evaluate(None), Some(StatusCode::SERVICE_UNAVAILABLE));
 
-        let zero = FaultAbortConfig::new(0.0, InternalStatus::InternalError).unwrap();
+        let zero = FaultAbortConfig::new(0.0, StatusCode::INTERNAL_SERVER_ERROR).unwrap();
         assert_eq!(zero.evaluate(None), None);
         assert_eq!(
-            zero.evaluate(Some(InternalStatus::UpstreamTimeout)),
-            Some(InternalStatus::UpstreamTimeout)
+            zero.evaluate(Some(StatusCode::GATEWAY_TIMEOUT)),
+            Some(StatusCode::GATEWAY_TIMEOUT)
         );
     }
 
@@ -472,7 +482,7 @@ mod tests {
             ip_matcher: Some(IpRangeMatcher::from_cidrs(&["10.0.0.0/8".to_string()]).unwrap()),
             ..Default::default()
         };
-        let abort = FaultAbortConfig::new(100.0, InternalStatus::ServiceUnavailable).unwrap();
+        let abort = FaultAbortConfig::new(100.0, StatusCode::SERVICE_UNAVAILABLE).unwrap();
         let scoped = FaultInjectionPlugin::new("fault-scoped", condition, None, Some(abort));
 
         let mut headers = HeaderView::empty();
@@ -491,7 +501,7 @@ mod tests {
         ));
         assert!(req_outside.headers.bypass_get("x-velda-fault").is_none());
 
-        // Matching request receives bypass header + Action::Status(ServiceUnavailable)
+        // Matching request receives bypass header + Action::Respond(504)
         let mut req = L7Request::new(
             Method::POST,
             Uri::from_static("/pkg.Svc/Call"),
@@ -503,17 +513,23 @@ mod tests {
             "fault-both",
             FaultCondition::default(),
             Some(FaultDelayConfig::new(100.0, 300, 300).unwrap()),
-            Some(FaultAbortConfig::new(100.0, InternalStatus::UpstreamTimeout).unwrap()),
+            Some(FaultAbortConfig::new(100.0, StatusCode::GATEWAY_TIMEOUT).unwrap()),
         );
         match both.on_upstream_request(&mut req, &mut target) {
             Action::Delay { duration, and_then } => {
                 assert_eq!(duration, Duration::from_millis(300));
-                assert!(matches!(
-                    *and_then,
-                    Action::Status(InternalStatus::UpstreamTimeout)
-                ));
+                match *and_then {
+                    Action::Respond(resp) => {
+                        assert_eq!(resp.status, StatusCode::GATEWAY_TIMEOUT);
+                        assert_eq!(
+                            resp.body.as_slice(),
+                            br#"{"error":"fault_injected","status":504}"#
+                        );
+                    }
+                    other => panic!("Expected Action::Respond(504), got {other:?}"),
+                }
             }
-            other => panic!("Expected Action::Delay(Action::Status), got {other:?}"),
+            other => panic!("Expected Action::Delay(Action::Respond), got {other:?}"),
         }
         assert!(req.headers.get("x-velda-fault").is_none());
         assert_eq!(req.headers.bypass_get("x-velda-fault").unwrap(), b"abort");
@@ -534,7 +550,7 @@ mod tests {
             "fault-override",
             condition,
             Some(FaultDelayConfig::new(0.0, 100, 200).unwrap()),
-            Some(FaultAbortConfig::new(0.0, InternalStatus::InternalError).unwrap()),
+            Some(FaultAbortConfig::new(0.0, StatusCode::INTERNAL_SERVER_ERROR).unwrap()),
         );
         assert_eq!(
             plugin.supported_protocols(),
@@ -551,7 +567,7 @@ mod tests {
         headers.insert(HeaderName::from_static("x-fault-delay-ms"), b"400");
         headers.insert(
             HeaderName::from_static("x-fault-abort-status"),
-            b"rate_limited",
+            b"429",
         );
         let mut req = L7Request::new(
             Method::GET,
@@ -564,12 +580,18 @@ mod tests {
         match plugin.on_upstream_request(&mut req, &mut target) {
             Action::Delay { duration, and_then } => {
                 assert_eq!(duration, Duration::from_millis(400));
-                assert!(matches!(
-                    *and_then,
-                    Action::Status(InternalStatus::RateLimited)
-                ));
+                match *and_then {
+                    Action::Respond(resp) => {
+                        assert_eq!(resp.status, StatusCode::TOO_MANY_REQUESTS);
+                        assert_eq!(
+                            resp.body.as_slice(),
+                            br#"{"error":"fault_injected","status":429}"#
+                        );
+                    }
+                    other => panic!("Expected Action::Respond(429), got {other:?}"),
+                }
             }
-            other => panic!("Expected Action::Delay(Action::Status), got {other:?}"),
+            other => panic!("Expected Action::Delay(Action::Respond), got {other:?}"),
         }
         assert!(!req.headers.contains_key("x-fault-delay-ms"));
         assert!(!req.headers.contains_key("x-fault-abort-status"));
@@ -595,7 +617,7 @@ mod tests {
             },
             "abort": {
                 "enabled": true,
-                "internal_status": "service_unavailable",
+                "http_status": 503,
                 "percentage": 10
             }
         });

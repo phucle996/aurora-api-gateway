@@ -34,7 +34,8 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use http::header::{HeaderName, HeaderValue};
-use aurora_engine::{Action, HeaderKey, InternalStatus, L7Request};
+use http::StatusCode;
+use aurora_engine::{Action, HeaderKey, L7Request, LocalResponse};
 use aurora_etp::EtpInstance;
 
 use super::cache::{CacheLookupKind, ColdOutcome, IntrospectionCache, MAX_OAUTH2_TOKEN_BYTES};
@@ -182,7 +183,10 @@ impl Oauth2IntrospectionPlugin {
     fn reject_missing_token(req: &mut L7Request<'_>) -> Action {
         req.headers
             .insert_bypass(http::header::WWW_AUTHENTICATE, WWW_AUTH_MISSING.as_bytes());
-        Action::Status(InternalStatus::Unauthorized)
+        Action::Respond(LocalResponse::json_error(
+            StatusCode::UNAUTHORIZED,
+            br#"{"error":"unauthorized"}"#,
+        ))
     }
 
     #[cold]
@@ -190,7 +194,10 @@ impl Oauth2IntrospectionPlugin {
     fn reject_invalid_token(req: &mut L7Request<'_>) -> Action {
         req.headers
             .insert_bypass(http::header::WWW_AUTHENTICATE, WWW_AUTH_INVALID.as_bytes());
-        Action::Status(InternalStatus::Unauthorized)
+        Action::Respond(LocalResponse::json_error(
+            StatusCode::UNAUTHORIZED,
+            br#"{"error":"unauthorized"}"#,
+        ))
     }
 
     #[cold]
@@ -198,7 +205,10 @@ impl Oauth2IntrospectionPlugin {
     fn reject_insufficient_scope(req: &mut L7Request<'_>) -> Action {
         req.headers
             .insert_bypass(http::header::WWW_AUTHENTICATE, WWW_AUTH_SCOPE.as_bytes());
-        Action::Status(InternalStatus::Forbidden)
+        Action::Respond(LocalResponse::json_error(
+            StatusCode::FORBIDDEN,
+            br#"{"error":"forbidden"}"#,
+        ))
     }
 
     /// Extracts token slice from pre-hashed headers, split HTTP/2 cookies, or URI query params.
@@ -359,7 +369,10 @@ impl PreUpstreamPlugin for Oauth2IntrospectionPlugin {
         if self.fail_open {
             Action::Continue
         } else {
-            Action::Status(InternalStatus::UpstreamError)
+            Action::Respond(LocalResponse::json_error(
+                StatusCode::BAD_GATEWAY,
+                br#"{"error":"upstream_error"}"#,
+            ))
         }
     }
 
@@ -440,7 +453,10 @@ impl PreUpstreamPlugin for Oauth2IntrospectionPlugin {
                 return if self.fail_open {
                     Action::Continue
                 } else {
-                    Action::Status(InternalStatus::UpstreamError)
+                    Action::Respond(LocalResponse::json_error(
+                        StatusCode::BAD_GATEWAY,
+                        br#"{"error":"upstream_error"}"#,
+                    ))
                 };
             };
 
@@ -467,7 +483,10 @@ impl PreUpstreamPlugin for Oauth2IntrospectionPlugin {
                     if self.fail_open {
                         Action::Continue
                     } else {
-                        Action::Status(InternalStatus::UpstreamError)
+                        Action::Respond(LocalResponse::json_error(
+                            StatusCode::BAD_GATEWAY,
+                            br#"{"error":"upstream_error"}"#,
+                        ))
                     }
                 }
             }
@@ -503,6 +522,18 @@ mod tests {
     use aurora_engine::{Body, HeaderView};
     use aurora_etp::registry::build_instance;
     use aurora_etp::{EtpEntryConfig, EtpKind, EtpPoolSettings, EtpTlsConfig, EtpTransportSecurity};
+
+    fn assert_json_error(action: Action, expected_status: StatusCode, expected_body: &[u8]) {
+        match action {
+            Action::Respond(resp) => {
+                assert_eq!(resp.status, expected_status);
+                assert_eq!(resp.body.as_slice(), expected_body);
+            }
+            other => panic!(
+                "Expected Action::Respond({expected_status}), got {other:?}"
+            ),
+        }
+    }
 
     async fn spawn_mock_idp(
         calls: Arc<AtomicUsize>,
@@ -872,16 +903,20 @@ mod tests {
                 .await,
             Action::Continue
         ));
-        assert!(matches!(
+        assert_json_error(
             plugin
                 .on_upstream_request_async(&mut make_req(), &mut up)
                 .await,
-            Action::Status(InternalStatus::Unauthorized)
-        ));
-        assert!(matches!(
-            plugin.try_on_upstream_request(&mut make_req(), &mut up),
-            Some(Action::Status(InternalStatus::Unauthorized))
-        ));
+            StatusCode::UNAUTHORIZED,
+            br#"{"error":"unauthorized"}"#,
+        );
+        assert_json_error(
+            plugin
+                .try_on_upstream_request(&mut make_req(), &mut up)
+                .unwrap(),
+            StatusCode::UNAUTHORIZED,
+            br#"{"error":"unauthorized"}"#,
+        );
         assert_eq!(calls.load(AtomicOrdering::SeqCst), 2);
     }
 
@@ -928,18 +963,22 @@ mod tests {
 
         let mut up = 1;
         let mut req1 = make_req();
-        assert!(matches!(
+        assert_json_error(
             plugin.on_upstream_request_async(&mut req1, &mut up).await,
-            Action::Status(InternalStatus::Forbidden)
-        ));
+            StatusCode::FORBIDDEN,
+            br#"{"error":"forbidden"}"#,
+        );
         assert_eq!(
             req1.headers.bypass_get("www-authenticate").unwrap(),
             b"Bearer error=\"insufficient_scope\""
         );
-        assert!(matches!(
-            plugin.try_on_upstream_request(&mut make_req(), &mut up),
-            Some(Action::Status(InternalStatus::Forbidden))
-        ));
+        assert_json_error(
+            plugin
+                .try_on_upstream_request(&mut make_req(), &mut up)
+                .unwrap(),
+            StatusCode::FORBIDDEN,
+            br#"{"error":"forbidden"}"#,
+        );
         assert_eq!(calls.load(AtomicOrdering::SeqCst), 1);
 
         let dead_etp = make_etp(
@@ -954,12 +993,13 @@ mod tests {
             .unwrap()
             .with_etp(&dead_etp)
             .unwrap();
-        assert!(matches!(
+        assert_json_error(
             fail_closed
                 .on_upstream_request_async(&mut make_req(), &mut up)
                 .await,
-            Action::Status(InternalStatus::UpstreamError)
-        ));
+            StatusCode::BAD_GATEWAY,
+            br#"{"error":"upstream_error"}"#,
+        );
 
         let mut open_cfg = dead_cfg;
         open_cfg.fallback_behavior = "allow".into();
@@ -1035,12 +1075,13 @@ mod tests {
             h_bad,
             Body::Empty,
         );
-        assert!(matches!(
+        assert_json_error(
             auth0_plugin
                 .on_upstream_request_async(&mut req_bad, &mut up)
                 .await,
-            Action::Status(InternalStatus::Unauthorized)
-        ));
+            StatusCode::UNAUTHORIZED,
+            br#"{"error":"unauthorized"}"#,
+        );
 
         // Vault lookup using ETP token
         let vault_calls = Arc::new(AtomicUsize::new(0));

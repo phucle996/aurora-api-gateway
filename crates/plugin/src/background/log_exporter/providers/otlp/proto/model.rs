@@ -141,7 +141,7 @@ impl KeyValue {
 }
 
 impl LogRecord {
-    /// Pre-allocates a reusable LogRecord template with pre-sized string buffers and 14 attribute slots.
+    /// Pre-allocates a reusable LogRecord template with pre-sized string buffers and 12 attribute slots.
     pub fn template() -> Self {
         let mut body_str = String::with_capacity(32);
         body_str.push_str("HTTP access log");
@@ -159,12 +159,13 @@ impl LogRecord {
                     value: Some(any_value::Value::StringValue(req_id_str)),
                 }),
             },
-            KeyValue::string("downstream_protocol", "http/1.1"),
-            KeyValue::string("upstream_protocol", "http/1.1"),
             KeyValue::string("http.request.method", "GET"),
             KeyValue::string("url", ""),
-            KeyValue::string("velda.internal_status", "completed"),
+            KeyValue::int("http.response.status_code", 200),
+            KeyValue::string("source", "gateway"),
             KeyValue::int("duration_ns", 0),
+            KeyValue::int("gateway_duration_ns", 0),
+            KeyValue::int("upstream_duration_ns", 0),
             KeyValue::int("http.response.body.size", 0),
             KeyValue::int("http.request.body.size", 0),
             KeyValue::int("velda.route_id", 0),
@@ -174,9 +175,6 @@ impl LogRecord {
                     value: Some(any_value::Value::StringValue(ip_str)),
                 }),
             },
-            KeyValue::string("user_agent.family", "Unknown"),
-            KeyValue::int("user_agent.major_version", 0),
-            KeyValue::string("user_agent.os", "Unknown"),
         ];
 
         Self {
@@ -197,20 +195,15 @@ impl LogRecord {
 
     /// Mutates pre-allocated LogRecord template in-place from scalar [`TelemetryRecord`].
     pub fn populate_from_record(&mut self, rec: &TelemetryRecord) {
-        let downstream_protocol = rec.downstream_protocol();
-        let upstream_protocol = rec.upstream_protocol();
         let method = rec.method;
-        let internal_status = rec.internal_status;
-        let ua_fam = rec.ua_family;
-        let ua_os = rec.ua_os;
         let ts_nano = rec.ingress_time_nanos;
 
         let req_hi = rec.ingress_time_nanos;
         let req_lo = rec.request_id;
 
-        let (severity_num, severity_txt) = if internal_status.is_server_error() {
+        let (severity_num, severity_txt) = if rec.http_status >= 500 {
             (17, "ERROR")
-        } else if internal_status.is_aborted() {
+        } else if rec.http_status >= 400 {
             (13, "WARN")
         } else {
             (9, "INFO")
@@ -247,8 +240,8 @@ impl LogRecord {
         self.span_id.clear();
 
         // Attribute updates
-        if self.attributes.len() >= 14 {
-            // request_id attribute (32-character hex string):
+        if self.attributes.len() >= 12 {
+            // 0: request_id attribute (32-character hex string)
             if let Some(AnyValue {
                 value: Some(any_value::Value::StringValue(ref mut s_req)),
             }) = self.attributes[0].value
@@ -258,104 +251,97 @@ impl LogRecord {
                 fast_write_hex32(bytes, req_hi, req_lo);
             }
 
+            // 1: http.request.method
             if let Some(AnyValue {
                 value: Some(any_value::Value::StringValue(ref mut s)),
             }) = self.attributes[1].value
             {
                 s.clear();
-                s.push_str(downstream_protocol.as_str());
+                s.push_str(method.as_str());
             }
 
+            // 2: url
             if let Some(AnyValue {
                 value: Some(any_value::Value::StringValue(ref mut s)),
             }) = self.attributes[2].value
             {
                 s.clear();
-                s.push_str(upstream_protocol.as_str());
+                s.push_str(rec.url());
             }
 
+            // 3: http.response.status_code
             if let Some(AnyValue {
-                value: Some(any_value::Value::StringValue(ref mut s)),
+                value: Some(any_value::Value::IntValue(ref mut v)),
             }) = self.attributes[3].value
             {
-                s.clear();
-                s.push_str(method.as_str());
+                *v = rec.http_status as i64;
             }
 
+            // 4: source
             if let Some(AnyValue {
                 value: Some(any_value::Value::StringValue(ref mut s)),
             }) = self.attributes[4].value
             {
                 s.clear();
-                s.push_str(rec.url());
+                s.push_str(rec.response_source.as_str());
             }
 
-            if let Some(AnyValue {
-                value: Some(any_value::Value::StringValue(ref mut s)),
-            }) = self.attributes[5].value
-            {
-                s.clear();
-                s.push_str(internal_status.as_str());
-            }
-
+            // 5: duration_ns
             if let Some(AnyValue {
                 value: Some(any_value::Value::IntValue(ref mut v)),
-            }) = self.attributes[6].value
+            }) = self.attributes[5].value
             {
                 *v = rec.duration_ns as i64;
             }
 
+            // 6: gateway_duration_ns
+            if let Some(AnyValue {
+                value: Some(any_value::Value::IntValue(ref mut v)),
+            }) = self.attributes[6].value
+            {
+                *v = rec.gateway_duration_ns as i64;
+            }
+
+            // 7: upstream_duration_ns
             if let Some(AnyValue {
                 value: Some(any_value::Value::IntValue(ref mut v)),
             }) = self.attributes[7].value
             {
-                *v = rec.bytes_tx as i64;
+                *v = rec.upstream_duration_ns as i64;
             }
 
+            // 8: http.response.body.size
             if let Some(AnyValue {
                 value: Some(any_value::Value::IntValue(ref mut v)),
             }) = self.attributes[8].value
             {
-                *v = rec.bytes_rx as i64;
+                *v = rec.bytes_tx as i64;
             }
 
+            // 9: http.request.body.size
             if let Some(AnyValue {
                 value: Some(any_value::Value::IntValue(ref mut v)),
             }) = self.attributes[9].value
             {
+                *v = rec.bytes_rx as i64;
+            }
+
+            // 10: velda.route_id
+            if let Some(AnyValue {
+                value: Some(any_value::Value::IntValue(ref mut v)),
+            }) = self.attributes[10].value
+            {
                 *v = rec.route_id as i64;
             }
 
-            if let Some(AnyValue {
-                value: Some(any_value::Value::StringValue(ref mut s)),
-            }) = self.attributes[10].value
-            {
-                let bytes = unsafe { s.as_mut_vec() };
-                bytes.clear();
-                fast_write_ip(bytes, rec.peer_ip);
-            }
-
+            // 11: client.address
             if let Some(AnyValue {
                 value: Some(any_value::Value::StringValue(ref mut s)),
             }) = self.attributes[11].value
             {
-                s.clear();
-                s.push_str(ua_fam.as_str());
-            }
-
-            if let Some(AnyValue {
-                value: Some(any_value::Value::IntValue(ref mut v)),
-            }) = self.attributes[12].value
-            {
-                *v = rec.ua_major_version as i64;
-            }
-
-            if let Some(AnyValue {
-                value: Some(any_value::Value::StringValue(ref mut s)),
-            }) = self.attributes[13].value
-            {
-                s.clear();
-                s.push_str(ua_os.as_str());
+                let bytes = unsafe { s.as_mut_vec() };
+                bytes.clear();
+                fast_write_ip(bytes, rec.peer_ip);
             }
         }
     }

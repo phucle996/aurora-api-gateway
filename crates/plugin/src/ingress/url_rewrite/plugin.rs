@@ -11,14 +11,14 @@
 //!       ├─► 2. Query pass : Keep (AC fast-check -> SIMD '&' scan -> key filter + append) | Drop | Replace
 //!       ├─► 3. Zero-alloc : (!path_changed && !query_changed) -> Action::Continue
 //!       └─► 4. Single alloc: BytesMut(exact_len) + simd_copy_nonoverlapping -> PathAndQuery -> Uri
-//!                           (invalid PathAndQuery or missing leading '/' -> InternalStatus::BadRequest)
+//!                           (invalid PathAndQuery or missing leading '/' -> 400 Bad Request)
 //! ```
 
 use aho_corasick::{AhoCorasick, AhoCorasickKind, Anchored, Input, MatchKind, StartKind};
 use bytes::{BufMut, BytesMut};
-use http::Uri;
+use http::{StatusCode, Uri};
 use http::uri::PathAndQuery;
-use aurora_engine::{Action, InternalStatus, L7Request};
+use aurora_engine::{Action, L7Request, LocalResponse};
 
 use super::config::{QueryRewriteMode, UrlRewriteConfig};
 use super::validation::{validate_config_fields, validate_url_rewrite_config};
@@ -470,10 +470,16 @@ impl PreUpstreamPlugin for UrlRewritePlugin {
         }
 
         let Ok(pq) = PathAndQuery::from_maybe_shared(buf.freeze()) else {
-            return Action::Status(InternalStatus::BadRequest);
+            return Action::Respond(LocalResponse::json_error(
+                StatusCode::BAD_REQUEST,
+                br#"{"error":"bad_request"}"#,
+            ));
         };
         if !pq.path().starts_with('/') {
-            return Action::Status(InternalStatus::BadRequest);
+            return Action::Respond(LocalResponse::json_error(
+                StatusCode::BAD_REQUEST,
+                br#"{"error":"bad_request"}"#,
+            ));
         }
 
         let mut parts = req.uri.clone().into_parts();
@@ -483,7 +489,10 @@ impl PreUpstreamPlugin for UrlRewritePlugin {
                 req.uri = updated_uri;
                 Action::Continue
             }
-            Err(_) => Action::Status(InternalStatus::BadRequest),
+            Err(_) => Action::Respond(LocalResponse::json_error(
+                StatusCode::BAD_REQUEST,
+                br#"{"error":"bad_request"}"#,
+            )),
         }
     }
 
@@ -595,10 +604,13 @@ mod tests {
 
         // Literal replacement of entire "/api/v1" with "" yields "" -> fails missing '/' (no magic '/')
         let mut r2 = req_with("/api/v1");
-        assert!(matches!(
-            plugin.on_upstream_request(&mut r2, &mut t),
-            Action::Status(InternalStatus::BadRequest)
-        ));
+        match plugin.on_upstream_request(&mut r2, &mut t) {
+            Action::Respond(resp) => {
+                assert_eq!(resp.status, StatusCode::BAD_REQUEST);
+                assert_eq!(resp.body.as_slice(), br#"{"error":"bad_request"}"#);
+            }
+            other => panic!("Expected Action::Respond(400 bad_request), got {other:?}"),
+        }
     }
 
     #[test]

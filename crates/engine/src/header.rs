@@ -32,7 +32,7 @@ pub const HEADER_OP_REMOVE: u8 = 2;
 const HEADER_OP_SKIP: u8 = 255;
 
 /// Bit 7 of `HeaderDirective::flags`: directive targets local short-circuit / reject responses
-/// (`Action::Status`, `Action::Respond`) rather than the upstream request header list.
+/// (`Action::Respond`) rather than the upstream request header list.
 pub const HEADER_FLAG_BYPASS: u8 = 1 << 7;
 
 pub const MAX_INLINE_HEADER_OPS: usize = 32;

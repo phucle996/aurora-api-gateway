@@ -23,7 +23,7 @@ use http::header::{
     ACCESS_CONTROL_REQUEST_METHOD, CONTENT_LENGTH, HeaderName, ORIGIN, VARY,
 };
 use http::{HeaderValue, Method, StatusCode};
-use aurora_engine::{Action, InternalStatus, L7Request, LocalResponse};
+use aurora_engine::{Action, L7Request, LocalResponse};
 
 use crate::capability::{AccessLevel, Direction, PluginCapability, SupportedProtocols};
 use crate::error::PluginError;
@@ -216,7 +216,10 @@ impl CorsPreflightPlugin {
         // 4. Validate requested HTTP method via bitmask ($O(1)$ single-instruction check)
         let req_mask = MethodMask::parse_token(req_method_str);
         if (self.allowed_methods_mask & req_mask) == 0 {
-            return Action::Status(InternalStatus::Forbidden);
+            return Action::Respond(LocalResponse::json_error(
+                StatusCode::FORBIDDEN,
+                br#"{"error":"forbidden"}"#,
+            ));
         }
 
         // 5. Validate Origin against allowed patterns
@@ -224,7 +227,10 @@ impl CorsPreflightPlugin {
             self.allow_all_origins || self.allowed_origins.iter().any(|p| p.matches(origin_str));
 
         if !is_allowed {
-            return Action::Status(InternalStatus::Forbidden);
+            return Action::Respond(LocalResponse::json_error(
+                StatusCode::FORBIDDEN,
+                br#"{"error":"forbidden"}"#,
+            ));
         }
 
         // 6. Emit bypass directives directly into phase buffer (stack scratch <= 512B; cold Vec only above)
@@ -406,11 +412,13 @@ mod tests {
 
         let mut req = build_request(Method::OPTIONS, "/api/v1/orders", headers);
         let action = plugin.on_request(&mut req);
-        assert!(
-            matches!(action, Action::Status(InternalStatus::Forbidden)),
-            "Expected Action::Status(Forbidden), got {:?}",
-            action
-        );
+        match action {
+            Action::Respond(resp) => {
+                assert_eq!(resp.status, StatusCode::FORBIDDEN);
+                assert_eq!(resp.body.as_slice(), br#"{"error":"forbidden"}"#);
+            }
+            other => panic!("Expected Action::Respond(403 Forbidden), got {:?}", other),
+        }
     }
 
     #[test]
@@ -432,11 +440,13 @@ mod tests {
 
         let mut req = build_request(Method::OPTIONS, "/api/v1/orders", headers);
         let action = plugin.on_request(&mut req);
-        assert!(
-            matches!(action, Action::Status(InternalStatus::Forbidden)),
-            "Expected Action::Status(Forbidden), got {:?}",
-            action
-        );
+        match action {
+            Action::Respond(resp) => {
+                assert_eq!(resp.status, StatusCode::FORBIDDEN);
+                assert_eq!(resp.body.as_slice(), br#"{"error":"forbidden"}"#);
+            }
+            other => panic!("Expected Action::Respond(403 Forbidden), got {:?}", other),
+        }
     }
 
     #[test]

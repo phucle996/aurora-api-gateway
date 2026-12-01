@@ -1,10 +1,9 @@
 //! Text & Common Log Format (CLF) Serialization (`kafka_log_shipper::format::text`).
 //!
-//! Emits uniform single-line text access logs across all protocols using canonical
-//! `internal_status` (`snake_case`).
+//! Emits uniform single-line text access logs with exact `http_status` and `source`.
 
 use aurora_engine::lut::decimal::{DIGIT_PAIRS, fast_write_u64};
-use aurora_engine::lut::ip::{fast_write_ip, fast_write_ipv4};
+use aurora_engine::lut::ip::fast_write_ip;
 use aurora_observability::TelemetryRecord;
 
 /// Formats an exact 20-character ISO-8601 UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ`) into ASCII bytes
@@ -68,14 +67,14 @@ pub fn fast_write_iso8601_utc(buf: &mut Vec<u8>, ts: u32) {
 
 const TEXT_OPEN_BRACKET: &[u8] = b" [";
 const TEXT_CLOSE_BRACKET_QUOTE: &[u8] = b"] \"";
-const TEXT_DURATION_NS: &[u8] = b"\" duration_ns=";
-const TEXT_PIPE: &[u8] = b" pipe=";
+const TEXT_HTTP_END_QUOTE: &[u8] = b"HTTP\" http_status=";
+const TEXT_SOURCE: &[u8] = b" source=";
+const TEXT_DURATION_NS: &[u8] = b" duration_ns=";
+const TEXT_GW_DURATION_NS: &[u8] = b" gateway_duration_ns=";
+const TEXT_UP_DURATION_NS: &[u8] = b" upstream_duration_ns=";
 const TEXT_ROUTE: &[u8] = b" route=";
-const TEXT_UPSTREAM: &[u8] = b" upstream=";
 const TEXT_BYTES_RX: &[u8] = b" bytes_rx=";
 const TEXT_BYTES_TX: &[u8] = b" bytes_tx=";
-const TEXT_UA: &[u8] = b" ua=\"";
-const TEXT_INTERNAL_STATUS: &[u8] = b"\" internal_status=";
 
 /// Formats an individual [`TelemetryRecord`] into a uniform single-line text representation.
 pub fn format_single_record_text(rec: &TelemetryRecord, out: &mut Vec<u8>) {
@@ -84,17 +83,26 @@ pub fn format_single_record_text(rec: &TelemetryRecord, out: &mut Vec<u8>) {
     fast_write_iso8601_utc(out, (rec.ingress_time_nanos / 1_000_000_000) as u32);
     out.extend_from_slice(TEXT_CLOSE_BRACKET_QUOTE);
 
-    let downstream_protocol = rec.downstream_protocol();
     out.extend_from_slice(rec.method.as_bytes());
     out.push(b' ');
     if !rec.url().is_empty() {
         out.extend_from_slice(rec.url().as_bytes());
         out.push(b' ');
     }
-    out.extend_from_slice(downstream_protocol.as_bytes());
+    out.extend_from_slice(TEXT_HTTP_END_QUOTE);
+    fast_write_u64(out, rec.http_status as u64);
+
+    out.extend_from_slice(TEXT_SOURCE);
+    out.extend_from_slice(rec.response_source.as_str().as_bytes());
 
     out.extend_from_slice(TEXT_DURATION_NS);
     fast_write_u64(out, rec.duration_ns);
+
+    out.extend_from_slice(TEXT_GW_DURATION_NS);
+    fast_write_u64(out, rec.gateway_duration_ns);
+
+    out.extend_from_slice(TEXT_UP_DURATION_NS);
+    fast_write_u64(out, rec.upstream_duration_ns);
 
     out.extend_from_slice(TEXT_BYTES_RX);
     fast_write_u64(out, rec.bytes_rx as u64);
@@ -102,47 +110,28 @@ pub fn format_single_record_text(rec: &TelemetryRecord, out: &mut Vec<u8>) {
     out.extend_from_slice(TEXT_BYTES_TX);
     fast_write_u64(out, rec.bytes_tx as u64);
 
-    out.extend_from_slice(TEXT_PIPE);
-    out.extend_from_slice(rec.pipe.as_bytes());
-
     out.extend_from_slice(TEXT_ROUTE);
     fast_write_u64(out, rec.route_id as u64);
-
-    out.extend_from_slice(TEXT_UPSTREAM);
-    if rec.upstream_ip != 0 {
-        fast_write_ipv4(out, rec.upstream_ip);
-        out.push(b':');
-        fast_write_u64(out, rec.upstream_port as u64);
-    } else {
-        out.extend_from_slice(b"none");
-    }
-
-    out.extend_from_slice(TEXT_UA);
-    out.extend_from_slice(rec.ua_family.as_bytes());
-    out.push(b'/');
-    fast_write_u64(out, rec.ua_major_version as u64);
-
-    out.extend_from_slice(TEXT_INTERNAL_STATUS);
-    out.extend_from_slice(rec.internal_status.as_bytes());
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aurora_engine::{HttpMethod, InternalStatus, PipeKind, UaFamily, UaOs};
+    use aurora_engine::HttpMethod;
+    use aurora_observability::ResponseSource;
 
     #[test]
-    fn test_format_single_record_text_http() {
+    fn test_format_single_record_text_upstream() {
         let mut rec = TelemetryRecord::zeroed();
         rec.ingress_time_nanos = 1_700_000_000_000_000_000;
         rec.request_id = 99;
         rec.duration_ns = 250_000;
+        rec.gateway_duration_ns = 50_000;
+        rec.upstream_duration_ns = 200_000;
         rec.peer_ip = 0x0000_0000_0000_0000_0000_FFFF_7F00_0001; // 127.0.0.1
-        rec.pipe = PipeKind::BufferedH1H1;
+        rec.http_status = 200;
+        rec.response_source = ResponseSource::Upstream;
         rec.method = HttpMethod::Get;
-        rec.internal_status = InternalStatus::Completed;
-        rec.ua_family = UaFamily::Curl;
-        rec.ua_os = UaOs::Linux;
         rec.set_url("/index.html");
 
         let mut out = Vec::new();
@@ -150,26 +139,30 @@ mod tests {
 
         let s = String::from_utf8(out).unwrap();
         assert!(s.contains("127.0.0.1"));
-        assert!(s.contains("\"GET /index.html http/1.1\" "));
-        assert!(s.contains("internal_status=completed"));
+        assert!(s.contains("\"GET /index.html HTTP\" "));
+        assert!(s.contains("http_status=200"));
+        assert!(s.contains("source=upstream"));
         assert!(s.contains("duration_ns=250000"));
+        assert!(s.contains("gateway_duration_ns=50000"));
+        assert!(s.contains("upstream_duration_ns=200000"));
     }
 
     #[test]
-    fn test_format_single_record_text_grpc() {
+    fn test_format_single_record_text_gateway() {
         let mut rec = TelemetryRecord::zeroed();
         rec.ingress_time_nanos = 1_700_000_000_000_000_000;
         rec.peer_ip = 0x0000_0000_0000_0000_0000_FFFF_7F00_0001;
-        rec.pipe = PipeKind::BufferedGrpcTcpTcp;
+        rec.http_status = 429;
+        rec.response_source = ResponseSource::Gateway;
         rec.method = HttpMethod::Post;
-        rec.internal_status = InternalStatus::RateLimited;
-        rec.set_url("/package.Service/Method");
+        rec.set_url("/api/v1/checkout");
 
         let mut out = Vec::new();
         format_single_record_text(&rec, &mut out);
 
         let s = String::from_utf8(out).unwrap();
-        assert!(s.contains("\"POST /package.Service/Method grpc/tcp\" "));
-        assert!(s.contains("internal_status=rate_limited"));
+        assert!(s.contains("\"POST /api/v1/checkout HTTP\" "));
+        assert!(s.contains("http_status=429"));
+        assert!(s.contains("source=gateway"));
     }
 }

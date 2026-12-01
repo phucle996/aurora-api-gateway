@@ -3,21 +3,23 @@
 //! ```text
 //!   MetricsStore::snapshot()
 //!     |-- GatewaySnapshot
-//!     |     |-- status_mask + status_counts[InternalStatus::COUNT]
-//!     |     |-- http_gateway_{2xx..5xx}, http_upstream_{2xx..5xx}
+//!     |     |-- gateway_status_mask  [u64; 8] + gateway_status_counts  Box<[u64; 501]>
+//!     |     |-- upstream_status_mask [u64; 8] + upstream_status_counts Box<[u64; 501]>
 //!     |     |-- bytes_in, bytes_out
 //!     |     '-- {request,gateway,upstream}_duration: LatencyHistogramSnapshot
-//!     |           (cumulative le_b0..le_b5, non-cumulative gt_b5 -> total() = le_b5 + gt_b5)
 //!     '-- GlobalSnapshot
 //!           (requests_in_flight, ingress_rejected_total, cache_hits_total,
 //!            config_reloads_total, config_reload_errors, active_generation)
 //!
 //!   snapshot.delta_since(&prev)
-//!     |-- Monotonic counters & cumulative histogram buckets -> saturating_sub
-//!     '-- Gauges (requests_in_flight, active_generation)    -> preserved from self
+//!     |-- Monotonic exact HTTP status counts & cumulative histogram buckets -> saturating_sub
+//!     '-- Gauges (requests_in_flight, active_generation)                     -> preserved from self
 //! ```
 
-use aurora_engine::lut::InternalStatus;
+use super::types::{
+    HTTP_STATUS_ARRAY_LEN, HTTP_STATUS_SLOTS, ResponseSource, STATUS_MASK_WORDS,
+    http_status_to_slot, slot_to_http_status,
+};
 
 /// Point-in-time snapshot of a 7-bucket latency histogram.
 ///
@@ -90,21 +92,38 @@ impl LatencyHistogramSnapshot {
     }
 }
 
-/// Aggregated gateway HTTP request, bandwidth, and 3-layer latency snapshot across all core slots.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Computes delta counts and active bitmask for a single response source via bit-scan.
+fn delta_source_counts(
+    curr_mask: &[u64; STATUS_MASK_WORDS],
+    curr_counts: &[u64; HTTP_STATUS_ARRAY_LEN],
+    prev_counts: &[u64; HTTP_STATUS_ARRAY_LEN],
+) -> ([u64; STATUS_MASK_WORDS], Box<[u64; HTTP_STATUS_ARRAY_LEN]>) {
+    let mut delta_counts = Box::new([0u64; HTTP_STATUS_ARRAY_LEN]);
+    let mut delta_mask = [0u64; STATUS_MASK_WORDS];
+    for (word_idx, &word) in curr_mask.iter().enumerate() {
+        let mut m = word;
+        let base = word_idx << 6;
+        while m != 0 {
+            let bit = m.trailing_zeros() as usize;
+            m &= m - 1;
+            let idx = base + bit;
+            let d = curr_counts[idx].saturating_sub(prev_counts[idx]);
+            if d > 0 {
+                delta_counts[idx] = d;
+                delta_mask[word_idx] |= 1u64 << bit;
+            }
+        }
+    }
+    (delta_mask, delta_counts)
+}
+
+/// Aggregated gateway HTTP request, exact status code, bandwidth, and 3-layer latency snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GatewaySnapshot {
-    /// Bitmask where bit `i` is set iff `status_counts[i] > 0`.
-    pub status_mask: u64,
-    /// Per-state cumulative request counts indexed by `InternalStatus as usize`.
-    pub status_counts: [u64; InternalStatus::COUNT],
-    pub http_gateway_2xx: u64,
-    pub http_gateway_3xx: u64,
-    pub http_gateway_4xx: u64,
-    pub http_gateway_5xx: u64,
-    pub http_upstream_2xx: u64,
-    pub http_upstream_3xx: u64,
-    pub http_upstream_4xx: u64,
-    pub http_upstream_5xx: u64,
+    pub gateway_status_mask: [u64; STATUS_MASK_WORDS],
+    pub upstream_status_mask: [u64; STATUS_MASK_WORDS],
+    pub gateway_status_counts: Box<[u64; HTTP_STATUS_ARRAY_LEN]>,
+    pub upstream_status_counts: Box<[u64; HTTP_STATUS_ARRAY_LEN]>,
     pub bytes_in: u64,
     pub bytes_out: u64,
     pub request_duration: LatencyHistogramSnapshot,
@@ -120,99 +139,92 @@ impl Default for GatewaySnapshot {
 
 impl GatewaySnapshot {
     /// Returns a zero-initialized gateway snapshot.
-    pub const fn zero() -> Self {
+    pub fn zero() -> Self {
         Self {
-            status_mask: 0,
-            status_counts: [0; InternalStatus::COUNT],
-            http_gateway_2xx: 0,
-            http_gateway_3xx: 0,
-            http_gateway_4xx: 0,
-            http_gateway_5xx: 0,
-            http_upstream_2xx: 0,
-            http_upstream_3xx: 0,
-            http_upstream_4xx: 0,
-            http_upstream_5xx: 0,
+            gateway_status_mask: [0; STATUS_MASK_WORDS],
+            upstream_status_mask: [0; STATUS_MASK_WORDS],
+            gateway_status_counts: Box::new([0; HTTP_STATUS_ARRAY_LEN]),
+            upstream_status_counts: Box::new([0; HTTP_STATUS_ARRAY_LEN]),
             bytes_in: 0,
             bytes_out: 0,
-            request_duration: LatencyHistogramSnapshot {
-                le_b0: 0,
-                le_b1: 0,
-                le_b2: 0,
-                le_b3: 0,
-                le_b4: 0,
-                le_b5: 0,
-                gt_b5: 0,
-            },
-            gateway_duration: LatencyHistogramSnapshot {
-                le_b0: 0,
-                le_b1: 0,
-                le_b2: 0,
-                le_b3: 0,
-                le_b4: 0,
-                le_b5: 0,
-                gt_b5: 0,
-            },
-            upstream_duration: LatencyHistogramSnapshot {
-                le_b0: 0,
-                le_b1: 0,
-                le_b2: 0,
-                le_b3: 0,
-                le_b4: 0,
-                le_b5: 0,
-                gt_b5: 0,
-            },
+            request_duration: LatencyHistogramSnapshot::default(),
+            gateway_duration: LatencyHistogramSnapshot::default(),
+            upstream_duration: LatencyHistogramSnapshot::default(),
         }
     }
 
-    /// Returns the request count recorded for a specific [`InternalStatus`].
     #[inline(always)]
-    pub const fn count(&self, status: InternalStatus) -> u64 {
-        self.status_counts[status as usize]
+    fn source_slice(&self, source: ResponseSource) -> (&[u64; STATUS_MASK_WORDS], &[u64; HTTP_STATUS_ARRAY_LEN]) {
+        match source {
+            ResponseSource::Gateway => (&self.gateway_status_mask, &self.gateway_status_counts),
+            ResponseSource::Upstream => (&self.upstream_status_mask, &self.upstream_status_counts),
+        }
     }
 
-    /// Computes total requests across all observed [`InternalStatus`] states via bit-scan.
+    /// Returns the exact count recorded for `(source, http_status)`.
+    ///
+    /// Codes outside `100..=599` read from the shared `other` bucket (`slot 500`).
+    #[inline(always)]
+    pub fn count(&self, source: ResponseSource, http_status: u16) -> u64 {
+        let (_, counts) = self.source_slice(source);
+        counts[http_status_to_slot(http_status)]
+    }
+
+    /// Visits every observed `(http_status, count)` pair for `source` in ascending status order
+    /// (`0` denotes the `"other"` bucket for codes outside `100..=599`).
     #[inline]
-    pub fn total_requests(&self) -> u64 {
-        let mut sum = 0u64;
-        let mut mask = self.status_mask;
-        while mask != 0 {
-            let idx = mask.trailing_zeros() as usize;
-            mask &= mask - 1;
-            if idx < InternalStatus::COUNT {
-                sum = sum.saturating_add(self.status_counts[idx]);
+    pub fn for_each_status(&self, source: ResponseSource, mut f: impl FnMut(u16, u64)) {
+        let (mask, counts) = self.source_slice(source);
+        for (word_idx, &word) in mask.iter().enumerate() {
+            let mut m = word;
+            let base = word_idx << 6;
+            while m != 0 {
+                let bit = m.trailing_zeros() as usize;
+                m &= m - 1;
+                let idx = base + bit;
+                if idx < HTTP_STATUS_SLOTS {
+                    let count = counts[idx];
+                    if count > 0 {
+                        f(slot_to_http_status(idx), count);
+                    }
+                }
             }
         }
+    }
+
+    /// Returns total recorded requests for `source` across all active status slots.
+    #[inline]
+    pub fn total_for_source(&self, source: ResponseSource) -> u64 {
+        let mut sum = 0u64;
+        self.for_each_status(source, |_, c| sum = sum.saturating_add(c));
         sum
+    }
+
+    /// Computes total requests across both gateway and upstream sources via bit-scan.
+    #[inline]
+    pub fn total_requests(&self) -> u64 {
+        self.total_for_source(ResponseSource::Gateway)
+            .saturating_add(self.total_for_source(ResponseSource::Upstream))
     }
 
     /// Computes an interval delta snapshot against an earlier snapshot (`self - prev`).
     pub fn delta_since(&self, prev: &Self) -> Self {
-        let mut delta_counts = [0u64; InternalStatus::COUNT];
-        let mut delta_mask = 0u64;
-        let mut mask = self.status_mask;
-        while mask != 0 {
-            let idx = mask.trailing_zeros() as usize;
-            mask &= mask - 1;
-            if idx < InternalStatus::COUNT {
-                let d = self.status_counts[idx].saturating_sub(prev.status_counts[idx]);
-                if d > 0 {
-                    delta_counts[idx] = d;
-                    delta_mask |= 1u64 << idx;
-                }
-            }
-        }
+        let (gateway_status_mask, gateway_status_counts) = delta_source_counts(
+            &self.gateway_status_mask,
+            &self.gateway_status_counts,
+            &prev.gateway_status_counts,
+        );
+        let (upstream_status_mask, upstream_status_counts) = delta_source_counts(
+            &self.upstream_status_mask,
+            &self.upstream_status_counts,
+            &prev.upstream_status_counts,
+        );
 
         Self {
-            status_mask: delta_mask,
-            status_counts: delta_counts,
-            http_gateway_2xx: self.http_gateway_2xx.saturating_sub(prev.http_gateway_2xx),
-            http_gateway_3xx: self.http_gateway_3xx.saturating_sub(prev.http_gateway_3xx),
-            http_gateway_4xx: self.http_gateway_4xx.saturating_sub(prev.http_gateway_4xx),
-            http_gateway_5xx: self.http_gateway_5xx.saturating_sub(prev.http_gateway_5xx),
-            http_upstream_2xx: self.http_upstream_2xx.saturating_sub(prev.http_upstream_2xx),
-            http_upstream_3xx: self.http_upstream_3xx.saturating_sub(prev.http_upstream_3xx),
-            http_upstream_4xx: self.http_upstream_4xx.saturating_sub(prev.http_upstream_4xx),
-            http_upstream_5xx: self.http_upstream_5xx.saturating_sub(prev.http_upstream_5xx),
+            gateway_status_mask,
+            upstream_status_mask,
+            gateway_status_counts,
+            upstream_status_counts,
             bytes_in: self.bytes_in.saturating_sub(prev.bytes_in),
             bytes_out: self.bytes_out.saturating_sub(prev.bytes_out),
             request_duration: self.request_duration.delta_since(&prev.request_duration),
@@ -261,7 +273,7 @@ impl GlobalSnapshot {
 }
 
 /// Complete point-in-time snapshot of the metrics store.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MetricsSnapshot {
     /// Monotonic Unix epoch timestamp in nanoseconds when this snapshot was captured.
     pub captured_at_nanos: u64,
@@ -287,7 +299,7 @@ impl MetricsSnapshot {
         }
     }
 
-    /// Returns total recorded requests across all [`InternalStatus`] states.
+    /// Returns total recorded requests across all exact HTTP status slots.
     #[inline]
     pub fn total_requests(&self) -> u64 {
         self.gateway.total_requests()

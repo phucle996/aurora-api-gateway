@@ -79,17 +79,16 @@ pub fn bake_ddl_request(etp_cfg: &ClickHouseEtpConfig, database: &str) -> Vec<u8
             timestamp DateTime64(9) CODEC(DoubleDelta, ZSTD(1)),\
             request_id UInt64 CODEC(DoubleDelta, ZSTD(1)),\
             duration_ns UInt64 CODEC(T64, ZSTD(1)),\
+            gateway_duration_ns UInt64 CODEC(T64, ZSTD(1)),\
+            upstream_duration_ns UInt64 CODEC(T64, ZSTD(1)),\
             peer_ip String CODEC(ZSTD(1)),\
-            upstream_ip String CODEC(ZSTD(1)),upstream_port UInt16 CODEC(T64, ZSTD(1)),\
             route_id UInt16 CODEC(T64, ZSTD(1)),\
-            pipe LowCardinality(String) CODEC(ZSTD(1)),\
+            http_status UInt16 CODEC(T64, ZSTD(1)),\
+            source LowCardinality(String) CODEC(ZSTD(1)),\
             method LowCardinality(String) CODEC(ZSTD(1)),url String CODEC(ZSTD(3)),\
-            bytes_rx UInt32 CODEC(T64, ZSTD(1)),bytes_tx UInt32 CODEC(T64, ZSTD(1)),\
-            internal_status LowCardinality(String) CODEC(ZSTD(1)),\
-            user_agent_family LowCardinality(String) CODEC(ZSTD(1)),\
-            user_agent_os LowCardinality(String) CODEC(ZSTD(1))\
+            bytes_rx UInt32 CODEC(T64, ZSTD(1)),bytes_tx UInt32 CODEC(T64, ZSTD(1))\
         ) ENGINE = MergeTree() PARTITION BY toYYYYMM(timestamp) \
-        ORDER BY (route_id, internal_status, timestamp) SETTINGS index_granularity = 8192"
+        ORDER BY (route_id, http_status, timestamp) SETTINGS index_granularity = 8192"
     );
     let mut ddl_request = format!(
         "POST {}/ HTTP/1.1\r\nHost: {}\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: keep-alive\r\n{}Content-Length: ",

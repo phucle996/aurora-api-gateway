@@ -25,7 +25,7 @@
 //! │                                              ▼                                         │
 //! │          Zero-Copy Wire Stream (Zero Prost AST, Zero Dynamic Body String)              │
 //! │ ┌────────┬──────────────┬──────────┬──────────────────────────┬──────────────────────┐ │
-//! │ │  0x12  │ 2-byte varint│ Tags 1&2 │ SKELETON: Sev + Body +   │ Tag 6: 13 KeyValues  │ │
+//! │ │  0x12  │ 2-byte varint│ Tags 1&2 │ SKELETON: Sev + Body +   │ Tag 6: 11 KeyValues  │ │
 //! │ │ (tag 2)│ [backpatch]  │ fixed64  │ ReqId Prefix + 32-hex    │ Fast LUT / Varint    │ │
 //! │ └────────┴──────────────┴──────────┴──────────────────────────┴──────────────────────┘ │
 //! └────────────────────────────────────────────────────────────────────────────────────────┘
@@ -95,11 +95,13 @@ const SKELETON_ERROR: &[u8] = b"\x10\x11\x1a\x05ERROR\x2a\x11\x0a\x0fHTTP access
 
 // Pre-baked Protobuf IntValue attribute prefixes:
 // Format: [0x32, kv_len_placeholder, 0x0A, key_len, <key>, 0x12, any_val_len_placeholder, 0x18]
+const PRE_HTTP_STATUS: &[u8] = b"\x32\x00\x0a\x19http.response.status_code\x12\x00\x18";
 const PRE_DURATION_NS: &[u8] = b"\x32\x00\x0a\x0bduration_ns\x12\x00\x18";
+const PRE_GW_DURATION_NS: &[u8] = b"\x32\x00\x0a\x13gateway_duration_ns\x12\x00\x18";
+const PRE_UP_DURATION_NS: &[u8] = b"\x32\x00\x0a\x14upstream_duration_ns\x12\x00\x18";
 const PRE_RESP_BODY_SIZE: &[u8] = b"\x32\x00\x0a\x17http.response.body.size\x12\x00\x18";
 const PRE_REQ_BODY_SIZE: &[u8] = b"\x32\x00\x0a\x16http.request.body.size\x12\x00\x18";
 const PRE_ROUTE_ID: &[u8] = b"\x32\x00\x0a\x0evelda.route_id\x12\x00\x18";
-const PRE_UA_MAJOR: &[u8] = b"\x32\x00\x0a\x18user_agent.major_version\x12\x00\x18";
 
 // Pre-baked Protobuf StringValue attribute prefix for client.address:
 // Format: [0x32, kv_len_placeholder, 0x0A, 0x0E, "client.address", 0x12, any_val_len_placeholder, 0x0A, str_len_placeholder]
@@ -268,7 +270,6 @@ impl OtlpProtoWireEnvelope {
     pub fn encode_log_record_wire(&self, rec: &TelemetryRecord, out: &mut Vec<u8>) {
         out.reserve(MAX_LOG_RECORD_BYTES);
 
-        let internal_status = rec.internal_status;
         let ts_nano = rec.ingress_time_nanos;
         let req_hi = rec.ingress_time_nanos;
         let req_lo = rec.request_id;
@@ -304,9 +305,9 @@ impl OtlpProtoWireEnvelope {
             }
 
             // 2. Pre-baked wire skeleton: Severity + Body + Request ID attribute prefix
-            let skeleton = if internal_status.is_server_error() {
+            let skeleton = if rec.http_status >= 500 {
                 SKELETON_ERROR
-            } else if internal_status.is_aborted() {
+            } else if rec.http_status >= 400 {
                 SKELETON_WARN
             } else {
                 SKELETON_INFO
@@ -319,56 +320,44 @@ impl OtlpProtoWireEnvelope {
             core::ptr::copy_nonoverlapping(hex_bytes.as_ptr(), p, 32);
             p = p.add(32);
 
-            // 4. Attribute 1 & 2: downstream_protocol & upstream_protocol
-            p = stamp_str_attribute(
-                p,
-                b"\x0a\x13downstream_protocol",
-                rec.downstream_protocol().as_bytes(),
-            );
-            p = stamp_str_attribute(
-                p,
-                b"\x0a\x11upstream_protocol",
-                rec.upstream_protocol().as_bytes(),
-            );
-
-            // 5. Attribute 2: http.request.method
+            // 4. Attribute 1: http.request.method
             p = stamp_str_attribute(p, b"\x0a\x13http.request.method", rec.method.as_bytes());
 
-            // 6. Attribute 3: url
+            // 5. Attribute 2: url
             p = stamp_str_attribute(p, b"\x0a\x03url", rec.url().as_bytes());
 
-            // 7. Attribute 4: velda.internal_status
+            // 6. Attribute 3: http.response.status_code
+            p = stamp_int_attribute(p, PRE_HTTP_STATUS, rec.http_status as u64);
+
+            // 7. Attribute 4: source
             p = stamp_str_attribute(
                 p,
-                b"\x0a\x15velda.internal_status",
-                internal_status.as_bytes(),
+                b"\x0a\x06source",
+                rec.response_source.as_str().as_bytes(),
             );
 
             // 8. Attribute 5: duration_ns
             p = stamp_int_attribute(p, PRE_DURATION_NS, rec.duration_ns);
 
-            // 9. Attribute 6: http.response.body.size
+            // 9. Attribute 6: gateway_duration_ns
+            p = stamp_int_attribute(p, PRE_GW_DURATION_NS, rec.gateway_duration_ns);
+
+            // 10. Attribute 7: upstream_duration_ns
+            p = stamp_int_attribute(p, PRE_UP_DURATION_NS, rec.upstream_duration_ns);
+
+            // 11. Attribute 8: http.response.body.size
             p = stamp_int_attribute(p, PRE_RESP_BODY_SIZE, rec.bytes_tx as u64);
 
-            // 10. Attribute 7: http.request.body.size
+            // 12. Attribute 9: http.request.body.size
             p = stamp_int_attribute(p, PRE_REQ_BODY_SIZE, rec.bytes_rx as u64);
 
-            // 11. Attribute 8: velda.route_id
+            // 13. Attribute 10: velda.route_id
             p = stamp_int_attribute(p, PRE_ROUTE_ID, rec.route_id as u64);
 
-            // 12. Attribute 9: client.address
+            // 14. Attribute 11: client.address
             p = stamp_ip_attribute(p, rec.peer_ip);
 
-            // 13. Attribute 10: user_agent.family
-            p = stamp_str_attribute(p, b"\x0a\x11user_agent.family", rec.ua_family.as_bytes());
-
-            // 15. Attribute 12: user_agent.major_version
-            p = stamp_int_attribute(p, PRE_UA_MAJOR, rec.ua_major_version as u64);
-
-            // 16. Attribute 13: user_agent.os
-            p = stamp_str_attribute(p, b"\x0a\x0duser_agent.os", rec.ua_os.as_bytes());
-
-            // 17. Backpatch length of LogRecord:
+            // 15. Backpatch length of LogRecord:
             let rec_len = p as usize - start_rec as usize;
             *len_ptr = (rec_len as u8 & 0x7F) | 0x80;
             *len_ptr.add(1) = (rec_len >> 7) as u8;
@@ -439,7 +428,8 @@ mod tests {
     use super::*;
     use prost::Message;
     use std::sync::Arc;
-    use aurora_engine::{HttpMethod, InternalStatus, PipeKind};
+    use aurora_engine::HttpMethod;
+    use aurora_observability::ResponseSource;
 
     #[test]
     fn test_otlp_proto_wire_template() {
@@ -448,19 +438,15 @@ mod tests {
         rec.request_id = 0x4bf9_2f35_77b3_4da6;
         rec.ingress_time_nanos = 1_710_000_000_000_000_000;
         rec.duration_ns = 2500;
+        rec.gateway_duration_ns = 500;
+        rec.upstream_duration_ns = 2000;
         rec.peer_ip = aurora_engine::lut::ip::encode_ip_u128("192.168.1.50".parse().unwrap());
-        rec.upstream_ip = aurora_engine::lut::ip::encode_upstream_ip_u32("10.0.0.10".parse().unwrap());
-        rec.upstream_port = 8080;
         rec.bytes_rx = 100;
         rec.bytes_tx = 200;
         rec.route_id = 1;
-        rec.pipe = PipeKind::BufferedH1H1;
-        rec.internal_status = InternalStatus::Completed;
+        rec.http_status = 200;
+        rec.response_source = ResponseSource::Upstream;
         rec.method = HttpMethod::Get;
-        let (fam, os, ver) = aurora_engine::lut::classify_user_agent(b"curl/8.6.0");
-        rec.ua_family = fam;
-        rec.ua_os = os;
-        rec.ua_major_version = ver;
 
         let batches = vec![TelemetryBatch::from_arc(Arc::from(vec![rec]))];
         let mut records_buf = Vec::new();
@@ -498,10 +484,12 @@ mod tests {
         );
 
         // Verify attributes
-        assert_eq!(log_rec.attributes.len(), 14);
+        assert_eq!(log_rec.attributes.len(), 12);
         assert_eq!(log_rec.attributes[0].key, "request_id");
-        assert_eq!(log_rec.attributes[1].key, "downstream_protocol");
-        assert_eq!(log_rec.attributes[2].key, "upstream_protocol");
+        assert_eq!(log_rec.attributes[1].key, "http.request.method");
+        assert_eq!(log_rec.attributes[2].key, "url");
+        assert_eq!(log_rec.attributes[3].key, "http.response.status_code");
+        assert_eq!(log_rec.attributes[4].key, "source");
         if let Some(any_value::Value::StringValue(s)) = log_rec.attributes[0]
             .value
             .as_ref()
@@ -539,7 +527,7 @@ mod tests {
         );
         assert_eq!(off_rec.severity_number, 9);
         assert_eq!(off_rec.severity_text, "INFO");
-        assert_eq!(off_rec.attributes.len(), 14);
+        assert_eq!(off_rec.attributes.len(), 12);
     }
 
     #[test]
@@ -549,16 +537,16 @@ mod tests {
         rec.request_id = u64::MAX;
         rec.ingress_time_nanos = u64::MAX;
         rec.duration_ns = u64::MAX;
+        rec.gateway_duration_ns = u64::MAX;
+        rec.upstream_duration_ns = u64::MAX;
         rec.peer_ip = 0x2001_0db8_85a3_1234_5678_8a2e_0370_7334;
         rec.bytes_rx = u32::MAX;
         rec.bytes_tx = u32::MAX;
         rec.route_id = u16::MAX;
-        rec.ua_major_version = u16::MAX;
-        rec.pipe = PipeKind::ServerStreamGrpcUdpUdp;
-        rec.internal_status = InternalStatus::BadRequest;
+        rec.http_status = 400;
+        rec.response_source = ResponseSource::Gateway;
         rec.method = HttpMethod::Options;
         rec.set_url("/a/long/url/path?query=1");
-        rec.ua_family = aurora_engine::UaFamily::ALL[aurora_engine::UaFamily::COUNT - 1];
 
         let mut out = Vec::new();
         envelope.encode_log_record_wire(&rec, &mut out);
@@ -579,13 +567,9 @@ mod tests {
         warn_rec.duration_ns = 100;
         warn_rec.peer_ip = aurora_engine::lut::ip::encode_ip_u128("127.0.0.1".parse().unwrap());
         warn_rec.route_id = 1;
-        warn_rec.pipe = PipeKind::BufferedH1H1;
-        warn_rec.internal_status = InternalStatus::RouteNotFound;
+        warn_rec.http_status = 404;
+        warn_rec.response_source = ResponseSource::Gateway;
         warn_rec.method = HttpMethod::Get;
-        let (fam, os, ver) = aurora_engine::lut::classify_user_agent(b"curl/8.6.0");
-        warn_rec.ua_family = fam;
-        warn_rec.ua_os = os;
-        warn_rec.ua_major_version = ver;
 
         let mut err_rec = TelemetryRecord::zeroed();
         err_rec.request_id = 2;
@@ -593,13 +577,10 @@ mod tests {
         err_rec.duration_ns = 200;
         err_rec.peer_ip = aurora_engine::lut::ip::encode_ip_u128("127.0.0.1".parse().unwrap());
         err_rec.route_id = 2;
-        err_rec.pipe = PipeKind::BufferedGrpcTcpTcp;
-        err_rec.internal_status = InternalStatus::UpstreamError;
+        err_rec.http_status = 502;
+        err_rec.response_source = ResponseSource::Upstream;
         err_rec.method = HttpMethod::Post;
-        let (fam, os, ver) = aurora_engine::lut::classify_user_agent(b"grpc-go/1.64.0");
-        err_rec.ua_family = fam;
-        err_rec.ua_os = os;
-        err_rec.ua_major_version = ver;
+
         let batches = vec![TelemetryBatch::from_arc(Arc::from(vec![warn_rec, err_rec]))];
         let mut records_buf = Vec::new();
         let mut out = Vec::new();

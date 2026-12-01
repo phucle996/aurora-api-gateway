@@ -208,8 +208,18 @@ impl PreRoutePlugin for IpFilterPlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use http::{Method, Uri, Version};
-    use aurora_engine::{Body, HeaderView, InternalStatus};
+    use http::{Method, StatusCode, Uri, Version};
+    use aurora_engine::{Body, HeaderView};
+
+    fn assert_ip_blocked(action: Action) {
+        match action {
+            Action::Respond(resp) => {
+                assert_eq!(resp.status, StatusCode::FORBIDDEN);
+                assert_eq!(resp.body.as_slice(), br#"{"error":"ip_blocked"}"#);
+            }
+            other => panic!("Expected Action::Respond(403 ip_blocked), got {other:?}"),
+        }
+    }
 
     fn make_request_with_ip(ip: &str) -> L7Request<'static> {
         let mut req = L7Request::new(
@@ -242,10 +252,7 @@ mod tests {
         assert!(matches!(plugin.on_request(&mut req2), Action::Continue));
 
         let mut req3 = make_request_with_ip("172.16.0.1");
-        assert!(matches!(
-            plugin.on_request(&mut req3),
-            Action::Status(InternalStatus::IpBlocked)
-        ));
+        assert_ip_blocked(plugin.on_request(&mut req3));
     }
 
     #[test]
@@ -274,10 +281,7 @@ mod tests {
         );
 
         let mut req1 = make_request_with_ip("203.0.113.5");
-        assert!(matches!(
-            plugin.on_request(&mut req1),
-            Action::Status(InternalStatus::IpBlocked)
-        ));
+        assert_ip_blocked(plugin.on_request(&mut req1));
 
         let mut req2 = make_request_with_ip("8.8.8.8");
         assert!(matches!(plugin.on_request(&mut req2), Action::Continue));
@@ -294,10 +298,7 @@ mod tests {
 
         // Attacker attempting bypass via IPv4-mapped IPv6 address
         let mut req = make_request_with_ip("::ffff:203.0.113.5");
-        assert!(matches!(
-            plugin.on_request(&mut req),
-            Action::Status(InternalStatus::IpBlocked)
-        ));
+        assert_ip_blocked(plugin.on_request(&mut req));
     }
 
     #[test]
@@ -311,10 +312,7 @@ mod tests {
 
         // Attacker attempting evasion with malformed header
         let mut req = make_request_with_ip("invalid_ip_format");
-        assert!(matches!(
-            plugin.on_request(&mut req),
-            Action::Status(InternalStatus::IpBlocked)
-        ));
+        assert_ip_blocked(plugin.on_request(&mut req));
     }
 
     #[test]
@@ -366,17 +364,11 @@ mod tests {
 
         // Attacker at 203.0.113.5 spoofs X-Forwarded-For: 10.1.2.3 upstream of edge proxy
         let mut spoofed_external = make_request_with_ip("10.1.2.3, 203.0.113.5");
-        assert!(matches!(
-            plugin.on_request(&mut spoofed_external),
-            Action::Status(InternalStatus::IpBlocked)
-        ));
+        assert_ip_blocked(plugin.on_request(&mut spoofed_external));
 
         // Attacker at denied subnet 10.99.1.5 spoofs X-Forwarded-For: 10.1.2.3
         let mut spoofed_denied_hop = make_request_with_ip("10.1.2.3, 10.99.1.5");
-        assert!(matches!(
-            plugin.on_request(&mut spoofed_denied_hop),
-            Action::Status(InternalStatus::IpBlocked)
-        ));
+        assert_ip_blocked(plugin.on_request(&mut spoofed_denied_hop));
     }
 
     #[test]
@@ -398,17 +390,11 @@ mod tests {
         // Blacklisted attacker (203.0.113.5) prepends the allowed exception IP (203.0.113.10)
         // in X-Forwarded-For hoping the allow exception grants a global pass to the whole request.
         let mut smuggled_exception = make_request_with_ip("203.0.113.10, 203.0.113.5");
-        assert!(matches!(
-            plugin.on_request(&mut smuggled_exception),
-            Action::Status(InternalStatus::IpBlocked)
-        ));
+        assert_ip_blocked(plugin.on_request(&mut smuggled_exception));
 
         // Blacklisted attacker (203.0.113.5) behind a benign public IP (8.8.8.8)
         let mut hidden_second_hop = make_request_with_ip("8.8.8.8, 203.0.113.5");
-        assert!(matches!(
-            plugin.on_request(&mut hidden_second_hop),
-            Action::Status(InternalStatus::IpBlocked)
-        ));
+        assert_ip_blocked(plugin.on_request(&mut hidden_second_hop));
     }
 
     #[test]
@@ -427,10 +413,7 @@ mod tests {
         // Hoping parser falls back to X-Real-IP when X-Forwarded-For fails parsing.
         let mut req = make_request_with_ip("malformed_poison_payload");
         req.headers.insert("x-real-ip", b"10.0.0.1");
-        assert!(matches!(
-            plugin.on_request(&mut req),
-            Action::Status(InternalStatus::IpBlocked)
-        ));
+        assert_ip_blocked(plugin.on_request(&mut req));
     }
 
     #[test]
@@ -455,10 +438,7 @@ mod tests {
         );
         req_dup.headers.append("x-real-ip", b"10.0.0.1");
         req_dup.headers.append("x-real-ip", b"203.0.113.5");
-        assert!(matches!(
-            plugin_real_ip.on_request(&mut req_dup),
-            Action::Status(InternalStatus::IpBlocked)
-        ));
+        assert_ip_blocked(plugin_real_ip.on_request(&mut req_dup));
 
         // Comma-separated list inside single-value X-Real-IP must be rejected
         let mut req_comma = L7Request::new(
@@ -471,10 +451,7 @@ mod tests {
         req_comma
             .headers
             .insert("x-real-ip", b"10.0.0.1, 203.0.113.5");
-        assert!(matches!(
-            plugin_real_ip.on_request(&mut req_comma),
-            Action::Status(InternalStatus::IpBlocked)
-        ));
+        assert_ip_blocked(plugin_real_ip.on_request(&mut req_comma));
     }
 
     #[test]
@@ -490,13 +467,7 @@ mod tests {
         // but naive decimal parsers evaluate it as 10.0.0.1. Must be rejected as Malformed!
         for octal_payload in ["010.0.0.1", "10.00.0.1", "10.0.0.01", "0177.0.0.1"] {
             let mut req = make_request_with_ip(octal_payload);
-            assert!(
-                matches!(
-                    plugin.on_request(&mut req),
-                    Action::Status(InternalStatus::IpBlocked)
-                ),
-                "Octal / leading-zero IPv4 payload '{octal_payload}' must be rejected"
-            );
+            assert_ip_blocked(plugin.on_request(&mut req));
         }
     }
 
@@ -525,13 +496,7 @@ mod tests {
             "[2001:db8::1]:80@evil",
         ] {
             let mut req = make_request_with_ip(bad_port_payload);
-            assert!(
-                matches!(
-                    plugin.on_request(&mut req),
-                    Action::Status(InternalStatus::IpBlocked)
-                ),
-                "Port smuggling payload '{bad_port_payload}' must be rejected"
-            );
+            assert_ip_blocked(plugin.on_request(&mut req));
         }
 
         // Valid bracketed IPv6 with valid port must succeed
@@ -564,13 +529,7 @@ mod tests {
             "[64:ff9b::cb00:7105]:80", // Bracketed NAT64 with port
         ] {
             let mut req = make_request_with_ip(tunneled_payload);
-            assert!(
-                matches!(
-                    plugin.on_request(&mut req),
-                    Action::Status(InternalStatus::IpBlocked)
-                ),
-                "IPv6-tunneled IPv4 payload '{tunneled_payload}' must be canonicalized and blocked"
-            );
+            assert_ip_blocked(plugin.on_request(&mut req));
         }
     }
 
@@ -589,10 +548,7 @@ mod tests {
             .collect::<Vec<_>>()
             .join(", ");
         let mut req_flood = make_request_with_ip(&flood_17);
-        assert!(matches!(
-            plugin.on_request(&mut req_flood),
-            Action::Status(InternalStatus::IpBlocked)
-        ));
+        assert_ip_blocked(plugin.on_request(&mut req_flood));
 
         // Trailing comma or empty hop ("10.0.0.1, ") or trailing garbage ("10.0.0.1, garbage")
         for malformed_chain in [
@@ -602,13 +558,7 @@ mod tests {
             "10.0.0.1, garbage",
         ] {
             let mut req = make_request_with_ip(malformed_chain);
-            assert!(
-                matches!(
-                    plugin.on_request(&mut req),
-                    Action::Status(InternalStatus::IpBlocked)
-                ),
-                "Malformed XFF chain '{malformed_chain}' must be rejected"
-            );
+            assert_ip_blocked(plugin.on_request(&mut req));
         }
     }
 

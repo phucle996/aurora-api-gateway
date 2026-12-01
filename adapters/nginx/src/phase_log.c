@@ -35,8 +35,9 @@ ngx_int_t ngx_http_gateway_log_handler(ngx_http_request_t *r) {
   ngx_str_t               host = ngx_http_gateway_extract_host(r);
 
   uint64_t duration_us = 0;
-  if (ctx != NULL && ngx_current_msec >= ctx->start_msec) {
-    duration_us = (uint64_t)(ngx_current_msec - ctx->start_msec) * 1000ULL;
+  ngx_msec_t now_msec = ngx_current_msec;
+  if (ctx != NULL && now_msec >= ctx->start_msec) {
+    duration_us = (uint64_t)(now_msec - ctx->start_msec) * 1000ULL;
   }
 
   ngx_uint_t from_upstream = 0;
@@ -55,7 +56,7 @@ ngx_int_t ngx_http_gateway_log_handler(ngx_http_request_t *r) {
   }
 
   AuroraLogInput in;
-  ngx_memzero(&in, sizeof(in));
+  /* Every field of AuroraLogInput (136 B, zero padding) is initialized directly below. */
   /* Requests rejected by NGINX before ACCESS_PHASE carry no ctx; preserve current policy generation for metrics. */
   in.generation           = (ctx != NULL) ? ctx->generation : aurora_policy_generation();
   in.plan_id              = (ctx != NULL) ? ctx->plan_id : UINT32_MAX;

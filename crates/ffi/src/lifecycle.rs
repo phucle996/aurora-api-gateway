@@ -113,6 +113,12 @@ pub extern "C" fn aurora_abi_version() -> u32 {
 
 pub(crate) fn init_worker_with_shm_path(worker_id: u32, path_str: &str) -> u32 {
     aurora_engine::clock::init_clock();
+    let _ = aurora_observability::init_global_metrics(Arc::new(
+        aurora_observability::MetricsStore::single_worker(),
+    ));
+    let _ = aurora_observability::init_global_telemetry_store(Arc::new(
+        aurora_observability::TelemetryStore::single_worker(),
+    ));
     *SHM_PATH.lock() = Some(path_str.to_string());
     match BundleShmReader::new(path_str) {
         Ok(reader) => {

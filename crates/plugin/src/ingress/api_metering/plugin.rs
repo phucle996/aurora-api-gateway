@@ -17,7 +17,7 @@ use std::time::Instant;
 use bytes::Bytes;
 use http::header::{CONTENT_LENGTH, RETRY_AFTER};
 use http::{HeaderName, HeaderValue, StatusCode};
-use aurora_engine::{Action, InternalStatus, L7Request, LocalResponse};
+use aurora_engine::{Action, L7Request, LocalResponse};
 use aurora_etp::EtpInstance;
 
 use super::algorithm::{CompiledDecision, ShardedMeteringState};
@@ -363,7 +363,10 @@ fn handle_exhausted(
             req.headers
                 .insert_bypass_static(b"x-metering-exhausted", b"true");
 
-            Action::Status(InternalStatus::RateLimited)
+            Action::Respond(LocalResponse::json_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                br#"{"error":"rate_limited"}"#,
+            ))
         }
         ExhaustedAction::Passthrough => Action::Continue,
     }

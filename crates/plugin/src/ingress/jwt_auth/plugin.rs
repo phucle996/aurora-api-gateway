@@ -25,8 +25,9 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use http::header::{HeaderName, HeaderValue};
+use http::StatusCode;
 use tokio::sync::{Notify, watch};
-use aurora_engine::{Action, HeaderKey, InternalStatus, L7Request};
+use aurora_engine::{Action, HeaderKey, L7Request, LocalResponse};
 use aurora_etp::{EtpInstance, EtpKind};
 
 use super::cache::{CacheHitKind, JwtCache, is_plausible_jwt_shape};
@@ -365,14 +366,20 @@ impl JwtAuthPlugin {
     fn reject_missing_token(req: &mut L7Request<'_>) -> Action {
         req.headers
             .insert_bypass(http::header::WWW_AUTHENTICATE, WWW_AUTH_MISSING.as_bytes());
-        Action::Status(InternalStatus::Unauthorized)
+        Action::Respond(LocalResponse::json_error(
+            StatusCode::UNAUTHORIZED,
+            br#"{"error":"unauthorized"}"#,
+        ))
     }
 
     #[inline(always)]
     fn reject_invalid_token(req: &mut L7Request<'_>) -> Action {
         req.headers
             .insert_bypass(http::header::WWW_AUTHENTICATE, WWW_AUTH_INVALID.as_bytes());
-        Action::Status(InternalStatus::Unauthorized)
+        Action::Respond(LocalResponse::json_error(
+            StatusCode::UNAUTHORIZED,
+            br#"{"error":"unauthorized"}"#,
+        ))
     }
 }
 
@@ -521,7 +528,12 @@ impl PreUpstreamPlugin for JwtAuthPlugin {
                 }) {
                 CacheHitKind::Positive => return Action::Continue,
                 CacheHitKind::Unauthorized => return Self::reject_invalid_token(req),
-                CacheHitKind::Forbidden => return Action::Status(InternalStatus::Forbidden),
+                CacheHitKind::Forbidden => {
+                    return Action::Respond(LocalResponse::json_error(
+                        StatusCode::FORBIDDEN,
+                        br#"{"error":"forbidden"}"#,
+                    ));
+                }
                 CacheHitKind::Miss => {}
             }
             fp
@@ -579,7 +591,10 @@ impl PreUpstreamPlugin for JwtAuthPlugin {
                         &table_guard,
                     );
                 }
-                Action::Status(InternalStatus::Forbidden)
+                Action::Respond(LocalResponse::json_error(
+                    StatusCode::FORBIDDEN,
+                    br#"{"error":"forbidden"}"#,
+                ))
             }
             Err(JwtVerifyError::NoActiveKeys) => {
                 tracing::debug!(plugin_id = %self.id, "JWT rejected: JwksStore empty");
@@ -698,10 +713,13 @@ mod tests {
         );
         req_missing.ingress_time_nanos = 1_700_000_000 * 1_000_000_000;
         let mut up = 0;
-        assert!(matches!(
-            plugin.on_upstream_request(&mut req_missing, &mut up),
-            Action::Status(InternalStatus::Unauthorized)
-        ));
+        match plugin.on_upstream_request(&mut req_missing, &mut up) {
+            Action::Respond(resp) => {
+                assert_eq!(resp.status, StatusCode::UNAUTHORIZED);
+                assert_eq!(resp.body.as_slice(), br#"{"error":"unauthorized"}"#);
+            }
+            other => panic!("Expected Action::Respond(401 unauthorized), got {other:?}"),
+        }
 
         let token = create_hs_token(
             JwtAlgorithm::HS256,
@@ -947,15 +965,21 @@ mod tests {
         let mut up = 0;
         // Flood UnknownKid inside cooldown -> triggers only ONE immediate background sync
         let mut req1 = mk_req(&tok_v2, 1_700_000_000);
-        assert!(matches!(
-            plugin.on_upstream_request(&mut req1, &mut up),
-            Action::Status(InternalStatus::Unauthorized)
-        ));
+        match plugin.on_upstream_request(&mut req1, &mut up) {
+            Action::Respond(resp) => {
+                assert_eq!(resp.status, StatusCode::UNAUTHORIZED);
+                assert_eq!(resp.body.as_slice(), br#"{"error":"unauthorized"}"#);
+            }
+            other => panic!("Expected Action::Respond(401 unauthorized), got {other:?}"),
+        }
         let mut req2 = mk_req(&tok_v2, 1_700_000_000);
-        assert!(matches!(
-            plugin.on_upstream_request(&mut req2, &mut up),
-            Action::Status(InternalStatus::Unauthorized)
-        ));
+        match plugin.on_upstream_request(&mut req2, &mut up) {
+            Action::Respond(resp) => {
+                assert_eq!(resp.status, StatusCode::UNAUTHORIZED);
+                assert_eq!(resp.body.as_slice(), br#"{"error":"unauthorized"}"#);
+            }
+            other => panic!("Expected Action::Respond(401 unauthorized), got {other:?}"),
+        }
 
         // Shadow wakes immediately without waiting 300s and loads v2 (fetch #2)
         for _ in 0..40 {

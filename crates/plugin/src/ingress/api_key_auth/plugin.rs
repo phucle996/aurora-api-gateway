@@ -37,7 +37,8 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use http::header::{HeaderName, HeaderValue};
-use aurora_engine::{Action, HeaderKey, InternalStatus, L7Request};
+use http::StatusCode;
+use aurora_engine::{Action, HeaderKey, L7Request, LocalResponse};
 use aurora_etp::EtpInstance;
 
 use super::arena::{ContiguousKeyStore, SharedInjectedHeaders, encode_sha256_hex, sha256_words};
@@ -228,7 +229,10 @@ impl ApiKeyAuthPlugin {
         now: u64,
     ) -> Action {
         let Some((raw_key, from_header)) = self.extract_raw_key(req) else {
-            return Action::Status(InternalStatus::Unauthorized);
+            return Action::Respond(LocalResponse::json_error(
+                StatusCode::UNAUTHORIZED,
+                br#"{"error":"unauthorized"}"#,
+            ));
         };
         let digest = sha256_words(raw_key);
         if let Some(matched) = self.local_store.lookup(&digest, now) {
@@ -250,7 +254,10 @@ impl ApiKeyAuthPlugin {
                 &ColdOutcome::Unauthorized,
                 now,
             );
-            Action::Status(InternalStatus::Unauthorized)
+            Action::Respond(LocalResponse::json_error(
+                StatusCode::UNAUTHORIZED,
+                br#"{"error":"unauthorized"}"#,
+            ))
         }
     }
 
@@ -323,7 +330,10 @@ impl PreUpstreamPlugin for ApiKeyAuthPlugin {
         if self.fail_open {
             Action::Continue
         } else {
-            Action::Status(InternalStatus::UpstreamError)
+            Action::Respond(LocalResponse::json_error(
+                StatusCode::BAD_GATEWAY,
+                br#"{"error":"upstream_error"}"#,
+            ))
         }
     }
 
@@ -332,10 +342,16 @@ impl PreUpstreamPlugin for ApiKeyAuthPlugin {
 
         let (from_header, fp, tag7, lane_idx) = {
             let Some((raw_key, from_header)) = self.extract_raw_key(req) else {
-                return Some(Action::Status(InternalStatus::Unauthorized));
+                return Some(Action::Respond(LocalResponse::json_error(
+                    StatusCode::UNAUTHORIZED,
+                    br#"{"error":"unauthorized"}"#,
+                )));
             };
             if raw_key.len() > MAX_API_KEY_LEN {
-                return Some(Action::Status(InternalStatus::Unauthorized));
+                return Some(Action::Respond(LocalResponse::json_error(
+                    StatusCode::UNAUTHORIZED,
+                    br#"{"error":"unauthorized"}"#,
+                )));
             }
             let (fp, tag7) = self.cache.hash_key(raw_key);
             let lane_idx = self.cache.current_lane_idx();
@@ -366,7 +382,10 @@ impl PreUpstreamPlugin for ApiKeyAuthPlugin {
                 }
                 Some(Action::Continue)
             }
-            CacheLookupKind::Unauthorized => Some(Action::Status(InternalStatus::Unauthorized)),
+            CacheLookupKind::Unauthorized => Some(Action::Respond(LocalResponse::json_error(
+                StatusCode::UNAUTHORIZED,
+                br#"{"error":"unauthorized"}"#,
+            ))),
             CacheLookupKind::Miss => {
                 if self.mode == ApiKeyMode::External {
                     return None;
@@ -388,7 +407,12 @@ impl PreUpstreamPlugin for ApiKeyAuthPlugin {
 
             let (raw_key, from_header) = match self.extract_raw_key(req) {
                 Some((k, fh)) if k.len() <= MAX_API_KEY_LEN => (k, fh),
-                _ => return Action::Status(InternalStatus::Unauthorized),
+                _ => {
+                    return Action::Respond(LocalResponse::json_error(
+                        StatusCode::UNAUTHORIZED,
+                        br#"{"error":"unauthorized"}"#,
+                    ));
+                }
             };
             let (fp, tag7) = self.cache.hash_key(raw_key);
             let key_hex = encode_sha256_hex(raw_key);
@@ -397,7 +421,10 @@ impl PreUpstreamPlugin for ApiKeyAuthPlugin {
                 return if self.fail_open {
                     Action::Continue
                 } else {
-                    Action::Status(InternalStatus::UpstreamError)
+                    Action::Respond(LocalResponse::json_error(
+                        StatusCode::BAD_GATEWAY,
+                        br#"{"error":"upstream_error"}"#,
+                    ))
                 };
             };
 
@@ -411,12 +438,18 @@ impl PreUpstreamPlugin for ApiKeyAuthPlugin {
                     self.apply_headers_and_hide(req, from_header, hdrs.as_ref());
                     Action::Continue
                 }
-                ColdOutcome::Unauthorized => Action::Status(InternalStatus::Unauthorized),
+                ColdOutcome::Unauthorized => Action::Respond(LocalResponse::json_error(
+                    StatusCode::UNAUTHORIZED,
+                    br#"{"error":"unauthorized"}"#,
+                )),
                 ColdOutcome::Unavailable => {
                     if self.fail_open {
                         Action::Continue
                     } else {
-                        Action::Status(InternalStatus::UpstreamError)
+                        Action::Respond(LocalResponse::json_error(
+                            StatusCode::BAD_GATEWAY,
+                            br#"{"error":"upstream_error"}"#,
+                        ))
                     }
                 }
             }
@@ -454,6 +487,16 @@ mod tests {
     use aurora_engine::{Body, HeaderView};
     use aurora_etp::registry::build_instance;
     use aurora_etp::{EtpEntryConfig, EtpKind, EtpPoolSettings, EtpTransportSecurity};
+
+    fn assert_unauthorized(action: Action) {
+        match action {
+            Action::Respond(resp) => {
+                assert_eq!(resp.status, StatusCode::UNAUTHORIZED);
+                assert_eq!(resp.body.as_slice(), br#"{"error":"unauthorized"}"#);
+            }
+            other => panic!("Expected Action::Respond(401 unauthorized), got {other:?}"),
+        }
+    }
 
     fn make_req(uri_str: &str, headers: &[(&str, &str)], epoch_sec: u64) -> L7Request<'static> {
         let mut ws = HeaderView::empty();
@@ -551,10 +594,7 @@ mod tests {
             &[("authorization", &format!("Bearer {}", "k".repeat(4096)))],
             1_800_000_600,
         );
-        assert!(matches!(
-            plugin.on_upstream_request(&mut r_exp, &mut targets),
-            Action::Status(InternalStatus::Unauthorized)
-        ));
+        assert_unauthorized(plugin.on_upstream_request(&mut r_exp, &mut targets));
 
         // 4. Oversized (> 4096B) and invalid keys rejected cleanly
         let mut r_big = make_req(
@@ -562,10 +602,7 @@ mod tests {
             &[("authorization", &format!("Bearer {}", "z".repeat(4097)))],
             1_800_000_000,
         );
-        assert!(matches!(
-            plugin.on_upstream_request(&mut r_big, &mut targets),
-            Action::Status(InternalStatus::Unauthorized)
-        ));
+        assert_unauthorized(plugin.on_upstream_request(&mut r_big, &mut targets));
     }
 
     async fn spawn_mock_redis(
@@ -715,10 +752,7 @@ mod tests {
             aurora_engine::clock::coarse_sec(),
         );
         let action_bad = run_pre_upstream_plugins_async(&plugins, &mut req_bad, &mut targets).await;
-        assert!(matches!(
-            action_bad,
-            Action::Status(InternalStatus::Unauthorized)
-        ));
+        assert_unauthorized(action_bad);
         assert_eq!(calls.load(AtomicOrdering::SeqCst), 2);
 
         let mut req_bad2 = make_req(
@@ -726,10 +760,11 @@ mod tests {
             &[("x-api-key", "sk-unknown")],
             aurora_engine::clock::coarse_sec(),
         );
-        assert!(matches!(
-            plugin.try_on_upstream_request(&mut req_bad2, &mut targets),
-            Some(Action::Status(InternalStatus::Unauthorized))
-        ));
+        assert_unauthorized(
+            plugin
+                .try_on_upstream_request(&mut req_bad2, &mut targets)
+                .unwrap(),
+        );
         assert_eq!(calls.load(AtomicOrdering::SeqCst), 2);
         let _ = sha256_bytes;
     }

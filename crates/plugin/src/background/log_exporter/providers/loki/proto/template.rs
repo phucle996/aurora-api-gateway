@@ -1,42 +1,19 @@
 //! Wire Protobuf Encoder for Grafana Loki PushRequest (`loki_log_shipper::proto::template`).
 //!
 //! ```text
-//! ┌────────────────────────────────────────────────────────────────────────────────────────┐
-//! │                    LOKI PROTOBUF WIRE SERIALIZATION ARCHITECTURE                       │
-//! │                                                                                        │
-//! │  1. Pre-Baked Prometheus Labels Syntax (LokiProtoLabels):                              │
-//! │     http_labels: {service="aurora-gateway",protocol="http",...}                            │
-//! │     grpc_labels: {service="aurora-gateway",protocol="grpc",...}                            │
-//! │     raw_labels:  {service="aurora-gateway",protocol="raw",...}                             │
-//! │                                                                                        │
-//! │  2. Zero-Allocation Wire Serialization (LokiProtoFormatter):                           │
-//! │     TelemetryRecord (64B SPSC Ring)                                                    │
-//! │           │                                                                            │
-//! │           ▼                                                                            │
-//! │     Format log line text into scratch line_buf (32-hex request_id, RFC 5952 IP)         │
-//! │           │                                                                            │
-//! │           ▼                                                                            │
-//! │     Encode EntryAdapter wire bytes directly into protocol stream buffer:               │
-//! │     ┌────────────┬─────────────────────────────┬────────────────────────────────────┐  │
-//! │     │ Tag 2 0x12 │ entry_len varint            │ EntryAdapter fields:               │  │
-//! │     │            │                             │ ├─ Tag 1: Timestamp (sec, nanos)   │  │
-//! │     │            │                             │ └─ Tag 2: Line (len + ASCII text)  │  │
-//! │     └────────────┴─────────────────────────────┴────────────────────────────────────┘  │
-//! │           │                                                                            │
-//! │           ▼                                                                            │
-//! │  3. Stream Assembly into Output Buffer (PushRequest):                                  │
-//! │     out.extend_from_slice(StreamAdapter { Tag 1: labels, Tag 2: entries })            │
-//! │     Guarantees 0 heap allocations during export flush cycle.                           │
-//! └────────────────────────────────────────────────────────────────────────────────────────┘
+//!   [Initialization: LokiProtoLabels::new(service_name, static_labels)]
+//!     '-- http_labels: {service="aurora-gateway",protocol="http",...}
+//!
+//!   [Runtime: LokiProtoFormatter::format_batches(batches, out)]
+//!     '-- TelemetryRecord (256B) -> line_buf -> EntryAdapter -> single HTTP StreamAdapter
 //! ```
 
 use std::collections::HashMap;
 
-use aurora_engine::WireProtocol;
 use aurora_observability::{TelemetryBatch, TelemetryRecord};
 
 use aurora_engine::lut::decimal::fast_write_u64;
-use aurora_engine::lut::ip::{fast_write_ip, fast_write_ipv4};
+use aurora_engine::lut::ip::fast_write_ip;
 use aurora_engine::request_id::fast_write_hex32;
 
 /// Fast inline varint encoding for u64.
@@ -60,50 +37,35 @@ pub const fn varint_len(mut val: u64) -> usize {
     len
 }
 
-/// Pre-baked Prometheus label descriptors for HTTP, gRPC, and Raw streams.
+/// Pre-baked Prometheus label descriptor for the HTTP gateway stream.
 #[derive(Debug, Clone)]
 pub struct LokiProtoLabels {
     pub http_labels: String,
-    pub grpc_labels: String,
-    pub raw_labels: String,
 }
 
 impl LokiProtoLabels {
-    /// Builds Prometheus labels syntax string: `{service="...",protocol="...",k="v"}`.
+    /// Builds Prometheus labels syntax string: `{service="...",protocol="http",k="v"}`.
     pub fn new(service_name: &str, static_labels: &HashMap<String, String>) -> Self {
-        fn build_labels(
-            service_name: &str,
-            protocol: &str,
-            static_labels: &HashMap<String, String>,
-        ) -> String {
-            let mut s = String::with_capacity(128);
-            s.push('{');
-            s.push_str("service=\"");
-            s.push_str(service_name);
-            s.push_str("\",protocol=\"");
-            s.push_str(protocol);
-            s.push('"');
+        let mut s = String::with_capacity(128);
+        s.push('{');
+        s.push_str("service=\"");
+        s.push_str(service_name);
+        s.push_str("\",protocol=\"http\"");
 
-            let mut sorted_keys: Vec<&String> = static_labels.keys().collect();
-            sorted_keys.sort();
-            for k in sorted_keys {
-                if let Some(v) = static_labels.get(k) {
-                    s.push(',');
-                    s.push_str(k);
-                    s.push_str("=\"");
-                    s.push_str(v);
-                    s.push('"');
-                }
+        let mut sorted_keys: Vec<&String> = static_labels.keys().collect();
+        sorted_keys.sort();
+        for k in sorted_keys {
+            if let Some(v) = static_labels.get(k) {
+                s.push(',');
+                s.push_str(k);
+                s.push_str("=\"");
+                s.push_str(v);
+                s.push('"');
             }
-            s.push('}');
-            s
         }
+        s.push('}');
 
-        Self {
-            http_labels: build_labels(service_name, "http", static_labels),
-            grpc_labels: build_labels(service_name, "grpc", static_labels),
-            raw_labels: build_labels(service_name, "raw", static_labels),
-        }
+        Self { http_labels: s }
     }
 }
 
@@ -114,8 +76,6 @@ impl LokiProtoLabels {
 pub struct LokiProtoFormatter {
     pub labels: LokiProtoLabels,
     pub http_entries_buf: Vec<u8>,
-    pub grpc_entries_buf: Vec<u8>,
-    pub raw_entries_buf: Vec<u8>,
     pub line_buf: Vec<u8>,
 }
 
@@ -125,8 +85,6 @@ impl LokiProtoFormatter {
         Self {
             labels: LokiProtoLabels::new(service_name, static_labels),
             http_entries_buf: Vec::with_capacity(16 * 1024),
-            grpc_entries_buf: Vec::with_capacity(8 * 1024),
-            raw_entries_buf: Vec::with_capacity(4 * 1024),
             line_buf: Vec::with_capacity(512),
         }
     }
@@ -136,8 +94,6 @@ impl LokiProtoFormatter {
         Self {
             labels,
             http_entries_buf: Vec::with_capacity(16 * 1024),
-            grpc_entries_buf: Vec::with_capacity(8 * 1024),
-            raw_entries_buf: Vec::with_capacity(4 * 1024),
             line_buf: Vec::with_capacity(512),
         }
     }
@@ -149,8 +105,6 @@ impl LokiProtoFormatter {
     pub fn format_batches(&mut self, batches: &[TelemetryBatch], out: &mut Vec<u8>) -> usize {
         out.clear();
         self.http_entries_buf.clear();
-        self.grpc_entries_buf.clear();
-        self.raw_entries_buf.clear();
 
         let mut total_records = 0usize;
 
@@ -170,57 +124,39 @@ impl LokiProtoFormatter {
                     }
                 }
                 total_records += 1;
-                let downstream_protocol = rec.downstream_protocol();
-                let internal_status = rec.internal_status;
                 let seconds = (rec.ingress_time_nanos / 1_000_000_000) as i64;
                 let nanos = (rec.ingress_time_nanos % 1_000_000_000) as i32;
-                let method = rec.method;
-                let ua_fam = rec.ua_family;
-                let ua_os = rec.ua_os;
 
                 self.line_buf.clear();
                 self.line_buf.extend_from_slice(b"request_id=");
                 fast_write_hex32(&mut self.line_buf, rec.ingress_time_nanos, rec.request_id);
-                self.line_buf.extend_from_slice(b" pipe=");
-                self.line_buf.extend_from_slice(rec.pipe_name().as_bytes());
                 self.line_buf.extend_from_slice(b" method=");
-                self.line_buf.extend_from_slice(method.as_str().as_bytes());
+                self.line_buf.extend_from_slice(rec.method.as_str().as_bytes());
                 self.line_buf.extend_from_slice(b" url=");
                 self.line_buf.extend_from_slice(rec.url().as_bytes());
                 self.line_buf.extend_from_slice(b" route=");
                 aurora_engine::catalog::with_route_bytes(rec.route_id, |bytes| {
                     self.line_buf.extend_from_slice(bytes);
                 });
-                self.line_buf.extend_from_slice(b" internal_status=");
+                self.line_buf.extend_from_slice(b" http_status=");
+                fast_write_u64(&mut self.line_buf, rec.http_status as u64);
+                self.line_buf.extend_from_slice(b" source=");
                 self.line_buf
-                    .extend_from_slice(internal_status.as_str().as_bytes());
+                    .extend_from_slice(rec.response_source.as_str().as_bytes());
                 self.line_buf.extend_from_slice(b" duration_ns=");
                 fast_write_u64(&mut self.line_buf, rec.duration_ns);
+                self.line_buf.extend_from_slice(b" gateway_duration_ns=");
+                fast_write_u64(&mut self.line_buf, rec.gateway_duration_ns);
+                self.line_buf.extend_from_slice(b" upstream_duration_ns=");
+                fast_write_u64(&mut self.line_buf, rec.upstream_duration_ns);
                 self.line_buf.extend_from_slice(b" bytes_rx=");
                 fast_write_u64(&mut self.line_buf, rec.bytes_rx as u64);
                 self.line_buf.extend_from_slice(b" bytes_tx=");
                 fast_write_u64(&mut self.line_buf, rec.bytes_tx as u64);
                 self.line_buf.extend_from_slice(b" client=");
                 fast_write_ip(&mut self.line_buf, rec.peer_ip);
-                self.line_buf.extend_from_slice(b" endpoint=");
-                fast_write_ipv4(&mut self.line_buf, rec.upstream_ip);
-                self.line_buf.push(b':');
-                fast_write_u64(&mut self.line_buf, rec.upstream_port as u64);
-                self.line_buf.extend_from_slice(b" user_agent=");
-                self.line_buf.extend_from_slice(ua_fam.as_str().as_bytes());
-                self.line_buf.push(b'/');
-                fast_write_u64(&mut self.line_buf, rec.ua_major_version as u64);
-                self.line_buf.extend_from_slice(b" client_os=");
-                self.line_buf.extend_from_slice(ua_os.as_str().as_bytes());
 
-                let target_buf = match downstream_protocol {
-                    WireProtocol::H1 | WireProtocol::H2 | WireProtocol::H3 => {
-                        &mut self.http_entries_buf
-                    }
-                    WireProtocol::GrpcTcp | WireProtocol::GrpcUdp => &mut self.grpc_entries_buf,
-                    WireProtocol::RawTcp | WireProtocol::RawUdp => &mut self.raw_entries_buf,
-                };
-                Self::encode_entry_into(target_buf, seconds, nanos, &self.line_buf);
+                Self::encode_entry_into(&mut self.http_entries_buf, seconds, nanos, &self.line_buf);
             }
         }
 
@@ -228,18 +164,7 @@ impl LokiProtoFormatter {
             return 0;
         }
 
-        if !self.http_entries_buf.is_empty() {
-            Self::encode_stream_into(out, &self.labels.http_labels, &self.http_entries_buf);
-        }
-
-        if !self.grpc_entries_buf.is_empty() {
-            Self::encode_stream_into(out, &self.labels.grpc_labels, &self.grpc_entries_buf);
-        }
-
-        if !self.raw_entries_buf.is_empty() {
-            Self::encode_stream_into(out, &self.labels.raw_labels, &self.raw_entries_buf);
-        }
-
+        Self::encode_stream_into(out, &self.labels.http_labels, &self.http_entries_buf);
         total_records
     }
 
@@ -318,7 +243,8 @@ mod tests {
     use super::*;
     use prost::Message;
     use std::sync::Arc;
-    use aurora_engine::{HttpMethod, InternalStatus, PipeKind};
+    use aurora_engine::HttpMethod;
+    use aurora_observability::ResponseSource;
 
     #[test]
     fn test_loki_proto_decode() {
@@ -330,43 +256,32 @@ mod tests {
         http_rec.request_id = 0xaaaa_bbbb_cccc_dddd;
         http_rec.ingress_time_nanos = 1_710_000_001_123_456_789;
         http_rec.duration_ns = 320;
+        http_rec.gateway_duration_ns = 70;
+        http_rec.upstream_duration_ns = 250;
         http_rec.peer_ip = aurora_engine::lut::ip::encode_ip_u128("192.168.1.10".parse().unwrap());
-        http_rec.upstream_ip =
-            aurora_engine::lut::ip::encode_upstream_ip_u32("10.0.0.1".parse().unwrap());
-        http_rec.upstream_port = 8080;
         http_rec.bytes_rx = 128;
         http_rec.bytes_tx = 512;
         http_rec.route_id = 1;
-        http_rec.pipe = PipeKind::BufferedH2H1;
-        http_rec.internal_status = InternalStatus::Completed;
+        http_rec.http_status = 200;
+        http_rec.response_source = ResponseSource::Upstream;
         http_rec.method = HttpMethod::Get;
-        let (fam, os, ver) = aurora_engine::lut::classify_user_agent(b"curl/8.6.0");
-        http_rec.ua_family = fam;
-        http_rec.ua_os = os;
-        http_rec.ua_major_version = ver;
 
-        let mut grpc_rec = TelemetryRecord::zeroed();
-        grpc_rec.request_id = 0x1111_2222_3333_4444;
-        grpc_rec.ingress_time_nanos = 1_710_000_002_987_654_321;
-        grpc_rec.duration_ns = 890;
-        grpc_rec.peer_ip = aurora_engine::lut::ip::encode_ip_u128("::1".parse().unwrap());
-        grpc_rec.upstream_ip =
-            aurora_engine::lut::ip::encode_upstream_ip_u32("10.0.0.2".parse().unwrap());
-        grpc_rec.upstream_port = 9090;
-        grpc_rec.bytes_rx = 64;
-        grpc_rec.bytes_tx = 256;
-        grpc_rec.route_id = 2;
-        grpc_rec.rpc_msgs_or_flags = 4;
-        grpc_rec.pipe = PipeKind::DuplexGrpcTcpTcp;
-        grpc_rec.internal_status = InternalStatus::Completed;
-        grpc_rec.method = HttpMethod::Post;
-        let (fam, os, ver) = aurora_engine::lut::classify_user_agent(b"grpc-go/1.64.0");
-        grpc_rec.ua_family = fam;
-        grpc_rec.ua_os = os;
-        grpc_rec.ua_major_version = ver;
+        let mut gw_rec = TelemetryRecord::zeroed();
+        gw_rec.request_id = 0x1111_2222_3333_4444;
+        gw_rec.ingress_time_nanos = 1_710_000_002_987_654_321;
+        gw_rec.duration_ns = 890;
+        gw_rec.gateway_duration_ns = 890;
+        gw_rec.upstream_duration_ns = 0;
+        gw_rec.peer_ip = aurora_engine::lut::ip::encode_ip_u128("::1".parse().unwrap());
+        gw_rec.bytes_rx = 64;
+        gw_rec.bytes_tx = 256;
+        gw_rec.route_id = 2;
+        gw_rec.http_status = 429;
+        gw_rec.response_source = ResponseSource::Gateway;
+        gw_rec.method = HttpMethod::Post;
 
         let batches = vec![TelemetryBatch::from_arc(Arc::from(vec![
-            http_rec, grpc_rec,
+            http_rec, gw_rec,
         ]))];
         let mut wire_out = Vec::new();
         let count = formatter.format_batches(&batches, &mut wire_out);
@@ -375,15 +290,15 @@ mod tests {
 
         // Decode binary wire_out with Prost PushRequest model!
         let decoded = PushRequest::decode(&wire_out[..]).expect("Valid Protobuf PushRequest");
-        assert_eq!(decoded.streams.len(), 2);
+        assert_eq!(decoded.streams.len(), 1);
 
-        // Verify Stream 1 (HTTP)
         let s0 = &decoded.streams[0];
         assert_eq!(
             s0.labels,
             "{service=\"my-service\",protocol=\"http\",env=\"staging\"}"
         );
-        assert_eq!(s0.entries.len(), 1);
+        assert_eq!(s0.entries.len(), 2);
+
         let e0 = &s0.entries[0];
         assert_eq!(e0.timestamp.as_ref().unwrap().seconds, 1_710_000_001);
         assert_eq!(e0.timestamp.as_ref().unwrap().nanos, 123_456_789);
@@ -392,15 +307,9 @@ mod tests {
                 .contains("request_id=17bb23f0e8e19715aaaabbbbccccdddd")
         );
         assert!(e0.line.contains("client=192.168.1.10"));
+        assert!(e0.line.contains("http_status=200 source=upstream"));
 
-        // Verify Stream 2 (gRPC)
-        let s1 = &decoded.streams[1];
-        assert_eq!(
-            s1.labels,
-            "{service=\"my-service\",protocol=\"grpc\",env=\"staging\"}"
-        );
-        assert_eq!(s1.entries.len(), 1);
-        let e1 = &s1.entries[0];
+        let e1 = &s0.entries[1];
         assert_eq!(e1.timestamp.as_ref().unwrap().seconds, 1_710_000_002);
         assert_eq!(e1.timestamp.as_ref().unwrap().nanos, 987_654_321);
         assert!(
@@ -408,7 +317,6 @@ mod tests {
                 .contains("request_id=17bb23f157fefcb11111222233334444")
         );
         assert!(e1.line.contains("client=::1"));
-        assert!(!e1.line.contains("internal_code="));
-        assert!(e1.line.contains("internal_status=completed"));
+        assert!(e1.line.contains("http_status=429 source=gateway"));
     }
 }

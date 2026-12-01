@@ -25,7 +25,7 @@ pub use header::{
 };
 pub use l7::{Body, L7Request, L7Response, LocalResponse};
 pub use lifecycle::{Action, Phase};
-pub use lut::{HttpMethod, InternalStatus, PipeKind, UaFamily, UaOs, WireProtocol};
+pub use lut::{HttpMethod, UaFamily, UaOs};
 pub use radix::*;
 pub use shm::*;
 pub use worker::{

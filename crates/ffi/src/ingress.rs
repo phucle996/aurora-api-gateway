@@ -16,7 +16,6 @@ use crate::abi::{
     alloc_and_copy, c_slice, emit_directives,
 };
 use crate::lifecycle::load_active_space;
-use aurora_engine::lut::STATUS_SPECS;
 use aurora_engine::request_id::{entropy, next_request_id, timestamp_nanos};
 use aurora_engine::{Action, Body, L7Request, X_REQUEST_ID};
 use aurora_observability::global_metrics_ref;
@@ -382,46 +381,18 @@ unsafe fn run_ingress_plugins(ctx: &IngressExecCtx<'_>, out: &mut AuroraIngressO
                 global_metrics_ref().global().ingress_reject();
             }
 
+            let body_bytes = resp.body.as_slice();
             if let Some(ct) = req.headers.bypass_get("content-type") {
                 let (cp, cl) = unsafe { alloc_and_copy(input.alloc_ctx, input.alloc_fn, ct) };
                 out.content_type = cp;
                 out.content_type_len = cl;
+            } else if !body_bytes.is_empty() {
+                let (cp, cl) =
+                    unsafe { alloc_and_copy(input.alloc_ctx, input.alloc_fn, b"application/json") };
+                out.content_type = cp;
+                out.content_type_len = cl;
             }
-            let body_bytes = resp.body.as_slice();
             let (bp, bl) = unsafe { alloc_and_copy(input.alloc_ctx, input.alloc_fn, body_bytes) };
-            out.respond_body = bp;
-            out.respond_body_len = bl;
-
-            let emit_ok = unsafe {
-                emit_directives(
-                    input.alloc_ctx,
-                    input.alloc_fn,
-                    req.headers.bypass_directives(),
-                    &mut out.headers,
-                    &mut out.headers_count,
-                )
-            }
-            .is_ok();
-            if !emit_ok {
-                return 1;
-            }
-        }
-        Action::Status(st) => {
-            out.action = AURORA_INGRESS_RESPOND;
-            out.respond_kind = AURORA_RESPOND_STATUS;
-            let http_status = internal_status_to_http(st);
-            let spec = &STATUS_SPECS[st as usize];
-            out.respond_status = http_status as u32;
-            out.www_authenticate = u32::from(http_status == 401);
-            global_metrics_ref().global().ingress_reject();
-
-            let (cp, cl) =
-                unsafe { alloc_and_copy(input.alloc_ctx, input.alloc_fn, b"application/json") };
-            out.content_type = cp;
-            out.content_type_len = cl;
-
-            let msg = format!("{{\"error\":\"{}\"}}", spec.name);
-            let (bp, bl) = unsafe { alloc_and_copy(input.alloc_ctx, input.alloc_fn, msg.as_bytes()) };
             out.respond_body = bp;
             out.respond_body_len = bl;
 
@@ -443,33 +414,6 @@ unsafe fn run_ingress_plugins(ctx: &IngressExecCtx<'_>, out: &mut AuroraIngressO
     }
 
     0
-}
-
-fn internal_status_to_http(st: aurora_engine::InternalStatus) -> u16 {
-    use aurora_engine::InternalStatus;
-    match st {
-        InternalStatus::Completed => 200,
-        InternalStatus::BadRequest => 400,
-        InternalStatus::Unauthorized => 401,
-        InternalStatus::Forbidden
-        | InternalStatus::WafBlocked
-        | InternalStatus::IpBlocked
-        | InternalStatus::BotBlocked
-        | InternalStatus::SmugglingDetected => 403,
-        InternalStatus::RouteNotFound => 404,
-        InternalStatus::MethodNotAllowed => 405,
-        InternalStatus::RequestTimeout => 408,
-        InternalStatus::Conflict => 409,
-        InternalStatus::PayloadTooLarge => 413,
-        InternalStatus::UriTooLong => 414,
-        InternalStatus::UnsupportedMediaType => 415,
-        InternalStatus::HeaderFieldsTooLarge => 431,
-        InternalStatus::RateLimited => 429,
-        InternalStatus::UpstreamError => 502,
-        InternalStatus::ServiceUnavailable | InternalStatus::NoEndpointsAvailable => 503,
-        InternalStatus::UpstreamTimeout => 504,
-        _ => 500,
-    }
 }
 
 #[inline(always)]

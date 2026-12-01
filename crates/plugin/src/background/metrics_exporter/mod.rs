@@ -2,7 +2,7 @@
 //!
 //! Exports runtime metrics across one or more declared targets routed either locally via a
 //! Prometheus pull scrape endpoint (`mode: "pull"`) or via `aurora-etp` (`mode: "push"`: OTLP, StatsD),
-//! using bit-scanned `InternalStatus` state masks and tick deltas.
+//! using bit-scanned exact HTTP status masks and tick deltas.
 
 pub mod config;
 pub mod plugin;

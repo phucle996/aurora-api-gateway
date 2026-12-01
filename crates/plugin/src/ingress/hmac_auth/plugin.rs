@@ -22,8 +22,9 @@
 use std::str::FromStr;
 
 use http::header::{HeaderName, HeaderValue};
+use http::StatusCode;
 use ring::hmac;
-use aurora_engine::{Action, HeaderKey, InternalStatus, L7Request};
+use aurora_engine::{Action, HeaderKey, L7Request, LocalResponse};
 
 use super::canonical::{
     CanonicalRequest, SignedHeadersSpec, compute_sha256, constant_time_eq, decode_client_signature,
@@ -179,7 +180,10 @@ impl HmacAuthPlugin {
     fn reject_unauthorized(req: &mut L7Request<'_>) -> Action {
         req.headers
             .insert_bypass_static(b"www-authenticate", b"HMAC realm=\"velda-edge\"");
-        Action::Status(InternalStatus::Unauthorized)
+        Action::Respond(LocalResponse::json_error(
+            StatusCode::UNAUTHORIZED,
+            br#"{"error":"unauthorized"}"#,
+        ))
     }
 
     /// Deserializes and constructs an instance directly from a [`PluginConfig`].
@@ -498,6 +502,16 @@ mod tests {
         )
     }
 
+    fn assert_unauthorized(action: Action) {
+        match action {
+            Action::Respond(resp) => {
+                assert_eq!(resp.status, StatusCode::UNAUTHORIZED);
+                assert_eq!(resp.body.as_slice(), br#"{"error":"unauthorized"}"#);
+            }
+            other => panic!("Expected Action::Respond(401 unauthorized), got {other:?}"),
+        }
+    }
+
     #[test]
     fn test_hmac_auth_success_and_replay_protection() {
         let plugin = make_test_plugin(true, true);
@@ -519,10 +533,7 @@ mod tests {
         assert_eq!(req.headers.get("x-consumer-id").unwrap(), b"test-consumer");
 
         let replay = plugin.on_upstream_request(&mut req, &mut target);
-        assert!(matches!(
-            replay,
-            Action::Status(InternalStatus::Unauthorized)
-        ));
+        assert_unauthorized(replay);
     }
 
     #[test]
@@ -540,10 +551,7 @@ mod tests {
         forged_req.headers.insert("x-signature", b"forged_bad_sig");
         let mut target = 1;
 
-        assert!(matches!(
-            plugin.on_upstream_request(&mut forged_req, &mut target),
-            Action::Status(InternalStatus::Unauthorized)
-        ));
+        assert_unauthorized(plugin.on_upstream_request(&mut forged_req, &mut target));
 
         let mut valid_req = make_signed_req(
             Method::POST,
@@ -574,10 +582,7 @@ mod tests {
         req.body = Body::Bytes(bytes::Bytes::from_static(b"{\"amount\":999999}"));
         let mut target = 1;
         let action = plugin.on_upstream_request(&mut req, &mut target);
-        assert!(matches!(
-            action,
-            Action::Status(InternalStatus::Unauthorized)
-        ));
+        assert_unauthorized(action);
     }
 
     #[test]
@@ -598,10 +603,7 @@ mod tests {
         req.body = Body::Bytes(bytes::Bytes::from_static(b"{\"amount\":9999999}"));
         let mut target = 1;
         let action = plugin.on_upstream_request(&mut req, &mut target);
-        assert!(matches!(
-            action,
-            Action::Status(InternalStatus::Unauthorized)
-        ));
+        assert_unauthorized(action);
     }
 
     #[test]
@@ -726,10 +728,7 @@ mod tests {
         let mut wrong_digest = full_digest;
         wrong_digest[0] ^= 0xff;
         req_prehashed.body_sha256 = Some(wrong_digest);
-        assert!(matches!(
-            plugin.on_upstream_request(&mut req_prehashed, &mut target),
-            Action::Status(InternalStatus::Unauthorized)
-        ));
+        assert_unauthorized(plugin.on_upstream_request(&mut req_prehashed, &mut target));
     }
 
     #[test]
@@ -754,9 +753,6 @@ mod tests {
 
         let mut target = 1;
         let act = plugin.on_upstream_request(&mut req, &mut target);
-        assert!(
-            matches!(act, Action::Status(InternalStatus::Unauthorized)),
-            "oversized payload without content_sha256_header must be rejected 401 rather than hashed as EMPTY_SHA256_HEX, got {act:?}"
-        );
+        assert_unauthorized(act);
     }
 }

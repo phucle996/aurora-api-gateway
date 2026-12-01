@@ -16,8 +16,8 @@
 //! ```
 
 use http::header::{COOKIE, HOST, ORIGIN, REFERER};
-use http::{HeaderName, Method};
-use aurora_engine::{Action, InternalStatus, L7Request};
+use http::{HeaderName, Method, StatusCode};
+use aurora_engine::{Action, L7Request, LocalResponse};
 
 use super::validation::{CsrfConfig, validate_csrf_config};
 use crate::capability::{AccessLevel, PluginCapability, SupportedProtocols};
@@ -300,7 +300,10 @@ impl PreUpstreamPlugin for CsrfPlugin {
         // Gate 2 & 3: Modern Cross-Origin Protection (Sec-Fetch-Site fast path; cold legacy fallback)
         if let Some(site_val) = req.headers.get(&SEC_FETCH_SITE) {
             let Ok(site) = std::str::from_utf8(site_val) else {
-                return Action::Status(InternalStatus::Forbidden);
+                return Action::Respond(LocalResponse::json_error(
+                    StatusCode::FORBIDDEN,
+                    br#"{"error":"forbidden"}"#,
+                ));
             };
             let site_trimmed = site.trim();
             let allowed_fetch = if site_trimmed.eq_ignore_ascii_case("same-origin")
@@ -316,17 +319,26 @@ impl PreUpstreamPlugin for CsrfPlugin {
             };
 
             if !allowed_fetch {
-                return Action::Status(InternalStatus::Forbidden);
+                return Action::Respond(LocalResponse::json_error(
+                    StatusCode::FORBIDDEN,
+                    br#"{"error":"forbidden"}"#,
+                ));
             }
         } else if self.config.enforce_origin && !self.verify_legacy_origin_fallback(req) {
-            return Action::Status(InternalStatus::Forbidden);
+            return Action::Respond(LocalResponse::json_error(
+                StatusCode::FORBIDDEN,
+                br#"{"error":"forbidden"}"#,
+            ));
         }
 
         // Gate 4: Optional Legacy Double-Submit Cookie Check (out-of-line for clean modern L1i)
         if let Some(ds) = &self.double_submit
             && !Self::verify_double_submit(ds, req)
         {
-            return Action::Status(InternalStatus::Forbidden);
+            return Action::Respond(LocalResponse::json_error(
+                StatusCode::FORBIDDEN,
+                br#"{"error":"forbidden"}"#,
+            ));
         }
 
         Action::Continue
@@ -369,6 +381,16 @@ mod tests {
         }
     }
 
+    fn assert_forbidden(action: Action) {
+        match action {
+            Action::Respond(resp) => {
+                assert_eq!(resp.status, StatusCode::FORBIDDEN);
+                assert_eq!(resp.body.as_slice(), br#"{"error":"forbidden"}"#);
+            }
+            other => panic!("Expected Action::Respond(403 forbidden), got {other:?}"),
+        }
+    }
+
     #[test]
     fn test_modern_fetch_metadata_protections() {
         let plugin = CsrfPlugin::new("csrf_modern", modern_cfg(false)).unwrap();
@@ -404,10 +426,7 @@ mod tests {
             h.insert("sec-fetch-site", site.as_bytes());
             h.insert(ORIGIN, orig.as_bytes());
             let mut r = build_req(Method::POST, "/api/pay", h);
-            assert!(matches!(
-                plugin.on_upstream_request(&mut r, &mut target),
-                Action::Status(InternalStatus::Forbidden)
-            ));
+            assert_forbidden(plugin.on_upstream_request(&mut r, &mut target));
         }
 
         // Trusted partner cross-site passes
@@ -469,19 +488,13 @@ mod tests {
         h_spoof.insert(HOST, b"app.example.com");
         h_spoof.insert(REFERER, b"https://evil.com@app.example.com/");
         let mut r_spoof = build_req(Method::POST, "/submit", h_spoof);
-        assert!(matches!(
-            plugin.on_upstream_request(&mut r_spoof, &mut target),
-            Action::Status(InternalStatus::Forbidden)
-        ));
+        assert_forbidden(plugin.on_upstream_request(&mut r_spoof, &mut target));
 
         // Missing all provenance + Cookie present -> rejected
         let mut h_cookie_only = HeaderView::empty();
         h_cookie_only.insert(COOKIE, b"sid=xyz");
         let mut r_cookie_only = build_req(Method::POST, "/submit", h_cookie_only);
-        assert!(matches!(
-            plugin.on_upstream_request(&mut r_cookie_only, &mut target),
-            Action::Status(InternalStatus::Forbidden)
-        ));
+        assert_forbidden(plugin.on_upstream_request(&mut r_cookie_only, &mut target));
 
         // Non-browser Bearer API client (no cookies, no fetch metadata, no origin) -> allowed
         let mut h_cli = HeaderView::empty();
@@ -530,9 +543,6 @@ mod tests {
         h_bad.insert(COOKIE, b"XSRF-TOKEN=valid_tok_123");
         h_bad.insert("X-XSRF-TOKEN", b"wrong_tok");
         let mut r_bad = build_req(Method::POST, "/legacy/action", h_bad);
-        assert!(matches!(
-            plugin.on_upstream_request(&mut r_bad, &mut target),
-            Action::Status(InternalStatus::Forbidden)
-        ));
+        assert_forbidden(plugin.on_upstream_request(&mut r_bad, &mut target));
     }
 }

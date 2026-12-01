@@ -1,50 +1,25 @@
 //! ClickHouse JSONEachRow Format Serializer (`clickhouse_log_shipper::format::json`).
 //!
 //! ```text
-//! ┌─────────────────────────────────────────────────────────────────────────────────────────┐
-//! │                   CLICKHOUSE JSONEACHROW SERIALIZER SPECIFICATION                       │
-//! ├───────────────────┬───────────────┬────────────────┬───────────────┬────────────────────┤
-//! │ JSON Field Key    │ Wire Type     │ Value Source   │ Est. Size     │ Stamping Mechanics │
-//! ├───────────────────┼───────────────┼────────────────┼───────────────┼────────────────────┤
-//! │ "timestamp"       │ Decimal ASCII │ ingress_nanos  │ 19 digits     │ fast_write_u64_ptr │
-//! │ "request_id"      │ Decimal ASCII │ request_id     │ 1..=20 digits │ fast_write_u64_ptr │
-//! │ "duration_ns"     │ Decimal ASCII │ duration_ns    │ 1..=19 digits │ fast_write_u64_ptr │
-//! │ "peer_ip"         │ Quoted String │ peer_ip        │ 3..=39 chars  │ fast_write_ip_ptr  │
-//! │ "upstream_ip"     │ Quoted String │ upstream_ip    │ 4..=15 chars  │ fast_write_ipv4_ptr│
-//! │ "upstream_port"   │ Decimal ASCII │ upstream_port  │ 1..=5 digits  │ fast_write_u16_ptr │
-//! │ "route_id"        │ Decimal ASCII │ route_id       │ 1..=5 digits  │ fast_write_u16_ptr │
-//! │ "status_code"     │ Decimal ASCII │ status_code    │ 3 digits      │ fast_write_u16_ptr │
-//! │ "pipe"            │ Quoted String │ rec.pipe       │ 10..=24 chars │ Core .as_bytes()   │
-//! │ "method"          │ Quoted String │ rec.method     │ 3..=7 chars   │ Core .as_bytes()   │
-//! │ "url"             │ Quoted String │ rec.url()      │ N chars       │ JSON-escaped copy  │
-//! │ "bytes_rx"        │ Decimal ASCII │ bytes_rx       │ 1..=10 digits │ fast_write_u64_ptr │
-//! │ "bytes_tx"        │ Decimal ASCII │ bytes_tx       │ 1..=10 digits │ fast_write_u64_ptr │
-//! │ "completion_reason│ Quoted String │ rec.completion │ 4..=14 chars  │ Core .as_bytes()   │
-//! │ "grpc_status"     │ Quoted String │ rec.grpc_status│ 2..=19 chars  │ Core .as_bytes()   │
-//! │ "user_agent_family│ Quoted String │ rec.ua_family  │ 4..=12 chars  │ Core .as_bytes()   │
-//! │ "user_agent_os"   │ Quoted String │ rec.ua_os      │ 3..=7 chars   │ Core .as_bytes()   │
-//! ├───────────────────┴───────────────┴────────────────┼───────────────┴────────────────────┤
-//! │ Total Record NDJSON Size:                          │ ~240..=380 bytes per row + '\n'   │
-//! └────────────────────────────────────────────────────┴────────────────────────────────────┘
-//!
-//!  Memory Pipeline & Direct Pointer Stamping:
-//!
-//!    TelemetryBatch (L2 Prefetch _MM_HINT_T1)
-//!         │
-//!         ▼
-//!    [ TelemetryRecord ] ──► Reservation: upfront estimate + per-row MAX_ROW_BYTES guard
-//!         │
-//!         ├─── Static Syntax Literals (,"key":") ──► LLVM Immediate Register Stores
-//!         ├─── Integers (ts, id, dur, ports)     ──► fast_write_u16/u64_ptr (DIGIT_PAIRS)
-//!         ├─── IP Addrs (peer_ip, upstream)      ──► fast_write_ip_ptr (aurora-engine::lut::ip)
-//!         ├─── Enums (pipe, meth, comp, ...)     ──► rec.<enum>.as_bytes() (Core vocabulary)
-//!         └─── Dynamic URL (path, query)         ──► write_json_escaped_ptr
-//!         │
-//!         ▼
-//!    [ Continuous NDJSON Wire Buffer ] ──► Terminal '}\n' ──► Single out.set_len(cursor)
-//!
-//!  JSONEachRow Framing Structure:
-//!  {"timestamp":1732011000123456789,"request_id":987654321,...,"user_agent_os":"linux"}\n
+//! ┌──────────────────────────────────────────────────────────────────────────────────────────┐
+//! │                   CLICKHOUSE JSONEACHROW SERIALIZER SPECIFICATION                        │
+//! ├──────────────────────┬───────────────┬──────────────────────┬───────────────┬────────────┤
+//! │ JSON Field Key       │ Wire Type     │ Value Source         │ Est. Size     │ Stamping   │
+//! ├──────────────────────┼───────────────┼──────────────────────┼───────────────┼────────────┤
+//! │ "timestamp"          │ Decimal ASCII │ ingress_time_nanos   │ 19 digits     │ u64_ptr    │
+//! │ "request_id"         │ Decimal ASCII │ request_id           │ 1..=20 digits │ u64_ptr    │
+//! │ "duration_ns"        │ Decimal ASCII │ duration_ns          │ 1..=19 digits │ u64_ptr    │
+//! │ "gateway_duration_ns"│ Decimal ASCII │ gateway_duration_ns  │ 1..=19 digits │ u64_ptr    │
+//! │ "upstream_duration_ns│ Decimal ASCII │ upstream_duration_ns │ 1..=19 digits │ u64_ptr    │
+//! │ "peer_ip"            │ Quoted String │ peer_ip              │ 3..=39 chars  │ ip_ptr     │
+//! │ "route_id"           │ Decimal ASCII │ route_id             │ 1..=5 digits  │ u16_ptr    │
+//! │ "http_status"        │ Decimal ASCII │ http_status          │ 3 digits      │ u16_ptr    │
+//! │ "source"             │ Quoted String │ response_source      │ 7..=8 chars   │ .as_bytes()│
+//! │ "method"             │ Quoted String │ rec.method           │ 3..=7 chars   │ .as_bytes()│
+//! │ "url"                │ Quoted String │ rec.url()            │ N chars       │ JSON-esc   │
+//! │ "bytes_rx"           │ Decimal ASCII │ bytes_rx             │ 1..=10 digits │ u64_ptr    │
+//! │ "bytes_tx"           │ Decimal ASCII │ bytes_tx             │ 1..=10 digits │ u64_ptr    │
+//! └──────────────────────┴───────────────┴──────────────────────┴───────────────┴────────────┘
 //! ```
 //!
 //! Produces newline-delimited JSON objects matching ClickHouse's native `JSONEachRow` wire format.
@@ -53,7 +28,7 @@
 use aurora_observability::{TelemetryBatch, TelemetryRecord};
 
 use aurora_engine::lut::decimal::{fast_write_u16_ptr, fast_write_u64_ptr};
-use aurora_engine::lut::ip::{fast_write_ip_ptr, fast_write_ipv4_ptr};
+use aurora_engine::lut::ip::fast_write_ip_ptr;
 
 /// Upper bound of one serialized row: fixed keys + numerics + IPv6 + enum names (< 512 B)
 /// plus a fully control-character URL escaped at 6 bytes per input byte (`\u00XX`).
@@ -91,20 +66,17 @@ unsafe fn write_json_escaped_ptr(ptr: *mut u8, s: &[u8]) -> usize {
 const JSON_PREFIX: &[u8] = b"{\"timestamp\":";
 const JSON_REQ_ID: &[u8] = b",\"request_id\":";
 const JSON_DURATION: &[u8] = b",\"duration_ns\":";
+const JSON_GW_DURATION: &[u8] = b",\"gateway_duration_ns\":";
+const JSON_UP_DURATION: &[u8] = b",\"upstream_duration_ns\":";
 const JSON_PEER_IP: &[u8] = b",\"peer_ip\":\"";
-const JSON_UPSTREAM_IP: &[u8] = b"\",\"upstream_ip\":\"";
-const JSON_NONE: &[u8] = b"none";
-const JSON_UPSTREAM_PORT: &[u8] = b"\",\"upstream_port\":";
-const JSON_ROUTE_ID: &[u8] = b",\"route_id\":";
-const JSON_PIPE: &[u8] = b",\"pipe\":\"";
+const JSON_ROUTE_ID: &[u8] = b"\",\"route_id\":";
+const JSON_HTTP_STATUS: &[u8] = b",\"http_status\":";
+const JSON_SOURCE: &[u8] = b",\"source\":\"";
 const JSON_METHOD: &[u8] = b"\",\"method\":\"";
 const JSON_URL: &[u8] = b"\",\"url\":\"";
 const JSON_BYTES_RX: &[u8] = b"\",\"bytes_rx\":";
 const JSON_BYTES_TX: &[u8] = b",\"bytes_tx\":";
-const JSON_INTERNAL_STATUS: &[u8] = b",\"internal_status\":\"";
-const JSON_UA_FAMILY: &[u8] = b"\",\"user_agent_family\":\"";
-const JSON_UA_OS: &[u8] = b"\",\"user_agent_os\":\"";
-const JSON_SUFFIX: &[u8] = b"\"}\n";
+const JSON_SUFFIX: &[u8] = b"}\n";
 
 /// Formats batches of [`TelemetryRecord`] into ClickHouse `JSONEachRow` format directly into `out`.
 ///
@@ -161,113 +133,75 @@ pub fn format_json_each_row(batches: &[TelemetryBatch], out: &mut Vec<u8>) -> us
                 // 5. `,"duration_ns":`
                 core::ptr::copy_nonoverlapping(JSON_DURATION.as_ptr(), ptr, JSON_DURATION.len());
                 ptr = ptr.add(JSON_DURATION.len());
+                ptr = ptr.add(fast_write_u64_ptr(ptr, rec.duration_ns));
 
-                // 6. duration_ns
-                let n_len = fast_write_u64_ptr(ptr, rec.duration_ns);
-                ptr = ptr.add(n_len);
+                // 6. `,"gateway_duration_ns":`
+                core::ptr::copy_nonoverlapping(
+                    JSON_GW_DURATION.as_ptr(),
+                    ptr,
+                    JSON_GW_DURATION.len(),
+                );
+                ptr = ptr.add(JSON_GW_DURATION.len());
+                ptr = ptr.add(fast_write_u64_ptr(ptr, rec.gateway_duration_ns));
 
-                // 7. `,"peer_ip":"`
+                // 7. `,"upstream_duration_ns":`
+                core::ptr::copy_nonoverlapping(
+                    JSON_UP_DURATION.as_ptr(),
+                    ptr,
+                    JSON_UP_DURATION.len(),
+                );
+                ptr = ptr.add(JSON_UP_DURATION.len());
+                ptr = ptr.add(fast_write_u64_ptr(ptr, rec.upstream_duration_ns));
+
+                // 8. `,"peer_ip":"`
                 core::ptr::copy_nonoverlapping(JSON_PEER_IP.as_ptr(), ptr, JSON_PEER_IP.len());
                 ptr = ptr.add(JSON_PEER_IP.len());
+                ptr = ptr.add(fast_write_ip_ptr(ptr, rec.peer_ip));
 
-                // 8. peer_ip
-                let ip_len = fast_write_ip_ptr(ptr, rec.peer_ip);
-                ptr = ptr.add(ip_len);
-
-                // 9. `","upstream_ip":"`
-                core::ptr::copy_nonoverlapping(
-                    JSON_UPSTREAM_IP.as_ptr(),
-                    ptr,
-                    JSON_UPSTREAM_IP.len(),
-                );
-                ptr = ptr.add(JSON_UPSTREAM_IP.len());
-
-                // 10. upstream_ip
-                if rec.upstream_ip != 0 {
-                    let up_len = fast_write_ipv4_ptr(ptr, rec.upstream_ip);
-                    ptr = ptr.add(up_len);
-                } else {
-                    core::ptr::copy_nonoverlapping(JSON_NONE.as_ptr(), ptr, JSON_NONE.len());
-                    ptr = ptr.add(JSON_NONE.len());
-                }
-
-                // 13. `","upstream_port":`
-                core::ptr::copy_nonoverlapping(
-                    JSON_UPSTREAM_PORT.as_ptr(),
-                    ptr,
-                    JSON_UPSTREAM_PORT.len(),
-                );
-                ptr = ptr.add(JSON_UPSTREAM_PORT.len());
-
-                // 14. upstream_port
-                let n_len = fast_write_u16_ptr(ptr, rec.upstream_port);
-                ptr = ptr.add(n_len);
-
-                // 15. `,"route_id":`
+                // 9. `","route_id":`
                 core::ptr::copy_nonoverlapping(JSON_ROUTE_ID.as_ptr(), ptr, JSON_ROUTE_ID.len());
                 ptr = ptr.add(JSON_ROUTE_ID.len());
+                ptr = ptr.add(fast_write_u16_ptr(ptr, rec.route_id));
 
-                // 16. route_id
-                let n_len = fast_write_u16_ptr(ptr, rec.route_id);
-                ptr = ptr.add(n_len);
+                // 10. `,"http_status":`
+                core::ptr::copy_nonoverlapping(
+                    JSON_HTTP_STATUS.as_ptr(),
+                    ptr,
+                    JSON_HTTP_STATUS.len(),
+                );
+                ptr = ptr.add(JSON_HTTP_STATUS.len());
+                ptr = ptr.add(fast_write_u16_ptr(ptr, rec.http_status));
 
-                // 19. pipe
-                core::ptr::copy_nonoverlapping(JSON_PIPE.as_ptr(), ptr, JSON_PIPE.len());
-                ptr = ptr.add(JSON_PIPE.len());
-                let pipe = rec.pipe.as_bytes();
-                core::ptr::copy_nonoverlapping(pipe.as_ptr(), ptr, pipe.len());
-                ptr = ptr.add(pipe.len());
+                // 11. `,"source":"`
+                core::ptr::copy_nonoverlapping(JSON_SOURCE.as_ptr(), ptr, JSON_SOURCE.len());
+                ptr = ptr.add(JSON_SOURCE.len());
+                let src = rec.response_source.as_str().as_bytes();
+                core::ptr::copy_nonoverlapping(src.as_ptr(), ptr, src.len());
+                ptr = ptr.add(src.len());
 
-                // 20. method
+                // 12. method
                 core::ptr::copy_nonoverlapping(JSON_METHOD.as_ptr(), ptr, JSON_METHOD.len());
                 ptr = ptr.add(JSON_METHOD.len());
                 let meth = rec.method.as_bytes();
                 core::ptr::copy_nonoverlapping(meth.as_ptr(), ptr, meth.len());
                 ptr = ptr.add(meth.len());
 
-                // 21. url
+                // 13. url
                 core::ptr::copy_nonoverlapping(JSON_URL.as_ptr(), ptr, JSON_URL.len());
                 ptr = ptr.add(JSON_URL.len());
                 ptr = ptr.add(write_json_escaped_ptr(ptr, rec.url().as_bytes()));
 
-                // 22. bytes_rx
+                // 14. bytes_rx
                 core::ptr::copy_nonoverlapping(JSON_BYTES_RX.as_ptr(), ptr, JSON_BYTES_RX.len());
                 ptr = ptr.add(JSON_BYTES_RX.len());
-                let n_len = fast_write_u64_ptr(ptr, rec.bytes_rx as u64);
-                ptr = ptr.add(n_len);
+                ptr = ptr.add(fast_write_u64_ptr(ptr, rec.bytes_rx as u64));
 
-                // 24. bytes_tx
+                // 15. bytes_tx
                 core::ptr::copy_nonoverlapping(JSON_BYTES_TX.as_ptr(), ptr, JSON_BYTES_TX.len());
                 ptr = ptr.add(JSON_BYTES_TX.len());
-                let n_len = fast_write_u64_ptr(ptr, rec.bytes_tx as u64);
-                ptr = ptr.add(n_len);
+                ptr = ptr.add(fast_write_u64_ptr(ptr, rec.bytes_tx as u64));
 
-                // 26. internal_status
-                core::ptr::copy_nonoverlapping(
-                    JSON_INTERNAL_STATUS.as_ptr(),
-                    ptr,
-                    JSON_INTERNAL_STATUS.len(),
-                );
-                ptr = ptr.add(JSON_INTERNAL_STATUS.len());
-                let comp = rec.internal_status.as_bytes();
-                core::ptr::copy_nonoverlapping(comp.as_ptr(), ptr, comp.len());
-                ptr = ptr.add(comp.len());
-
-                // 28. user_agent_family
-                core::ptr::copy_nonoverlapping(JSON_UA_FAMILY.as_ptr(), ptr, JSON_UA_FAMILY.len());
-                ptr = ptr.add(JSON_UA_FAMILY.len());
-                let fam = rec.ua_family.as_bytes();
-                core::ptr::copy_nonoverlapping(fam.as_ptr(), ptr, fam.len());
-                ptr = ptr.add(fam.len());
-
-                // 29. user_agent_os
-                core::ptr::copy_nonoverlapping(JSON_UA_OS.as_ptr(), ptr, JSON_UA_OS.len());
-                ptr = ptr.add(JSON_UA_OS.len());
-                let os = rec.ua_os.as_bytes();
-                core::ptr::copy_nonoverlapping(os.as_ptr(), ptr, os.len());
-                ptr = ptr.add(os.len());
-
-                // 30. suffix `"}\n"`
+                // 16. suffix `}\n`
                 core::ptr::copy_nonoverlapping(JSON_SUFFIX.as_ptr(), ptr, JSON_SUFFIX.len());
                 ptr = ptr.add(JSON_SUFFIX.len());
 
@@ -283,25 +217,22 @@ pub fn format_json_each_row(batches: &[TelemetryBatch], out: &mut Vec<u8>) -> us
 mod tests {
     use super::*;
     use std::sync::Arc;
-    use aurora_engine::{HttpMethod, InternalStatus, PipeKind, UaFamily, UaOs};
-    use aurora_observability::TelemetryRecord;
+    use aurora_engine::HttpMethod;
+    use aurora_observability::{ResponseSource, TelemetryRecord};
 
     fn make_test_record() -> TelemetryRecord {
         let mut rec = TelemetryRecord::zeroed();
         rec.ingress_time_nanos = 1_732_011_000_123_456_789;
         rec.request_id = 987654321;
         rec.duration_ns = 250_000;
+        rec.gateway_duration_ns = 50_000;
+        rec.upstream_duration_ns = 200_000;
         // IPv4-mapped IPv6: 192.168.1.100 -> (192<<24 | 168<<16 | 1<<8 | 100) = 0xC0A80164
         rec.peer_ip = 0x0000_0000_0000_0000_0000_FFFF_C0A8_0164;
-        // Upstream IPv4: 10.0.0.1 -> 0x0A000001
-        rec.upstream_ip = 0x0A000001;
-        rec.upstream_port = 8080;
         rec.route_id = 42;
-        rec.pipe = PipeKind::BufferedGrpcTcpTcp;
+        rec.http_status = 201;
+        rec.response_source = ResponseSource::Upstream;
         rec.method = HttpMethod::Post;
-        rec.internal_status = InternalStatus::Completed;
-        rec.ua_family = UaFamily::Curl;
-        rec.ua_os = UaOs::Linux;
         rec.bytes_rx = 128;
         rec.bytes_tx = 4096;
         rec.set_url("/api/v1/orders?id=123");
@@ -322,30 +253,26 @@ mod tests {
         assert!(json_str.starts_with("{\"timestamp\":1732011000123456789"));
         assert!(json_str.contains("\"request_id\":987654321"));
         assert!(json_str.contains("\"duration_ns\":250000"));
+        assert!(json_str.contains("\"gateway_duration_ns\":50000"));
+        assert!(json_str.contains("\"upstream_duration_ns\":200000"));
         assert!(json_str.contains("\"peer_ip\":\"192.168.1.100\""));
-        assert!(json_str.contains("\"upstream_ip\":\"10.0.0.1\""));
-        assert!(json_str.contains("\"upstream_port\":8080"));
         assert!(json_str.contains("\"route_id\":42"));
-        assert!(!json_str.contains("\"internal_code\""));
-        assert!(json_str.contains("\"pipe\":\"buffered_grpc_tcp_tcp\""));
+        assert!(json_str.contains("\"http_status\":201"));
+        assert!(json_str.contains("\"source\":\"upstream\""));
         assert!(json_str.contains("\"method\":\"POST\""));
         assert!(json_str.contains("\"url\":\"/api/v1/orders?id=123\""));
         assert!(json_str.contains("\"bytes_rx\":128"));
         assert!(json_str.contains("\"bytes_tx\":4096"));
-        assert!(json_str.contains("\"internal_status\":\"completed\""));
-        assert!(json_str.contains("\"user_agent_family\":\"curl\""));
-        assert!(json_str.contains("\"user_agent_os\":\"linux\""));
         assert!(json_str.ends_with("}\n"));
 
         // Verify valid JSON parse
         let parsed: serde_json::Value = serde_json::from_str(json_str.trim_end()).unwrap();
         assert_eq!(parsed["request_id"], 987654321);
         assert_eq!(parsed["peer_ip"], "192.168.1.100");
-        assert!(parsed.get("internal_code").is_none());
-        assert_eq!(parsed["internal_status"], "completed");
-        assert!(parsed.get("status_code").is_none());
-        assert!(parsed.get("grpc_status").is_none());
-        assert_eq!(parsed["pipe"], "buffered_grpc_tcp_tcp");
+        assert_eq!(parsed["http_status"], 201);
+        assert_eq!(parsed["source"], "upstream");
+        assert_eq!(parsed["gateway_duration_ns"], 50000);
+        assert_eq!(parsed["upstream_duration_ns"], 200000);
         assert_eq!(parsed["method"], "POST");
     }
 
@@ -356,9 +283,11 @@ mod tests {
         rec.ingress_time_nanos = u64::MAX;
         rec.request_id = u64::MAX;
         rec.duration_ns = u64::MAX;
-        rec.pipe = PipeKind::ServerStreamGrpcUdpUdp;
-        rec.internal_status = InternalStatus::BadRequest;
-        // 186 bytes of adversarial control/quote characters
+        rec.gateway_duration_ns = u64::MAX;
+        rec.upstream_duration_ns = u64::MAX;
+        rec.http_status = 400;
+        rec.response_source = ResponseSource::Gateway;
+        // 182 bytes of adversarial control/quote characters
         let evil = "/a\"b\\c\n\r\t".repeat(21);
         rec.set_url(&evil);
 

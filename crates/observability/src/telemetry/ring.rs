@@ -25,9 +25,8 @@ use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use super::arena::{ArenaBackingKind, ContiguousArena};
-use aurora_engine::lut::InternalStatus;
 
-use super::record::{BATCH_FLAG_HAS_ERRORS, TelemetryBatchSummary, TelemetryRecord};
+use super::record::{BATCH_FLAG_HAS_ERRORS, MAX_URL_BYTES, TelemetryBatchSummary, TelemetryRecord};
 
 /// Default per-core SPSC ring capacity (8192 records × 256B = 2 MB = 1 Linux HugePage per core).
 pub const DEFAULT_CORE_RING_CAPACITY: usize = 8192;
@@ -337,7 +336,7 @@ impl SpscTelemetryRing {
             debug_assert!((dst as usize) & 63 == 0);
 
             #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
-            let (ts_ns, rx_tx, url_len, status_raw) = unsafe {
+            let (ts_ns, rx_tx, url_len, http_status) = unsafe {
                 use core::arch::x86_64::*;
                 let s = src as *const __m256i;
                 let d = dst as *mut __m256i;
@@ -353,16 +352,16 @@ impl SpscTelemetryRing {
                 let v7 = _mm256_stream_load_si256(s.add(7));
 
                 // Extract summary scalars from already-loaded AVX2 registers (0 extra RAM loads):
-                // v1 (bytes 32..64): [ingress_time_nanos, bytes_rx|bytes_tx, upstream_ip|..., ...|status|_pad]
-                // v2 (bytes 64..96): [ua_major|rpc_flags|ua_fam|ua_os|url_len, ...]
+                // v1 (bytes 32..64): [ingress_time_nanos, bytes_rx|bytes_tx, upstream_dur_ns, route_id|http_status|method|source|pad]
+                // v2 (bytes 64..96): [gateway_dur_ns, url_len|url_bytes[0..6], ...]
                 let ts_ns = _mm256_extract_epi64::<0>(v1) as u64;
                 let io_w = _mm256_extract_epi64::<1>(v1) as u64;
                 let rx = (io_w & 0xFFFF_FFFF) as u32;
                 let tx = (io_w >> 32) as u32;
                 let tail_w = _mm256_extract_epi64::<3>(v1) as u64;
-                let status_raw = ((tail_w >> 48) & 0xFF) as u8;
-                let cl1_w0 = _mm256_extract_epi64::<0>(v2) as u64;
-                let url_len = ((cl1_w0 >> 48) & 0xFFFF) as u32;
+                let http_status = ((tail_w >> 16) & 0xFFFF) as u16;
+                let cl1_w1 = _mm256_extract_epi64::<1>(v2) as u64;
+                let url_len = (cl1_w1 & 0xFFFF) as u32;
 
                 // 2. Non-Temporal Streaming Stores (VMOVNTDQ): writes destination batch directly to L3/RAM.
                 _mm256_stream_si256(d, v0);
@@ -374,18 +373,18 @@ impl SpscTelemetryRing {
                 _mm256_stream_si256(d.add(6), v6);
                 _mm256_stream_si256(d.add(7), v7);
 
-                (ts_ns, rx.saturating_add(tx), url_len, status_raw)
+                (ts_ns, rx.saturating_add(tx), url_len, http_status)
             };
 
             #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
-            let (ts_ns, rx_tx, url_len, status_raw) = unsafe {
+            let (ts_ns, rx_tx, url_len, http_status) = unsafe {
                 use core::arch::x86_64::*;
                 let rec = &*src;
                 let summary_tuple = (
                     rec.ingress_time_nanos,
                     rec.bytes_rx.saturating_add(rec.bytes_tx),
                     rec.url_len as u32,
-                    rec.internal_status as u8,
+                    rec.http_status,
                 );
                 let s = src as *const __m128i;
                 let d = dst as *mut __m128i;
@@ -397,13 +396,13 @@ impl SpscTelemetryRing {
             };
 
             #[cfg(not(target_arch = "x86_64"))]
-            let (ts_ns, rx_tx, url_len, status_raw) = unsafe {
+            let (ts_ns, rx_tx, url_len, http_status) = unsafe {
                 let rec = &*src;
                 let summary_tuple = (
                     rec.ingress_time_nanos,
                     rec.bytes_rx.saturating_add(rec.bytes_tx),
                     rec.url_len as u32,
-                    rec.internal_status as u8,
+                    rec.http_status,
                 );
                 std::ptr::copy_nonoverlapping(src, dst, 1);
                 summary_tuple
@@ -413,11 +412,11 @@ impl SpscTelemetryRing {
                 first_ts_ns = ts_ns;
             }
             last_ts_ns = ts_ns;
-            if status_raw != InternalStatus::Completed as u8 {
+            if http_status >= 400 {
                 error_count += 1;
             }
             payload_bytes = payload_bytes.saturating_add(rx_tx);
-            url_bytes_sum = url_bytes_sum.saturating_add(url_len.min(184));
+            url_bytes_sum = url_bytes_sum.saturating_add(url_len.min(MAX_URL_BYTES as u32));
         }
 
         #[cfg(target_arch = "x86_64")]
@@ -485,5 +484,54 @@ impl SpscTelemetryRing {
     #[inline]
     pub fn dropped_count(&self) -> u64 {
         self.producer.dropped.load(Ordering::Relaxed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::metrics::ResponseSource;
+
+    #[test]
+    fn test_ring_simd_summary_matches_scalar_slice_summary() {
+        let ring = SpscTelemetryRing::new(64);
+        let mut r1 = TelemetryRecord::zeroed();
+        r1.ingress_time_nanos = 1000;
+        r1.http_status = 200;
+        r1.bytes_rx = 50;
+        r1.bytes_tx = 150;
+        r1.response_source = ResponseSource::Upstream;
+        r1.set_url("/ok");
+
+        let mut r2 = TelemetryRecord::zeroed();
+        r2.ingress_time_nanos = 2000;
+        r2.http_status = 429;
+        r2.bytes_rx = 20;
+        r2.bytes_tx = 30;
+        r2.response_source = ResponseSource::Gateway;
+        r2.set_url("/limited");
+
+        let mut r3 = TelemetryRecord::zeroed();
+        r3.ingress_time_nanos = 3000;
+        r3.http_status = 502;
+        r3.bytes_rx = 10;
+        r3.bytes_tx = 40;
+        r3.response_source = ResponseSource::Upstream;
+        r3.set_url("/bad-gateway");
+
+        assert!(ring.push(&r1));
+        assert!(ring.push(&r2));
+        assert!(ring.push(&r3));
+
+        let (batch, simd_summary) = ring.drain_batch_with_summary(16);
+        assert_eq!(batch.len(), 3);
+        let scalar_summary = TelemetryBatchSummary::from_slice(&batch);
+        assert_eq!(simd_summary, scalar_summary);
+        assert_eq!(simd_summary.error_count, 2);
+        assert_eq!(simd_summary.first_ts_ns, 1000);
+        assert_eq!(simd_summary.last_ts_ns, 3000);
+        assert_eq!(simd_summary.payload_bytes, 300);
+        assert_eq!(simd_summary.url_bytes_sum, 3 + 8 + 12);
+        assert_eq!(simd_summary.flags, BATCH_FLAG_HAS_ERRORS);
     }
 }

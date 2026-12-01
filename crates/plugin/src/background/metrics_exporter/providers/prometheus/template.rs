@@ -1,12 +1,8 @@
 //! Pre-baked Line Prefix Skeletons & OpenMetrics Text Formatter (`prometheus_exporter::template`).
 //!
 //! ```text
-//!   [Initialization: PrometheusTemplate::new()]
-//!     '-- Pre-bakes static HELP/TYPE headers + velda_requests_total{internal_status="..."}
-//!
 //!   [Runtime: format_snapshot_into(snapshot, buf, max_bytes)]
-//!     |-- velda_http_requests_total{source="gateway|upstream",status_class="2xx..5xx"}
-//!     |-- velda_requests_total{internal_status="..."}  [bit-scan status_mask]
+//!     |-- velda_http_requests_total{source="gateway|upstream",code="100..599|other"} [bit-scan]
 //!     |-- velda_bytes_in_total / velda_bytes_out_total
 //!     |-- velda_{request,gateway,upstream}_duration_seconds_{bucket,count}
 //!     '-- 6 GlobalSnapshot gauges/counters
@@ -14,9 +10,8 @@
 
 use std::sync::LazyLock;
 
-use aurora_engine::lut::InternalStatus;
 use aurora_engine::lut::decimal::fast_write_u64;
-use aurora_observability::{LatencyHistogramSnapshot, MetricsSnapshot};
+use aurora_observability::{LatencyHistogramSnapshot, MetricsSnapshot, ResponseSource};
 
 use crate::error::PluginError;
 
@@ -25,21 +20,11 @@ use crate::error::PluginError;
 // ============================================================================
 
 const HELP_TYPE_HTTP_REQUESTS: &[u8] = b"\
-# HELP velda_http_requests_total Total HTTP requests served partitioned by response source and status class.\n\
+# HELP velda_http_requests_total Total HTTP requests served partitioned by response source and status code.\n\
 # TYPE velda_http_requests_total counter\n";
 
-const PREFIX_HTTP_GW_2XX: &[u8] = b"velda_http_requests_total{source=\"gateway\",status_class=\"2xx\"} ";
-const PREFIX_HTTP_GW_3XX: &[u8] = b"velda_http_requests_total{source=\"gateway\",status_class=\"3xx\"} ";
-const PREFIX_HTTP_GW_4XX: &[u8] = b"velda_http_requests_total{source=\"gateway\",status_class=\"4xx\"} ";
-const PREFIX_HTTP_GW_5XX: &[u8] = b"velda_http_requests_total{source=\"gateway\",status_class=\"5xx\"} ";
-const PREFIX_HTTP_UP_2XX: &[u8] = b"velda_http_requests_total{source=\"upstream\",status_class=\"2xx\"} ";
-const PREFIX_HTTP_UP_3XX: &[u8] = b"velda_http_requests_total{source=\"upstream\",status_class=\"3xx\"} ";
-const PREFIX_HTTP_UP_4XX: &[u8] = b"velda_http_requests_total{source=\"upstream\",status_class=\"4xx\"} ";
-const PREFIX_HTTP_UP_5XX: &[u8] = b"velda_http_requests_total{source=\"upstream\",status_class=\"5xx\"} ";
-
-const HELP_TYPE_REQUESTS_TOTAL: &[u8] = b"\
-# HELP velda_requests_total Total gateway requests processed by canonical internal outcome.\n\
-# TYPE velda_requests_total counter\n";
+const PREFIX_HTTP_GATEWAY: &[u8] = b"velda_http_requests_total{source=\"gateway\",code=\"";
+const PREFIX_HTTP_UPSTREAM: &[u8] = b"velda_http_requests_total{source=\"upstream\",code=\"";
 
 const SKELETON_BYTES_IN: &[u8] = b"\
 # HELP velda_bytes_in_total Total request payload bytes received from downstream clients.\n\
@@ -154,10 +139,8 @@ fn write_histogram(
     write_metric_u64(buf, count_prefix, total);
 }
 
-/// Immutable pre-baked template for Prometheus / OpenMetrics serialization.
-pub struct PrometheusTemplate {
-    status_requests: Box<[Box<[u8]>]>,
-}
+/// Immutable template for Prometheus / OpenMetrics serialization.
+pub struct PrometheusTemplate;
 
 impl Default for PrometheusTemplate {
     fn default() -> Self {
@@ -166,19 +149,9 @@ impl Default for PrometheusTemplate {
 }
 
 impl PrometheusTemplate {
-    /// Constructs and pre-bakes all `InternalStatus` label prefix skeletons.
+    /// Constructs a [`PrometheusTemplate`].
     pub fn new() -> Self {
-        let status_requests = InternalStatus::ALL
-            .iter()
-            .map(|status| {
-                let name = status.as_str();
-                format!("velda_requests_total{{internal_status=\"{name}\"}} ")
-                    .into_bytes()
-                    .into_boxed_slice()
-            })
-            .collect::<Vec<_>>()
-            .into_boxed_slice();
-        Self { status_requests }
+        Self
     }
 
     /// Renders a [`MetricsSnapshot`] directly into a pre-allocated byte buffer.
@@ -196,29 +169,26 @@ impl PrometheusTemplate {
 
         let gw = &snapshot.gateway;
 
-        // 1. HTTP requests by response source & status class
+        // 1. Exact HTTP status counts partitioned by response source (sparse bit-scan)
         buf.extend_from_slice(HELP_TYPE_HTTP_REQUESTS);
-        write_metric_u64(buf, PREFIX_HTTP_GW_2XX, gw.http_gateway_2xx);
-        write_metric_u64(buf, PREFIX_HTTP_GW_3XX, gw.http_gateway_3xx);
-        write_metric_u64(buf, PREFIX_HTTP_GW_4XX, gw.http_gateway_4xx);
-        write_metric_u64(buf, PREFIX_HTTP_GW_5XX, gw.http_gateway_5xx);
-        write_metric_u64(buf, PREFIX_HTTP_UP_2XX, gw.http_upstream_2xx);
-        write_metric_u64(buf, PREFIX_HTTP_UP_3XX, gw.http_upstream_3xx);
-        write_metric_u64(buf, PREFIX_HTTP_UP_4XX, gw.http_upstream_4xx);
-        write_metric_u64(buf, PREFIX_HTTP_UP_5XX, gw.http_upstream_5xx);
-
-        // 2. Gateway internal outcomes (sparse bitmask scan)
-        buf.extend_from_slice(HELP_TYPE_REQUESTS_TOTAL);
-        let mut mask = gw.status_mask;
-        while mask != 0 {
-            let idx = mask.trailing_zeros() as usize;
-            mask &= mask - 1;
-            if let Some(prefix) = self.status_requests.get(idx) {
-                write_metric_u64(buf, prefix, gw.status_counts[idx]);
-            }
+        for (source, prefix) in [
+            (ResponseSource::Gateway, PREFIX_HTTP_GATEWAY),
+            (ResponseSource::Upstream, PREFIX_HTTP_UPSTREAM),
+        ] {
+            gw.for_each_status(source, |code, count| {
+                buf.extend_from_slice(prefix);
+                if code > 0 {
+                    fast_write_u64(buf, code as u64);
+                } else {
+                    buf.extend_from_slice(b"other");
+                }
+                buf.extend_from_slice(b"\"} ");
+                fast_write_u64(buf, count);
+                buf.push(b'\n');
+            });
         }
 
-        // 3. Bandwidth counters
+        // 2. Bandwidth counters
         write_metric_u64(buf, SKELETON_BYTES_IN, gw.bytes_in);
         write_metric_u64(buf, SKELETON_BYTES_OUT, gw.bytes_out);
 
@@ -321,7 +291,6 @@ mod tests {
         store.record_request_on_core(
             0,
             &RequestMetricsSample {
-                internal_status: InternalStatus::Completed,
                 http_status: 200,
                 source: ResponseSource::Upstream,
                 bytes_in: 100,
@@ -334,7 +303,6 @@ mod tests {
         store.record_request_on_core(
             1,
             &RequestMetricsSample {
-                internal_status: InternalStatus::RateLimited,
                 http_status: 429,
                 source: ResponseSource::Gateway,
                 bytes_in: 50,
@@ -342,6 +310,18 @@ mod tests {
                 request_duration_ns: 2_000_000,
                 gateway_duration_ns: 2_000_000,
                 upstream_duration_ns: 0,
+            },
+        );
+        store.record_request_on_core(
+            1,
+            &RequestMetricsSample {
+                http_status: 700,
+                source: ResponseSource::Upstream,
+                bytes_in: 0,
+                bytes_out: 0,
+                request_duration_ns: 100_000,
+                gateway_duration_ns: 50_000,
+                upstream_duration_ns: 50_000,
             },
         );
         store.global().request_enter();
@@ -355,21 +335,21 @@ mod tests {
         let mut buffer = String::with_capacity(8 * 1024);
         format_snapshot(&snapshot, &mut buffer, 1024 * 1024).expect("Formatting should succeed");
 
-        assert!(buffer.contains(r#"velda_http_requests_total{source="upstream",status_class="2xx"} 1"#));
-        assert!(buffer.contains(r#"velda_http_requests_total{source="gateway",status_class="4xx"} 1"#));
-        assert!(buffer.contains(r#"velda_http_requests_total{source="gateway",status_class="5xx"} 0"#));
-        assert!(buffer.contains(r#"velda_requests_total{internal_status="completed"} 1"#));
-        assert!(buffer.contains(r#"velda_requests_total{internal_status="rate_limited"} 1"#));
-        assert!(!buffer.contains(r#"internal_status="pool_exhausted""#));
+        assert!(buffer.contains(r#"velda_http_requests_total{source="upstream",code="200"} 1"#));
+        assert!(buffer.contains(r#"velda_http_requests_total{source="upstream",code="other"} 1"#));
+        assert!(buffer.contains(r#"velda_http_requests_total{source="gateway",code="429"} 1"#));
+        assert!(!buffer.contains("velda_requests_total"));
+        assert!(!buffer.contains("status_class"));
+        assert!(!buffer.contains("internal_status"));
         assert!(buffer.contains("velda_bytes_in_total 150"));
         assert!(buffer.contains("velda_bytes_out_total 230"));
-        assert!(buffer.contains(r#"velda_request_duration_seconds_bucket{le="0.001"} 1"#));
-        assert!(buffer.contains(r#"velda_request_duration_seconds_bucket{le="+Inf"} 2"#));
-        assert!(buffer.contains("velda_request_duration_seconds_count 2"));
-        assert!(buffer.contains(r#"velda_gateway_duration_seconds_bucket{le="0.0005"} 1"#));
-        assert!(buffer.contains("velda_gateway_duration_seconds_count 2"));
-        assert!(buffer.contains(r#"velda_upstream_duration_seconds_bucket{le="0.001"} 1"#));
-        assert!(buffer.contains("velda_upstream_duration_seconds_count 1"));
+        assert!(buffer.contains(r#"velda_request_duration_seconds_bucket{le="0.001"} 2"#));
+        assert!(buffer.contains(r#"velda_request_duration_seconds_bucket{le="+Inf"} 3"#));
+        assert!(buffer.contains("velda_request_duration_seconds_count 3"));
+        assert!(buffer.contains(r#"velda_gateway_duration_seconds_bucket{le="0.0005"} 2"#));
+        assert!(buffer.contains("velda_gateway_duration_seconds_count 3"));
+        assert!(buffer.contains(r#"velda_upstream_duration_seconds_bucket{le="0.001"} 2"#));
+        assert!(buffer.contains("velda_upstream_duration_seconds_count 2"));
         assert!(buffer.contains("velda_requests_in_flight 1"));
         assert!(buffer.contains("velda_ingress_rejected_total 1"));
         assert!(buffer.contains("velda_cache_hits_total 1"));

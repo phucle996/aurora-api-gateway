@@ -3,7 +3,7 @@
 //! ```text
 //!   RequestMetricsSample --> MetricsStore (1 GatewaySlot per core) + GlobalMetrics (2 cache lines)
 //!                                    |
-//!                                    v  snapshot() [zero heap alloc]
+//!                                    v  snapshot() [exact HTTP 100..=599 + other per source]
 //!                            MetricsSnapshot { gateway, global }
 //! ```
 
@@ -14,12 +14,11 @@ mod snapshot;
 mod store;
 mod types;
 
-pub use counter::{GATEWAY_COUNTERS_LEN, add_gateway_counters, add_status_counts};
+pub use counter::{GATEWAY_COUNTERS_LEN, add_gateway_counters, add_http_status_counts};
 pub use global::GlobalMetrics;
 pub use slot::{
-    GatewaySlot, IDX_BYTES_IN, IDX_BYTES_OUT, IDX_GW_DUR_BASE, IDX_HTTP_GW_2XX,
-    IDX_HTTP_GW_3XX, IDX_HTTP_GW_4XX, IDX_HTTP_GW_5XX, IDX_HTTP_UP_2XX, IDX_HTTP_UP_3XX,
-    IDX_HTTP_UP_4XX, IDX_HTTP_UP_5XX, IDX_PAD, IDX_REQ_DUR_BASE, IDX_UP_DUR_BASE,
+    GatewaySlot, IDX_BYTES_IN, IDX_BYTES_OUT, IDX_GW_DUR_BASE, IDX_PAD, IDX_REQ_DUR_BASE,
+    IDX_UP_DUR_BASE,
 };
 pub use snapshot::{
     GatewaySnapshot, GlobalSnapshot, LatencyHistogramSnapshot, MetricsSnapshot,
@@ -28,21 +27,24 @@ pub use store::{
     MAX_METRIC_WORKERS, MetricsStore, current_worker_lane, global_metrics, global_metrics_ref,
     init_global_metrics, set_current_worker_lane,
 };
-pub use types::{InternalStatus, RequestMetricsSample, ResponseSource};
+pub use types::{
+    HTTP_STATUS_ARRAY_LEN, HTTP_STATUS_MAX, HTTP_STATUS_MIN, HTTP_STATUS_OTHER_IDX,
+    HTTP_STATUS_SLOTS, RequestMetricsSample, ResponseSource, STATUS_MASK_WORDS,
+    http_status_to_slot, slot_to_http_status,
+};
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn test_three_layer_latency_and_source_separation() {
+    fn test_three_layer_latency_and_exact_status_codes() {
         let store = MetricsStore::with_cores(2);
 
         // Upstream 200: request=12ms, gateway=2ms (>1ms <=5ms), upstream=10ms (<=10ms)
         store.record_request_on_core(
             0,
             &RequestMetricsSample {
-                internal_status: InternalStatus::Completed,
                 http_status: 200,
                 source: ResponseSource::Upstream,
                 bytes_in: 120,
@@ -57,7 +59,6 @@ mod tests {
         store.record_request_on_core(
             1,
             &RequestMetricsSample {
-                internal_status: InternalStatus::RateLimited,
                 http_status: 429,
                 source: ResponseSource::Gateway,
                 bytes_in: 80,
@@ -70,20 +71,11 @@ mod tests {
 
         let snap = store.snapshot();
         assert_eq!(snap.total_requests(), 2);
-        assert_eq!(snap.gateway.count(InternalStatus::Completed), 1);
-        assert_eq!(snap.gateway.count(InternalStatus::RateLimited), 1);
+        assert_eq!(snap.gateway.count(ResponseSource::Upstream, 200), 1);
+        assert_eq!(snap.gateway.count(ResponseSource::Gateway, 429), 1);
+        assert_eq!(snap.gateway.count(ResponseSource::Gateway, 200), 0);
         assert_eq!(snap.gateway.bytes_in, 200);
         assert_eq!(snap.gateway.bytes_out, 544);
-
-        // HTTP breakdown
-        assert_eq!(snap.gateway.http_upstream_2xx, 1);
-        assert_eq!(snap.gateway.http_upstream_3xx, 0);
-        assert_eq!(snap.gateway.http_upstream_4xx, 0);
-        assert_eq!(snap.gateway.http_upstream_5xx, 0);
-        assert_eq!(snap.gateway.http_gateway_2xx, 0);
-        assert_eq!(snap.gateway.http_gateway_3xx, 0);
-        assert_eq!(snap.gateway.http_gateway_4xx, 1);
-        assert_eq!(snap.gateway.http_gateway_5xx, 0);
 
         // request_duration: 1 in <=1ms, 1 in (10ms..=50ms] -> cumulative le_b0=1, le_b3=2
         assert_eq!(snap.gateway.request_duration.le_b0, 1);
@@ -109,48 +101,64 @@ mod tests {
     }
 
     #[test]
-    fn test_http_2xx_to_5xx_breakdown_and_multicore_aggregation() {
+    fn test_exact_status_codes_and_out_of_range_other_bucket() {
         let store = MetricsStore::with_cores(4);
         let statuses = [
-            (ResponseSource::Gateway, 200, InternalStatus::Completed),
-            (ResponseSource::Gateway, 302, InternalStatus::Completed),
-            (ResponseSource::Gateway, 403, InternalStatus::IpBlocked),
-            (ResponseSource::Gateway, 503, InternalStatus::ServiceUnavailable),
-            (ResponseSource::Upstream, 201, InternalStatus::Completed),
-            (ResponseSource::Upstream, 304, InternalStatus::Completed),
-            (ResponseSource::Upstream, 404, InternalStatus::UpstreamError),
-            (ResponseSource::Upstream, 502, InternalStatus::UpstreamError),
+            (ResponseSource::Gateway, 200),
+            (ResponseSource::Gateway, 302),
+            (ResponseSource::Gateway, 418),
+            (ResponseSource::Gateway, 499),
+            (ResponseSource::Gateway, 503),
+            (ResponseSource::Upstream, 201),
+            (ResponseSource::Upstream, 304),
+            (ResponseSource::Upstream, 404),
+            (ResponseSource::Upstream, 502),
+            (ResponseSource::Upstream, 700), // out-of-range -> slot 500 ("other", code 0)
         ];
 
-        for (i, (source, http_status, internal_status)) in statuses.into_iter().enumerate() {
+        for (i, (source, http_status)) in statuses.into_iter().enumerate() {
             store.record_request_on_core(
                 i,
                 &RequestMetricsSample {
-                    internal_status,
                     http_status,
                     source,
                     bytes_in: 10,
                     bytes_out: 20,
-                    request_duration_ns: 2_000_000_000, // >1000ms (gt_b5)
-                    gateway_duration_ns: 80_000_000,    // >50ms (gt_b5)
-                    upstream_duration_ns: 1_500_000_000, // >1000ms (gt_b5)
+                    request_duration_ns: 2_000_000_000,
+                    gateway_duration_ns: 80_000_000,
+                    upstream_duration_ns: 1_500_000_000,
                 },
             );
         }
 
         let snap = store.snapshot();
-        assert_eq!(snap.total_requests(), 8);
-        assert_eq!(snap.gateway.http_gateway_2xx, 1);
-        assert_eq!(snap.gateway.http_gateway_3xx, 1);
-        assert_eq!(snap.gateway.http_gateway_4xx, 1);
-        assert_eq!(snap.gateway.http_gateway_5xx, 1);
-        assert_eq!(snap.gateway.http_upstream_2xx, 1);
-        assert_eq!(snap.gateway.http_upstream_3xx, 1);
-        assert_eq!(snap.gateway.http_upstream_4xx, 1);
-        assert_eq!(snap.gateway.http_upstream_5xx, 1);
-        assert_eq!(snap.gateway.request_duration.gt_b5, 8);
-        assert_eq!(snap.gateway.gateway_duration.gt_b5, 8);
-        assert_eq!(snap.gateway.upstream_duration.gt_b5, 4);
+        assert_eq!(snap.total_requests(), 10);
+        assert_eq!(snap.gateway.total_for_source(ResponseSource::Gateway), 5);
+        assert_eq!(snap.gateway.total_for_source(ResponseSource::Upstream), 5);
+        assert_eq!(snap.gateway.count(ResponseSource::Gateway, 418), 1);
+        assert_eq!(snap.gateway.count(ResponseSource::Gateway, 499), 1);
+        assert_eq!(snap.gateway.count(ResponseSource::Upstream, 502), 1);
+        assert_eq!(snap.gateway.count(ResponseSource::Upstream, 0), 1);
+
+        let mut seen_gw = Vec::new();
+        snap.gateway
+            .for_each_status(ResponseSource::Gateway, |code, c| seen_gw.push((code, c)));
+        assert_eq!(
+            seen_gw,
+            vec![(200, 1), (302, 1), (418, 1), (499, 1), (503, 1)]
+        );
+
+        let mut seen_up = Vec::new();
+        snap.gateway
+            .for_each_status(ResponseSource::Upstream, |code, c| seen_up.push((code, c)));
+        assert_eq!(
+            seen_up,
+            vec![(201, 1), (304, 1), (404, 1), (502, 1), (0, 1)]
+        );
+
+        assert_eq!(snap.gateway.request_duration.gt_b5, 10);
+        assert_eq!(snap.gateway.gateway_duration.gt_b5, 10);
+        assert_eq!(snap.gateway.upstream_duration.gt_b5, 5);
     }
 
     #[test]
@@ -166,7 +174,6 @@ mod tests {
         store.record_request_on_core(
             0,
             &RequestMetricsSample {
-                internal_status: InternalStatus::Completed,
                 http_status: 200,
                 source: ResponseSource::Upstream,
                 bytes_in: 100,
@@ -185,29 +192,28 @@ mod tests {
         assert_eq!(d1.global.config_reloads_total, 1);
         assert_eq!(d1.global.config_reload_errors, 1);
         assert_eq!(d1.global.active_generation, 7);
-        assert_eq!(d1.gateway.count(InternalStatus::Completed), 1);
-        assert_eq!(d1.gateway.http_upstream_2xx, 1);
+        assert_eq!(d1.gateway.count(ResponseSource::Upstream, 200), 1);
         assert_eq!(d1.gateway.bytes_in, 100);
         assert_eq!(d1.gateway.bytes_out, 250);
         assert_eq!(d1.gateway.request_duration.disjoint_buckets(), [0, 1, 0, 0, 0, 0, 0]);
 
-        // Idle interval: counters and status_mask become 0, gauges preserve current values
+        // Idle interval: counters and bitmasks become 0, gauges preserve current values
         let snap2 = store.snapshot();
         let d2 = snap2.delta_since(&snap1);
         assert_eq!(d2.global.requests_in_flight, 1);
         assert_eq!(d2.global.active_generation, 7);
         assert_eq!(d2.global.ingress_rejected_total, 0);
-        assert_eq!(d2.gateway.status_mask, 0);
+        assert_eq!(d2.gateway.gateway_status_mask, [0; STATUS_MASK_WORDS]);
+        assert_eq!(d2.gateway.upstream_status_mask, [0; STATUS_MASK_WORDS]);
         assert_eq!(d2.gateway.total_requests(), 0);
         assert_eq!(d2.gateway.bytes_in, 0);
         assert_eq!(d2.gateway.request_duration.total(), 0);
 
-        // Leave + second request
+        // Leave + second request (403 Gateway)
         store.global().request_leave();
         store.record_request_on_core(
             1,
             &RequestMetricsSample {
-                internal_status: InternalStatus::IpBlocked,
                 http_status: 403,
                 source: ResponseSource::Gateway,
                 bytes_in: 50,
@@ -220,15 +226,76 @@ mod tests {
         let snap3 = store.snapshot();
         let d3 = snap3.delta_since(&snap2);
         assert_eq!(d3.global.requests_in_flight, 0);
-        assert_eq!(d3.gateway.status_mask, 1u64 << InternalStatus::IpBlocked as u64);
-        assert_eq!(d3.gateway.count(InternalStatus::Completed), 0);
-        assert_eq!(d3.gateway.count(InternalStatus::IpBlocked), 1);
-        assert_eq!(d3.gateway.http_gateway_4xx, 1);
-        assert_eq!(d3.gateway.http_upstream_2xx, 0);
+        assert_eq!(d3.gateway.count(ResponseSource::Upstream, 200), 0);
+        assert_eq!(d3.gateway.count(ResponseSource::Gateway, 403), 1);
+        assert_eq!(d3.gateway.total_requests(), 1);
         assert_eq!(d3.gateway.bytes_in, 50);
         assert_eq!(d3.gateway.bytes_out, 75);
         assert_eq!(d3.gateway.request_duration.disjoint_buckets(), [1, 0, 0, 0, 0, 0, 0]);
         assert_eq!(d3.gateway.gateway_duration.disjoint_buckets(), [0, 1, 0, 0, 0, 0, 0]);
         assert_eq!(d3.gateway.upstream_duration.total(), 0);
+    }
+
+    #[test]
+    fn test_single_worker_store_and_exact_latency_boundaries() {
+        let store = MetricsStore::single_worker();
+        assert!(store.is_single_writer());
+        assert_eq!(store.active_cores(), 1);
+
+        store.global().request_enter_local();
+        store.global().request_enter_local();
+        store.global().request_leave_local();
+        store.global().request_leave_local();
+        store.global().request_leave_local(); // saturates at 0
+        assert_eq!(
+            store.global().requests_in_flight.load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+
+        let samples = [
+            // Exact upper bounds for ms buckets (0..5) + overflow (6) and gw buckets (0..5) + overflow (6)
+            (1_000_000, 100_000, ResponseSource::Upstream, 200u16),
+            (1_000_001, 100_001, ResponseSource::Upstream, 204u16),
+            (5_000_000, 500_000, ResponseSource::Gateway, 301u16),
+            (5_000_001, 500_001, ResponseSource::Gateway, 401u16),
+            (10_000_000, 1_000_000, ResponseSource::Upstream, 404u16),
+            (50_000_000, 5_000_000, ResponseSource::Upstream, 429u16),
+            (250_000_000, 10_000_000, ResponseSource::Upstream, 502u16),
+            (1_000_000_000, 50_000_000, ResponseSource::Upstream, 504u16),
+            (1_000_000_001, 50_000_001, ResponseSource::Gateway, 418u16),
+        ];
+
+        for (req_ns, gw_ns, source, code) in samples {
+            store.record_request(&RequestMetricsSample {
+                http_status: code,
+                source,
+                bytes_in: 10,
+                bytes_out: 20,
+                request_duration_ns: req_ns,
+                gateway_duration_ns: gw_ns,
+                upstream_duration_ns: req_ns,
+            });
+        }
+
+        let snap = store.snapshot();
+        assert_eq!(snap.total_requests(), 9);
+        assert_eq!(snap.gateway.count(ResponseSource::Upstream, 200), 1);
+        assert_eq!(snap.gateway.count(ResponseSource::Upstream, 504), 1);
+        assert_eq!(snap.gateway.count(ResponseSource::Gateway, 418), 1);
+        // req buckets: <=1ms(1), <=5ms(2), <=10ms(2), <=50ms(1), <=250ms(1), <=1s(1), >1s(1)
+        assert_eq!(
+            snap.gateway.request_duration.disjoint_buckets(),
+            [1, 2, 2, 1, 1, 1, 1]
+        );
+        // gw buckets: <=100us(1), <=500us(2), <=1ms(2), <=5ms(1), <=10ms(1), <=50ms(1), >50ms(1)
+        assert_eq!(
+            snap.gateway.gateway_duration.disjoint_buckets(),
+            [1, 2, 2, 1, 1, 1, 1]
+        );
+        // upstream buckets: indices without the 3 Gateway entries -> 1, 1, 1, 1, 1, 1, 0
+        assert_eq!(
+            snap.gateway.upstream_duration.disjoint_buckets(),
+            [1, 1, 1, 1, 1, 1, 0]
+        );
     }
 }

@@ -17,7 +17,7 @@
 
 use http::header::{CONTENT_LENGTH, HOST, LOCATION};
 use http::{HeaderName, StatusCode};
-use aurora_engine::{Action, Body, InternalStatus, L7Request, LocalResponse};
+use aurora_engine::{Action, Body, L7Request, LocalResponse};
 
 use crate::capability::{AccessLevel, PluginCapability, SupportedProtocols};
 use crate::config::PluginConfig;
@@ -127,20 +127,34 @@ impl HttpsRedirectPlugin {
                 .and_then(|v| std::str::from_utf8(v).ok())
             {
                 Some(h) => h,
-                None => return Action::Status(InternalStatus::BadRequest),
+                None => {
+                    return Action::Respond(LocalResponse::json_error(
+                        StatusCode::BAD_REQUEST,
+                        br#"{"error":"bad_request"}"#,
+                    ));
+                }
             },
         };
 
         let Some(hostname) = strip_port(raw_host) else {
-            return Action::Status(InternalStatus::BadRequest);
+            return Action::Respond(LocalResponse::json_error(
+                StatusCode::BAD_REQUEST,
+                br#"{"error":"bad_request"}"#,
+            ));
         };
         if has_unsafe_header_bytes(hostname) {
-            return Action::Status(InternalStatus::BadRequest);
+            return Action::Respond(LocalResponse::json_error(
+                StatusCode::BAD_REQUEST,
+                br#"{"error":"bad_request"}"#,
+            ));
         }
 
         let pq = req.uri.path_and_query().map(|p| p.as_str()).unwrap_or("/");
         if has_unsafe_header_bytes(pq) {
-            return Action::Status(InternalStatus::BadRequest);
+            return Action::Respond(LocalResponse::json_error(
+                StatusCode::BAD_REQUEST,
+                br#"{"error":"bad_request"}"#,
+            ));
         }
 
         let port_str = self.port_suffix.as_deref().unwrap_or("");
@@ -292,10 +306,13 @@ mod tests {
     fn test_https_redirect_rejects_missing_host_and_invalid_config() {
         let plugin = HttpsRedirectPlugin::new("redir", 308, 443).unwrap();
         let mut req = make_req("/health", None, Some("http"));
-        assert!(matches!(
-            plugin.on_request(&mut req),
-            Action::Status(InternalStatus::BadRequest)
-        ));
+        match plugin.on_request(&mut req) {
+            Action::Respond(resp) => {
+                assert_eq!(resp.status, StatusCode::BAD_REQUEST);
+                assert_eq!(resp.body.as_slice(), br#"{"error":"bad_request"}"#);
+            }
+            other => panic!("Expected Action::Respond(400 Bad Request), got {other:?}"),
+        }
 
         let bad_cfg = PluginConfig {
             id: "https_redirect".to_string(),

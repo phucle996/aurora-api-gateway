@@ -18,7 +18,7 @@
 //! │ ├─ ts_nano via fast_write_u64          │                            │ ├─ ts_nano via fast_write_u64          │
 //! │ ├─ JSON_SEV_*_BODY_REQ: severity/body  │                            │ ├─ JSON_SEV_*_BODY_REQ: severity/body  │
 //! │ ├─ body: "HTTP access log" (static)    │                            │ ├─ body: "HTTP access log" (static)    │
-//! │ └─ attributes: 14 KeyValues (LUT/hex32)│                            │ └─ attributes: 14 KeyValues (LUT/hex32)│
+//! │ └─ attributes: 12 KeyValues (LUT/hex32)│                            │ └─ attributes: 12 KeyValues (LUT/hex32)│
 //! └────────────────────────────────────────┘                            └────────────────────────────────────────┘
 //!                                                 │
 //!                                                 ▼
@@ -73,19 +73,17 @@ const JSON_SEV_INFO_BODY_REQ: &[u8] = b"\",\"severityNumber\":9,\"severityText\"
 const JSON_SEV_WARN_BODY_REQ: &[u8] = b"\",\"severityNumber\":13,\"severityText\":\"WARN\",\"body\":{\"stringValue\":\"HTTP access log\"},\"attributes\":[{\"key\":\"request_id\",\"value\":{\"stringValue\":\"";
 const JSON_SEV_ERROR_BODY_REQ: &[u8] = b"\",\"severityNumber\":17,\"severityText\":\"ERROR\",\"body\":{\"stringValue\":\"HTTP access log\"},\"attributes\":[{\"key\":\"request_id\",\"value\":{\"stringValue\":\"";
 
-const OTLP_K6: &[u8] = b"\"}},{\"key\":\"downstream_protocol\",\"value\":{\"stringValue\":\"";
-const OTLP_K6_UP: &[u8] = b"\"}},{\"key\":\"upstream_protocol\",\"value\":{\"stringValue\":\"";
-const OTLP_K7: &[u8] = b"\"}},{\"key\":\"http.request.method\",\"value\":{\"stringValue\":\"";
-const OTLP_K8: &[u8] = b"\"}},{\"key\":\"url\",\"value\":{\"stringValue\":\"";
-const OTLP_K9: &[u8] = b"\"}},{\"key\":\"velda.internal_status\",\"value\":{\"stringValue\":\"";
-const OTLP_K10: &[u8] = b"\"}},{\"key\":\"duration_ns\",\"value\":{\"intValue\":\"";
-const OTLP_K11: &[u8] = b"\"}},{\"key\":\"http.response.body.size\",\"value\":{\"intValue\":\"";
-const OTLP_K12: &[u8] = b"\"}},{\"key\":\"http.request.body.size\",\"value\":{\"intValue\":\"";
-const OTLP_K13: &[u8] = b"\"}},{\"key\":\"velda.route_id\",\"value\":{\"intValue\":\"";
-const OTLP_K14: &[u8] = b"\"}},{\"key\":\"client.address\",\"value\":{\"stringValue\":\"";
-const OTLP_K16: &[u8] = b"\"}},{\"key\":\"user_agent.family\",\"value\":{\"stringValue\":\"";
-const OTLP_K17: &[u8] = b"\"}},{\"key\":\"user_agent.major_version\",\"value\":{\"intValue\":\"";
-const OTLP_K18: &[u8] = b"\"}},{\"key\":\"user_agent.os\",\"value\":{\"stringValue\":\"";
+const OTLP_K_METHOD: &[u8] = b"\"}},{\"key\":\"http.request.method\",\"value\":{\"stringValue\":\"";
+const OTLP_K_URL: &[u8] = b"\"}},{\"key\":\"url\",\"value\":{\"stringValue\":\"";
+const OTLP_K_HTTP_STATUS: &[u8] = b"\"}},{\"key\":\"http.response.status_code\",\"value\":{\"intValue\":\"";
+const OTLP_K_SOURCE: &[u8] = b"\"}},{\"key\":\"source\",\"value\":{\"stringValue\":\"";
+const OTLP_K_DURATION: &[u8] = b"\"}},{\"key\":\"duration_ns\",\"value\":{\"intValue\":\"";
+const OTLP_K_GW_DURATION: &[u8] = b"\"}},{\"key\":\"gateway_duration_ns\",\"value\":{\"intValue\":\"";
+const OTLP_K_UP_DURATION: &[u8] = b"\"}},{\"key\":\"upstream_duration_ns\",\"value\":{\"intValue\":\"";
+const OTLP_K_RESP_SIZE: &[u8] = b"\"}},{\"key\":\"http.response.body.size\",\"value\":{\"intValue\":\"";
+const OTLP_K_REQ_SIZE: &[u8] = b"\"}},{\"key\":\"http.request.body.size\",\"value\":{\"intValue\":\"";
+const OTLP_K_ROUTE_ID: &[u8] = b"\"}},{\"key\":\"velda.route_id\",\"value\":{\"intValue\":\"";
+const OTLP_K_CLIENT_ADDR: &[u8] = b"\"}},{\"key\":\"client.address\",\"value\":{\"stringValue\":\"";
 const OTLP_REC_END: &[u8] = b"\"}}]}";
 
 #[inline]
@@ -157,12 +155,7 @@ pub fn format_otlp_records_json(
             }
             total_records += 1;
 
-            let downstream_protocol = rec.downstream_protocol();
-            let upstream_protocol = rec.upstream_protocol();
             let method = rec.method;
-            let internal_status = rec.internal_status;
-            let ua_fam = rec.ua_family;
-            let ua_os = rec.ua_os;
 
             // Reconstruct full 128-bit RequestId: (high 64-bit timestamp, low 64-bit entropy)
             let req_hi = rec.ingress_time_nanos;
@@ -173,9 +166,9 @@ pub fn format_otlp_records_json(
             fast_write_u64(out, rec.ingress_time_nanos);
 
             // 2. Pre-baked Severity, static Body, and request_id attribute prefix
-            if internal_status.is_server_error() {
+            if rec.http_status >= 500 {
                 out.extend_from_slice(JSON_SEV_ERROR_BODY_REQ);
-            } else if internal_status.is_aborted() {
+            } else if rec.http_status >= 400 {
                 out.extend_from_slice(JSON_SEV_WARN_BODY_REQ);
             } else {
                 out.extend_from_slice(JSON_SEV_INFO_BODY_REQ);
@@ -185,57 +178,49 @@ pub fn format_otlp_records_json(
             fast_write_hex32(out, req_hi, req_lo);
 
             // 4. Attributes:
-            // Attr: downstream_protocol
-            out.extend_from_slice(OTLP_K6);
-            out.extend_from_slice(downstream_protocol.as_str().as_bytes());
-
-            // Attr: upstream_protocol
-            out.extend_from_slice(OTLP_K6_UP);
-            out.extend_from_slice(upstream_protocol.as_str().as_bytes());
-
             // Attr: http.request.method
-            out.extend_from_slice(OTLP_K7);
+            out.extend_from_slice(OTLP_K_METHOD);
             out.extend_from_slice(method.as_str().as_bytes());
 
             // Attr: url
-            out.extend_from_slice(OTLP_K8);
+            out.extend_from_slice(OTLP_K_URL);
             write_json_escaped(out, rec.url().as_bytes());
 
-            // Attr: velda.internal_status
-            out.extend_from_slice(OTLP_K9);
-            out.extend_from_slice(internal_status.as_bytes());
+            // Attr: http.response.status_code
+            out.extend_from_slice(OTLP_K_HTTP_STATUS);
+            fast_write_u64(out, rec.http_status as u64);
+
+            // Attr: source
+            out.extend_from_slice(OTLP_K_SOURCE);
+            out.extend_from_slice(rec.response_source.as_str().as_bytes());
 
             // Attr: duration_ns
-            out.extend_from_slice(OTLP_K10);
+            out.extend_from_slice(OTLP_K_DURATION);
             fast_write_u64(out, rec.duration_ns);
 
+            // Attr: gateway_duration_ns
+            out.extend_from_slice(OTLP_K_GW_DURATION);
+            fast_write_u64(out, rec.gateway_duration_ns);
+
+            // Attr: upstream_duration_ns
+            out.extend_from_slice(OTLP_K_UP_DURATION);
+            fast_write_u64(out, rec.upstream_duration_ns);
+
             // Attr: http.response.body.size (bytes_tx)
-            out.extend_from_slice(OTLP_K11);
+            out.extend_from_slice(OTLP_K_RESP_SIZE);
             fast_write_u64(out, rec.bytes_tx as u64);
 
             // Attr: http.request.body.size (bytes_rx)
-            out.extend_from_slice(OTLP_K12);
+            out.extend_from_slice(OTLP_K_REQ_SIZE);
             fast_write_u64(out, rec.bytes_rx as u64);
 
             // Attr: velda.route_id
-            out.extend_from_slice(OTLP_K13);
+            out.extend_from_slice(OTLP_K_ROUTE_ID);
             fast_write_u64(out, rec.route_id as u64);
 
             // Attr: client.address (RFC 4291 / RFC 5952 zero-alloc IP)
-            out.extend_from_slice(OTLP_K14);
+            out.extend_from_slice(OTLP_K_CLIENT_ADDR);
             fast_write_ip(out, rec.peer_ip);
-
-            // Attr: user_agent.family
-            out.extend_from_slice(OTLP_K16);
-            out.extend_from_slice(ua_fam.as_str().as_bytes());
-
-            // Attr: user_agent.major_version
-            out.extend_from_slice(OTLP_K17);
-            fast_write_u64(out, rec.ua_major_version as u64);
-
-            // Attr: user_agent.os
-            out.extend_from_slice(OTLP_K18);
-            out.extend_from_slice(ua_os.as_str().as_bytes());
 
             out.extend_from_slice(OTLP_REC_END);
         }
@@ -252,7 +237,8 @@ pub fn format_otlp_records_json(
 mod tests {
     use super::*;
     use std::sync::Arc;
-    use aurora_engine::{HttpMethod, InternalStatus, PipeKind};
+    use aurora_engine::HttpMethod;
+    use aurora_observability::ResponseSource;
 
     #[test]
     fn test_otlp_json_schema() {
@@ -261,17 +247,15 @@ mod tests {
         rec.request_id = 0x4bf9_2f35_77b3_4da6;
         rec.ingress_time_nanos = 1_710_000_000_000_000_000;
         rec.duration_ns = 1500;
+        rec.gateway_duration_ns = 300;
+        rec.upstream_duration_ns = 1200;
         rec.peer_ip = aurora_engine::lut::ip::encode_ip_u128("192.168.1.50".parse().unwrap());
         rec.bytes_rx = 100;
         rec.bytes_tx = 200;
         rec.route_id = 1;
-        rec.pipe = PipeKind::BufferedH1H1;
-        rec.internal_status = InternalStatus::Completed;
+        rec.http_status = 200;
+        rec.response_source = ResponseSource::Upstream;
         rec.method = HttpMethod::Get;
-        let (fam, os, ver) = aurora_engine::lut::classify_user_agent(b"curl/8.6.0");
-        rec.ua_family = fam;
-        rec.ua_os = os;
-        rec.ua_major_version = ver;
         let batches = vec![TelemetryBatch::from_arc(Arc::from(vec![rec]))];
         let mut out = Vec::new();
         let count = format_otlp_records_json(&batches, &envelope, &mut out);
@@ -293,7 +277,7 @@ mod tests {
                 "OTLP JSON must deserialize cleanly into official opentelemetry-proto schema",
             );
         let off_rec = &official.resource_logs[0].scope_logs[0].log_records[0];
-        assert_eq!(off_rec.attributes.len(), 14);
+        assert_eq!(off_rec.attributes.len(), 12);
         assert_eq!(off_rec.severity_number, 9);
     }
 }

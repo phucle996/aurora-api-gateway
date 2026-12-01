@@ -17,13 +17,14 @@
 //!  |                         /                 \                             |
 //!  |                       YES                  NO                           |
 //!  |                       /                     \                           |
-//!  |     Action::Status(InternalStatus::WafBlocked)   Action::Continue         |
-//!  |     (Wire: HTTP 403 Forbidden generic,                                  |
-//!  |      Internal Telemetry: waf_blocked)                                   |
+//!  |     Action::Respond(403 waf_blocked)           Action::Continue         |
+//!  |     (Wire: HTTP 403 Forbidden JSON,                                     |
+//!  |      body: {"error":"waf_blocked"})                                     |
 //!  +─────────────────────────────────────────────────────────────────────────+
 //! ```
 
-use aurora_engine::{Action, InternalStatus, L7Request};
+use aurora_engine::{Action, L7Request, LocalResponse};
+use http::StatusCode;
 
 use super::config::{MAX_BODY_SCAN_BYTES, WafLiteConfig};
 use super::scanner::WafMatcher;
@@ -91,12 +92,18 @@ impl PreRoutePlugin for WafLitePlugin {
 
         // 1. Inspect URI Path and Query String
         if self.matcher.check_bytes(req.uri.path().as_bytes(), false) {
-            return Action::Status(InternalStatus::WafBlocked);
+            return Action::Respond(LocalResponse::json_error(
+                StatusCode::FORBIDDEN,
+                br#"{"error":"waf_blocked"}"#,
+            ));
         }
         if let Some(query) = req.uri.query()
             && self.matcher.check_bytes(query.as_bytes(), true)
         {
-            return Action::Status(InternalStatus::WafBlocked);
+            return Action::Respond(LocalResponse::json_error(
+                StatusCode::FORBIDDEN,
+                br#"{"error":"waf_blocked"}"#,
+            ));
         }
 
         // 2. Inspect leading Payload bytes up to MAX_BODY_SCAN_BYTES (32 KB)
@@ -104,7 +111,10 @@ impl PreRoutePlugin for WafLitePlugin {
             let body_slice = req.body.as_slice();
             let cap = body_slice.len().min(MAX_BODY_SCAN_BYTES);
             if self.matcher.check_bytes(&body_slice[..cap], false) {
-                return Action::Status(InternalStatus::WafBlocked);
+                return Action::Respond(LocalResponse::json_error(
+                    StatusCode::FORBIDDEN,
+                    br#"{"error":"waf_blocked"}"#,
+                ));
             }
         }
 
@@ -142,36 +152,42 @@ mod tests {
             .unwrap()
     }
 
+    fn assert_waf_blocked(action: Action) {
+        match action {
+            Action::Respond(resp) => {
+                assert_eq!(resp.status, StatusCode::FORBIDDEN);
+                assert_eq!(resp.body.as_slice(), br#"{"error":"waf_blocked"}"#);
+            }
+            other => panic!("Expected Action::Respond(403 waf_blocked), got {other:?}"),
+        }
+    }
+
     #[test]
     fn test_waf_blocks_path_traversal_with_waf_blocked_reason() {
         let plugin = default_plugin(vec!["../", "/etc/passwd"]);
         let mut req = make_req("/static/../../etc/passwd", Body::Empty);
-        let action = plugin.on_request(&mut req);
-        assert!(matches!(action, Action::Status(InternalStatus::WafBlocked)));
+        assert_waf_blocked(plugin.on_request(&mut req));
     }
 
     #[test]
     fn test_waf_blocks_double_percent_encoded_traversal() {
         let plugin = default_plugin(vec!["../"]);
         let mut req = make_req("/assets/%252e%252e%252fconfig.json", Body::Empty);
-        let action = plugin.on_request(&mut req);
-        assert!(matches!(action, Action::Status(InternalStatus::WafBlocked)));
+        assert_waf_blocked(plugin.on_request(&mut req));
     }
 
     #[test]
     fn test_waf_blocks_sqli_in_query_with_plus_and_comments() {
         let plugin = default_plugin(vec!["union select"]);
         let mut req = make_req("/items?id=1+UNION%2F*evasion*%2FSELECT+1,2", Body::Empty);
-        let action = plugin.on_request(&mut req);
-        assert!(matches!(action, Action::Status(InternalStatus::WafBlocked)));
+        assert_waf_blocked(plugin.on_request(&mut req));
     }
 
     #[test]
     fn test_waf_blocks_xss_in_query() {
         let plugin = default_plugin(vec!["<script"]);
         let mut req = make_req("/search?q=%3Cscript%3Ealert(1)%3C/script%3E", Body::Empty);
-        let action = plugin.on_request(&mut req);
-        assert!(matches!(action, Action::Status(InternalStatus::WafBlocked)));
+        assert_waf_blocked(plugin.on_request(&mut req));
     }
 
     #[test]
@@ -179,8 +195,7 @@ mod tests {
         let plugin = default_plugin(vec!["' or '1'='1", "<script"]);
         let payload = br#"{"username": "admin' or '1'='1", "password": "123"}"#;
         let mut req = make_req("/api/login", Body::from_bytes(&payload[..]));
-        let action = plugin.on_request(&mut req);
-        assert!(matches!(action, Action::Status(InternalStatus::WafBlocked)));
+        assert_waf_blocked(plugin.on_request(&mut req));
     }
 
     #[test]

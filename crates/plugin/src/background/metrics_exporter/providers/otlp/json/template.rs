@@ -2,38 +2,24 @@
 //!
 //! ```text
 //!   [Initialization: OtlpJsonTemplate::new(service_name, temporality)]
-//!     |-- root_header + pre-baked HTTP (source x status_class) tails
-//!     |-- status_tails[InternalStatus::COUNT]
-//!     '-- histogram bounds & global metric envelopes
+//!     |-- root_header + histogram bounds & global metric envelopes
 //!
 //!   [Runtime: format_into(snapshot, buf)]
-//!     |-- 1. velda.http.requests.total      (Sum: 8 source x status_class DPs)
-//!     |-- 2. velda.requests.total           (Sum: sparse status_mask bit-scan)
-//!     |-- 3. velda.bytes_in_total           (Sum)
-//!     |-- 4. velda.bytes_out_total          (Sum)
-//!     |-- 5..7. velda.{request,gateway,upstream}_duration_seconds (Histogram)
-//!     '-- 8..13. 6 GlobalSnapshot metrics  (Gauge / Sum)
+//!     |-- 1. velda_http_requests_total      (Sum: sparse bit-scan per source & status code)
+//!     |-- 2. velda.bytes_in_total           (Sum)
+//!     |-- 3. velda.bytes_out_total          (Sum)
+//!     |-- 4..6. velda.{request,gateway,upstream}_duration_seconds (Histogram)
+//!     '-- 7..12. 6 GlobalSnapshot metrics  (Gauge / Sum)
 //! ```
 
-use aurora_engine::lut::InternalStatus;
 use aurora_engine::lut::decimal::{fast_format_ts_19digits_simd, fast_write_u64};
-use aurora_observability::{LatencyHistogramSnapshot, MetricsSnapshot};
+use aurora_observability::{LatencyHistogramSnapshot, MetricsSnapshot, ResponseSource};
 
 use crate::background::metrics_exporter::config::OtlpTemporality;
 
-const HTTP_SOURCE_CLASS_TAILS: [&[u8]; 8] = [
-    b"\",\"attributes\":[{\"key\":\"source\",\"value\":{\"stringValue\":\"gateway\"}},{\"key\":\"status_class\",\"value\":{\"stringValue\":\"2xx\"}}]}",
-    b"\",\"attributes\":[{\"key\":\"source\",\"value\":{\"stringValue\":\"gateway\"}},{\"key\":\"status_class\",\"value\":{\"stringValue\":\"3xx\"}}]}",
-    b"\",\"attributes\":[{\"key\":\"source\",\"value\":{\"stringValue\":\"gateway\"}},{\"key\":\"status_class\",\"value\":{\"stringValue\":\"4xx\"}}]}",
-    b"\",\"attributes\":[{\"key\":\"source\",\"value\":{\"stringValue\":\"gateway\"}},{\"key\":\"status_class\",\"value\":{\"stringValue\":\"5xx\"}}]}",
-    b"\",\"attributes\":[{\"key\":\"source\",\"value\":{\"stringValue\":\"upstream\"}},{\"key\":\"status_class\",\"value\":{\"stringValue\":\"2xx\"}}]}",
-    b"\",\"attributes\":[{\"key\":\"source\",\"value\":{\"stringValue\":\"upstream\"}},{\"key\":\"status_class\",\"value\":{\"stringValue\":\"3xx\"}}]}",
-    b"\",\"attributes\":[{\"key\":\"source\",\"value\":{\"stringValue\":\"upstream\"}},{\"key\":\"status_class\",\"value\":{\"stringValue\":\"4xx\"}}]}",
-    b"\",\"attributes\":[{\"key\":\"source\",\"value\":{\"stringValue\":\"upstream\"}},{\"key\":\"status_class\",\"value\":{\"stringValue\":\"5xx\"}}]}",
-];
-
-const SEP_REQUESTS_DELTA: &[u8] = b"]}},{\"name\":\"velda.requests.total\",\"description\":\"Total gateway requests processed by canonical internal outcome\",\"unit\":\"1\",\"sum\":{\"aggregationTemporality\":1,\"isMonotonic\":true,\"dataPoints\":[";
-const SEP_REQUESTS_CUMULATIVE: &[u8] = b"]}},{\"name\":\"velda.requests.total\",\"description\":\"Total gateway requests processed by canonical internal outcome\",\"unit\":\"1\",\"sum\":{\"aggregationTemporality\":2,\"isMonotonic\":true,\"dataPoints\":[";
+const ATTR_GATEWAY_STATUS_PREFIX: &[u8] = b"\",\"attributes\":[{\"key\":\"source\",\"value\":{\"stringValue\":\"gateway\"}},{\"key\":\"http.response.status_code\",\"value\":{\"stringValue\":\"";
+const ATTR_UPSTREAM_STATUS_PREFIX: &[u8] = b"\",\"attributes\":[{\"key\":\"source\",\"value\":{\"stringValue\":\"upstream\"}},{\"key\":\"http.response.status_code\",\"value\":{\"stringValue\":\"";
+const ATTR_STATUS_SUFFIX: &[u8] = b"\"}}]}";
 
 const SEP_BYTES_IN_DELTA: &[u8] = b"]}},{\"name\":\"velda.bytes_in_total\",\"description\":\"Total request payload bytes received from downstream clients\",\"unit\":\"By\",\"sum\":{\"aggregationTemporality\":1,\"isMonotonic\":true,\"dataPoints\":[";
 const SEP_BYTES_IN_CUMULATIVE: &[u8] = b"]}},{\"name\":\"velda.bytes_in_total\",\"description\":\"Total request payload bytes received from downstream clients\",\"unit\":\"By\",\"sum\":{\"aggregationTemporality\":2,\"isMonotonic\":true,\"dataPoints\":[";
@@ -100,7 +86,6 @@ fn write_histogram_dp(
 pub struct OtlpJsonTemplate {
     temporality: OtlpTemporality,
     root_header: Vec<u8>,
-    status_tails: Vec<Vec<u8>>,
 }
 
 impl OtlpJsonTemplate {
@@ -115,29 +100,17 @@ impl OtlpJsonTemplate {
         root_header.extend_from_slice(service_name.as_bytes());
         root_header.extend_from_slice(b"\"}},{\"key\":\"telemetry.sdk.name\",\"value\":{\"stringValue\":\"velda-edge\"}},{\"key\":\"telemetry.sdk.language\",\"value\":{\"stringValue\":\"rust\"}}]},\"scopeMetrics\":[{\"scope\":{\"name\":\"velda-edge\",\"version\":\"");
         root_header.extend_from_slice(env!("CARGO_PKG_VERSION").as_bytes());
-        root_header.extend_from_slice(b"\"},\"metrics\":[{\"name\":\"velda.http.requests.total\",\"description\":\"Total HTTP requests served partitioned by response source and status class\",\"unit\":\"1\",\"sum\":{\"aggregationTemporality\":");
+        root_header.extend_from_slice(b"\"},\"metrics\":[{\"name\":\"velda_http_requests_total\",\"description\":\"Total HTTP requests served partitioned by response source and status code\",\"unit\":\"1\",\"sum\":{\"aggregationTemporality\":");
         root_header.extend_from_slice(agg.as_bytes());
         root_header.extend_from_slice(b",\"isMonotonic\":true,\"dataPoints\":[");
-
-        let mut status_tails = Vec::with_capacity(InternalStatus::COUNT);
-        for &status in &InternalStatus::ALL {
-            let mut tail = Vec::with_capacity(128);
-            tail.extend_from_slice(
-                b"\",\"attributes\":[{\"key\":\"internal_status\",\"value\":{\"stringValue\":\"",
-            );
-            tail.extend_from_slice(status.as_bytes());
-            tail.extend_from_slice(b"\"}}]}");
-            status_tails.push(tail);
-        }
 
         Self {
             temporality,
             root_header,
-            status_tails,
         }
     }
 
-    /// Formats a snapshot into `buf` using bit-scan filtering on `status_mask`.
+    /// Formats a snapshot into `buf` using sparse bit-scan filtering on exact HTTP status masks.
     pub fn format_into(&self, snapshot: &MetricsSnapshot, buf: &mut Vec<u8>) {
         buf.clear();
         buf.reserve(8 * 1024);
@@ -164,55 +137,32 @@ impl OtlpJsonTemplate {
 
         let gw = &snapshot.gateway;
 
-        // 1. velda.http.requests.total (8 source x status_class DPs)
+        // 1. velda_http_requests_total (sparse exact HTTP status bit-scan per ResponseSource)
         buf.extend_from_slice(&self.root_header);
-        let http_vals = [
-            gw.http_gateway_2xx,
-            gw.http_gateway_3xx,
-            gw.http_gateway_4xx,
-            gw.http_gateway_5xx,
-            gw.http_upstream_2xx,
-            gw.http_upstream_3xx,
-            gw.http_upstream_4xx,
-            gw.http_upstream_5xx,
-        ];
-        for (i, (&val, tail)) in http_vals
-            .iter()
-            .zip(HTTP_SOURCE_CLASS_TAILS.iter())
-            .enumerate()
-        {
-            if i == 0 {
-                buf.extend_from_slice(&prefix_first);
-            } else {
-                buf.extend_from_slice(&prefix_next);
-            }
-            fast_write_u64(buf, val);
-            buf.extend_from_slice(tail);
-        }
-
-        // 2. velda.requests.total (sparse active InternalStatus bit-scan)
-        buf.extend_from_slice(match self.temporality {
-            OtlpTemporality::Delta => SEP_REQUESTS_DELTA,
-            OtlpTemporality::Cumulative => SEP_REQUESTS_CUMULATIVE,
-        });
         let mut first = true;
-        let mut mask = gw.status_mask;
-        while mask != 0 {
-            let status_idx = mask.trailing_zeros() as usize;
-            mask &= mask - 1;
-            if let Some(tail) = self.status_tails.get(status_idx) {
+        for (source, attr_prefix) in [
+            (ResponseSource::Gateway, ATTR_GATEWAY_STATUS_PREFIX),
+            (ResponseSource::Upstream, ATTR_UPSTREAM_STATUS_PREFIX),
+        ] {
+            gw.for_each_status(source, |code, count| {
                 if first {
                     buf.extend_from_slice(&prefix_first);
                     first = false;
                 } else {
                     buf.extend_from_slice(&prefix_next);
                 }
-                fast_write_u64(buf, gw.status_counts[status_idx]);
-                buf.extend_from_slice(tail);
-            }
+                fast_write_u64(buf, count);
+                buf.extend_from_slice(attr_prefix);
+                if code > 0 {
+                    fast_write_u64(buf, code as u64);
+                } else {
+                    buf.extend_from_slice(b"other");
+                }
+                buf.extend_from_slice(ATTR_STATUS_SUFFIX);
+            });
         }
 
-        // 3..4. Bandwidth counters (bytes_in_total, bytes_out_total)
+        // 2..3. Bandwidth counters (bytes_in_total, bytes_out_total)
         let (rx_sep, tx_sep, req_d_sep, gw_d_sep, up_d_sep, rej_sep, cache_sep, rel_sep, rel_err_sep) =
             match self.temporality {
                 OtlpTemporality::Delta => (
@@ -332,7 +282,6 @@ mod tests {
         store.record_request_on_core(
             0,
             &RequestMetricsSample {
-                internal_status: InternalStatus::Completed,
                 http_status: 200,
                 source: ResponseSource::Upstream,
                 bytes_in: 42,
@@ -345,7 +294,6 @@ mod tests {
         store.record_request_on_core(
             1,
             &RequestMetricsSample {
-                internal_status: InternalStatus::RateLimited,
                 http_status: 429,
                 source: ResponseSource::Gateway,
                 bytes_in: 10,
@@ -374,33 +322,36 @@ mod tests {
             serde_json::from_str(&json_str)
                 .expect("OTLP JSON metrics must deserialize into official opentelemetry-proto schema");
         let off_metrics = &official.resource_metrics[0].scope_metrics[0].metrics;
-        assert_eq!(off_metrics.len(), 13);
-        assert_eq!(off_metrics[0].name, "velda.http.requests.total");
-        assert_eq!(off_metrics[1].name, "velda.requests.total");
-        assert_eq!(off_metrics[2].name, "velda.bytes_in_total");
-        assert_eq!(off_metrics[3].name, "velda.bytes_out_total");
-        assert_eq!(off_metrics[4].name, "velda.request_duration_seconds");
-        assert_eq!(off_metrics[5].name, "velda.gateway_duration_seconds");
-        assert_eq!(off_metrics[6].name, "velda.upstream_duration_seconds");
-        assert_eq!(off_metrics[7].name, "velda.requests_in_flight");
-        assert_eq!(off_metrics[8].name, "velda.ingress_rejected_total");
-        assert_eq!(off_metrics[9].name, "velda.cache_hits_total");
-        assert_eq!(off_metrics[10].name, "velda.config_reloads_total");
-        assert_eq!(off_metrics[11].name, "velda.config_reload_errors_total");
-        assert_eq!(off_metrics[12].name, "velda.active_generation");
+        assert_eq!(off_metrics.len(), 12);
+        assert_eq!(off_metrics[0].name, "velda_http_requests_total");
+        assert_eq!(off_metrics[1].name, "velda.bytes_in_total");
+        assert_eq!(off_metrics[2].name, "velda.bytes_out_total");
+        assert_eq!(off_metrics[3].name, "velda.request_duration_seconds");
+        assert_eq!(off_metrics[4].name, "velda.gateway_duration_seconds");
+        assert_eq!(off_metrics[5].name, "velda.upstream_duration_seconds");
+        assert_eq!(off_metrics[6].name, "velda.requests_in_flight");
+        assert_eq!(off_metrics[7].name, "velda.ingress_rejected_total");
+        assert_eq!(off_metrics[8].name, "velda.cache_hits_total");
+        assert_eq!(off_metrics[9].name, "velda.config_reloads_total");
+        assert_eq!(off_metrics[10].name, "velda.config_reload_errors_total");
+        assert_eq!(off_metrics[11].name, "velda.active_generation");
 
         if let Some(opentelemetry_proto::tonic::metrics::v1::metric::Data::Sum(sum)) =
-            &off_metrics[1].data
+            &off_metrics[0].data
         {
             assert_eq!(sum.aggregation_temporality, 1);
             assert_eq!(sum.data_points.len(), 2);
-            assert_eq!(sum.data_points[0].attributes[0].key, "internal_status");
+            assert_eq!(sum.data_points[0].attributes[0].key, "source");
+            assert_eq!(
+                sum.data_points[0].attributes[1].key,
+                "http.response.status_code"
+            );
         } else {
             panic!("Expected Sum metric");
         }
 
         if let Some(opentelemetry_proto::tonic::metrics::v1::metric::Data::Histogram(hist)) =
-            &off_metrics[6].data
+            &off_metrics[5].data
         {
             assert_eq!(hist.data_points[0].count, 1);
             assert_eq!(hist.data_points[0].bucket_counts, vec![1, 0, 0, 0, 0, 0, 0]);

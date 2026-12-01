@@ -5,7 +5,8 @@
 //! header counts, and cumulative header bytes.
 
 use crate::config::PluginConfig;
-use aurora_engine::{Action, InternalStatus, L7Request};
+use aurora_engine::{Action, L7Request, LocalResponse};
+use http::StatusCode;
 
 use crate::capability::{AccessLevel, PluginCapability, SupportedProtocols};
 use crate::error::PluginError;
@@ -94,14 +95,20 @@ impl PreRoutePlugin for ResourceLimitPlugin {
             + req.uri.authority().map_or(0, |a| a.as_str().len());
 
         if uri_len > self.limits.max_uri_length {
-            return Action::Status(InternalStatus::UriTooLong);
+            return Action::Respond(LocalResponse::json_error(
+                StatusCode::URI_TOO_LONG,
+                br#"{"error":"uri_too_long"}"#,
+            ));
         }
 
         // 2. Inspect Header Count
         // Prevents header bombing and guarantees bounded execution time in subsequent loop
         let header_count = req.headers.len();
         if header_count > self.limits.max_headers_count {
-            return Action::Status(InternalStatus::HeaderFieldsTooLarge);
+            return Action::Respond(LocalResponse::json_error(
+                StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
+                br#"{"error":"header_fields_too_large"}"#,
+            ));
         }
 
         // 3. Branch-Minimized Single-Pass Inspection of Headers:
@@ -137,7 +144,10 @@ impl PreRoutePlugin for ResourceLimitPlugin {
         if (max_single_header_seen > self.limits.max_single_header_bytes)
             | (total_header_bytes > self.limits.max_header_bytes)
         {
-            return Action::Status(InternalStatus::HeaderFieldsTooLarge);
+            return Action::Respond(LocalResponse::json_error(
+                StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
+                br#"{"error":"header_fields_too_large"}"#,
+            ));
         }
 
         Action::Continue
@@ -174,6 +184,29 @@ mod tests {
         )
     }
 
+    fn assert_uri_too_long(action: Action) {
+        match action {
+            Action::Respond(resp) => {
+                assert_eq!(resp.status, StatusCode::URI_TOO_LONG);
+                assert_eq!(resp.body.as_slice(), br#"{"error":"uri_too_long"}"#);
+            }
+            other => panic!("Expected Action::Respond(414 uri_too_long), got {other:?}"),
+        }
+    }
+
+    fn assert_header_fields_too_large(action: Action) {
+        match action {
+            Action::Respond(resp) => {
+                assert_eq!(resp.status, StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE);
+                assert_eq!(
+                    resp.body.as_slice(),
+                    br#"{"error":"header_fields_too_large"}"#
+                );
+            }
+            other => panic!("Expected Action::Respond(431 header_fields_too_large), got {other:?}"),
+        }
+    }
+
     #[test]
     fn test_normal_request_within_limits_passes() {
         let plugin = ResourceLimitPlugin::new("resource_limit", ResourceLimits::default());
@@ -201,7 +234,7 @@ mod tests {
             HeaderView::empty(),
         );
         let action = plugin.on_request(&mut req);
-        assert!(matches!(action, Action::Status(InternalStatus::UriTooLong)));
+        assert_uri_too_long(action);
     }
 
     #[test]
@@ -218,7 +251,7 @@ mod tests {
             HeaderView::empty(),
         );
         let action = plugin.on_request(&mut req);
-        assert!(matches!(action, Action::Status(InternalStatus::UriTooLong)));
+        assert_uri_too_long(action);
     }
 
     #[test]
@@ -236,10 +269,7 @@ mod tests {
 
         let mut req = build_test_request("/api/test", headers);
         let action = plugin.on_request(&mut req);
-        assert!(matches!(
-            action,
-            Action::Status(InternalStatus::HeaderFieldsTooLarge)
-        ));
+        assert_header_fields_too_large(action);
     }
 
     #[test]
@@ -258,10 +288,7 @@ mod tests {
 
         let mut req = build_test_request("/api/test", headers);
         let action = plugin.on_request(&mut req);
-        assert!(matches!(
-            action,
-            Action::Status(InternalStatus::HeaderFieldsTooLarge)
-        ));
+        assert_header_fields_too_large(action);
     }
 
     #[test]
@@ -278,10 +305,7 @@ mod tests {
 
         let mut req = build_test_request("/api/test", headers);
         let action = plugin.on_request(&mut req);
-        assert!(matches!(
-            action,
-            Action::Status(InternalStatus::HeaderFieldsTooLarge)
-        ));
+        assert_header_fields_too_large(action);
     }
 
     #[test]
@@ -300,10 +324,7 @@ mod tests {
 
         let mut req = build_test_request("/api/test", headers);
         let action = plugin.on_request(&mut req);
-        assert!(matches!(
-            action,
-            Action::Status(InternalStatus::HeaderFieldsTooLarge)
-        ));
+        assert_header_fields_too_large(action);
     }
 
     #[test]
@@ -323,10 +344,7 @@ mod tests {
 
         let mut req = build_test_request("/api/test", headers);
         let action = plugin.on_request(&mut req);
-        assert!(matches!(
-            action,
-            Action::Status(InternalStatus::HeaderFieldsTooLarge)
-        ));
+        assert_header_fields_too_large(action);
     }
 
     #[test]

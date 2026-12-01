@@ -6,11 +6,11 @@
 //! ├─────────────────────────────────────────────────────────────────────────────────────────┤
 //! │  L7Request                                                                              │
 //! │    ├── 1. Single-pass feature extract + fused SoA scan -> risk score (0..=100)          │
-//! │    ├── 2. If `block_score` reached (enforce) -> Action::Status(Forbidden)               │
+//! │    ├── 2. If `block_score` reached (enforce) -> Action::Respond(403 bot_blocked)        │
 //! │    ├── 3. If `escalation` enabled:                                                      │
 //! │    │       ├── Clean + L1 448-bit Bitfilter == 0 -> Action::Continue (1 cache line, 0 L2)│
 //! │    │       └── Suspicious or L1 == 1 -> L2 exact (client_ip, ja4) strike (0..=15)       │
-//! │    │             ├── strike >= strike_block_threshold -> Action::Status(Forbidden)      │
+//! │    │             ├── strike >= strike_block_threshold -> Action::Respond(403 bot_blocked)│
 //! │    │             └── else -> Action::Delay((base << strike.min(4)).min(max_delay_ms))   │
 //! │    └── 4. Else -> Action::Delay(linear score delay) or Action::Continue                 │
 //! └─────────────────────────────────────────────────────────────────────────────────────────┘
@@ -19,10 +19,10 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use http::Version;
+use http::{StatusCode, Version};
 use aurora_engine::bitfield::*;
 use aurora_engine::lut::{HttpMethod, classify_user_agent};
-use aurora_engine::{Action, InternalStatus, L7Request};
+use aurora_engine::{Action, L7Request, LocalResponse};
 
 use crate::capability::{AccessLevel, PluginCapability, SupportedProtocols};
 use crate::config::PluginConfig;
@@ -227,7 +227,10 @@ impl BotDetectionPlugin {
         if let Some(block) = self.block_score
             && score >= block
         {
-            return Action::Status(InternalStatus::BotBlocked);
+            return Action::Respond(LocalResponse::json_error(
+                StatusCode::FORBIDDEN,
+                br#"{"error":"bot_blocked"}"#,
+            ));
         }
 
         let suspicious = self.delay_score.is_some_and(|ds| score >= ds);
@@ -246,7 +249,10 @@ impl BotDetectionPlugin {
             if let Some(sb) = self.strike_block_threshold
                 && strike >= sb
             {
-                return Action::Status(InternalStatus::BotBlocked);
+                return Action::Respond(LocalResponse::json_error(
+                    StatusCode::FORBIDDEN,
+                    br#"{"error":"bot_blocked"}"#,
+                ));
             }
             let effective_ms = if suspicious {
                 base_delay
@@ -533,10 +539,13 @@ mod tests {
             plugin.evaluate_at_tick(&bot_req, 1008),
             Action::Delay { duration, .. } if duration == Duration::from_millis(800)
         ));
-        assert!(matches!(
-            plugin.evaluate_at_tick(&bot_req, 1009),
-            Action::Status(InternalStatus::BotBlocked)
-        ));
+        match plugin.evaluate_at_tick(&bot_req, 1009) {
+            Action::Respond(resp) => {
+                assert_eq!(resp.status, StatusCode::FORBIDDEN);
+                assert_eq!(resp.body.as_slice(), br#"{"error":"bot_blocked"}"#);
+            }
+            other => panic!("Expected Action::Respond(403 bot_blocked), got {other:?}"),
+        }
         // After window expires (tick 1400 >> +300 ticks = 30s), strikes decay away -> fresh strike 0 (100ms).
         assert!(matches!(
             plugin.evaluate_at_tick(&bot_req, 1400),

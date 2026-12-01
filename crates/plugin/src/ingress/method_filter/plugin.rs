@@ -25,7 +25,8 @@
 //! ```
 
 use aurora_engine::lut::HttpMethod;
-use aurora_engine::{Action, InternalStatus, L7Request};
+use aurora_engine::{Action, L7Request, LocalResponse};
+use http::StatusCode;
 
 use super::config::MethodFilterConfig;
 use crate::capability::{AccessLevel, PluginCapability, SupportedProtocols};
@@ -141,7 +142,10 @@ impl PreRoutePlugin for MethodFilterPlugin {
             }
         }
 
-        Action::Status(InternalStatus::MethodNotAllowed)
+        Action::Respond(LocalResponse::json_error(
+            StatusCode::METHOD_NOT_ALLOWED,
+            br#"{"error":"method_not_allowed"}"#,
+        ))
     }
 
     fn capability(&self) -> PluginCapability {
@@ -170,6 +174,16 @@ mod tests {
         )
     }
 
+    fn assert_method_not_allowed(action: Action) {
+        match action {
+            Action::Respond(resp) => {
+                assert_eq!(resp.status, StatusCode::METHOD_NOT_ALLOWED);
+                assert_eq!(resp.body.as_slice(), br#"{"error":"method_not_allowed"}"#);
+            }
+            other => panic!("Expected Action::Respond(405 method_not_allowed), got {other:?}"),
+        }
+    }
+
     #[test]
     fn test_allows_configured_standard_methods_and_blocks_others() {
         let plugin = MethodFilterPlugin::try_new(
@@ -191,28 +205,16 @@ mod tests {
             Action::Continue
         ));
 
-        assert!(matches!(
-            plugin.on_request(&mut make_req(Method::DELETE)),
-            Action::Status(InternalStatus::MethodNotAllowed)
-        ));
-        assert!(matches!(
-            plugin.on_request(&mut make_req(Method::TRACE)),
-            Action::Status(InternalStatus::MethodNotAllowed)
-        ));
-        assert!(matches!(
-            plugin.on_request(&mut make_req(Method::CONNECT)),
-            Action::Status(InternalStatus::MethodNotAllowed)
-        ));
+        assert_method_not_allowed(plugin.on_request(&mut make_req(Method::DELETE)));
+        assert_method_not_allowed(plugin.on_request(&mut make_req(Method::TRACE)));
+        assert_method_not_allowed(plugin.on_request(&mut make_req(Method::CONNECT)));
     }
 
     #[test]
     fn test_blocks_unknown_custom_verbs_when_only_standard_methods_configured() {
         let plugin = MethodFilterPlugin::try_new("method_filter", vec!["GET".to_string()]).unwrap();
         let propfind = Method::from_bytes(b"PROPFIND").unwrap();
-        assert!(matches!(
-            plugin.on_request(&mut make_req(propfind)),
-            Action::Status(InternalStatus::MethodNotAllowed)
-        ));
+        assert_method_not_allowed(plugin.on_request(&mut make_req(propfind)));
     }
 
     #[test]
@@ -229,10 +231,7 @@ mod tests {
             plugin.on_request(&mut make_req(propfind)),
             Action::Continue
         ));
-        assert!(matches!(
-            plugin.on_request(&mut make_req(mkcol)),
-            Action::Status(InternalStatus::MethodNotAllowed)
-        ));
+        assert_method_not_allowed(plugin.on_request(&mut make_req(mkcol)));
     }
 
     #[test]
@@ -249,9 +248,6 @@ mod tests {
             plugin.on_request(&mut make_req(Method::HEAD)),
             Action::Continue
         ));
-        assert!(matches!(
-            plugin.on_request(&mut make_req(Method::POST)),
-            Action::Status(InternalStatus::MethodNotAllowed)
-        ));
+        assert_method_not_allowed(plugin.on_request(&mut make_req(Method::POST)));
     }
 }

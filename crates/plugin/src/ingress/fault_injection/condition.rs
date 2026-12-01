@@ -5,11 +5,12 @@
 //!     ├─► client_ip    ──► req.state.client_ip (fallback: X-Real-IP / right-most X-Forwarded-For)
 //!     │                     └─► IpRangeMatcher::contains (1 range: 2 cmp; N ranges: O(log N))
 //!     ├─► header_match ──► pre-hashed HeaderKey lookup (zero runtime hashing)
-//!     └─► overrides    ──► x-fault-delay-ms (clamped) & x-fault-abort-status (InternalStatus)
+//!     └─► overrides    ──► x-fault-delay-ms (clamped) & x-fault-abort-status (400..=599)
 //! ```
 
+use http::StatusCode;
 use http::header::HeaderName;
-use aurora_engine::{HeaderKey, InternalStatus, L7Request};
+use aurora_engine::{HeaderKey, L7Request};
 
 const KEY_X_REAL_IP: HeaderKey = HeaderKey::from_static("x-real-ip");
 const KEY_X_FORWARDED_FOR: HeaderKey = HeaderKey::from_static("x-forwarded-for");
@@ -253,7 +254,7 @@ impl FaultCondition {
     ///
     /// Returns `(override_delay_ms, override_abort_status)`.
     #[inline]
-    pub fn extract_overrides(&self, req: &L7Request<'_>) -> (Option<u64>, Option<InternalStatus>) {
+    pub fn extract_overrides(&self, req: &L7Request<'_>) -> (Option<u64>, Option<StatusCode>) {
         if !self.allow_header_override {
             return (None, None);
         }
@@ -270,8 +271,9 @@ impl FaultCondition {
             .headers
             .get_prehashed(&KEY_FAULT_ABORT_STATUS)
             .and_then(|v| std::str::from_utf8(v).ok())
-            .and_then(|s| InternalStatus::from_name(s.trim()))
-            .filter(|s| s.is_aborted());
+            .and_then(|s| s.trim().parse::<u16>().ok())
+            .filter(|&code| (400..=599).contains(&code))
+            .and_then(|code| StatusCode::from_u16(code).ok());
 
         (delay_override, abort_override)
     }
@@ -338,7 +340,7 @@ mod tests {
         headers.insert(HeaderName::from_static("x-fault-delay-ms"), b"9999");
         headers.insert(
             HeaderName::from_static("x-fault-abort-status"),
-            b"upstream_timeout",
+            b"504",
         );
         let req = L7Request::new(
             Method::GET,
@@ -349,14 +351,14 @@ mod tests {
         );
         assert_eq!(
             cond.extract_overrides(&req),
-            (Some(1500), Some(InternalStatus::UpstreamTimeout))
+            (Some(1500), Some(StatusCode::GATEWAY_TIMEOUT))
         );
 
-        // Non-abort status ("completed") and unknown names must be ignored
+        // Non-error status ("200") and out-of-range/non-numeric names must be ignored
         let mut bad_headers = HeaderView::empty();
         bad_headers.insert(
             HeaderName::from_static("x-fault-abort-status"),
-            b"completed",
+            b"200",
         );
         let bad_req = L7Request::new(
             Method::GET,

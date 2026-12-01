@@ -1,4 +1,4 @@
-//! Canonical Gateway Metrics Sample & Source Dimensions (`aurora_observability::metrics::types`).
+//! Canonical Gateway Metrics Sample, Exact HTTP Status LUT & Source Dimensions (`aurora_observability::metrics::types`).
 //!
 //! ```text
 //!   NGINX / FFI Phase 3 Log
@@ -7,14 +7,49 @@
 //!                                                |
 //!                                                v
 //!                                     RequestMetricsSample
-//!                                       |-- internal_status: InternalStatus (1 B)
-//!                                       |-- http_status:     u16
-//!                                       |-- source:          ResponseSource (1 B)
-//!                                       |-- bytes_in/out:    u64
-//!                                       '-- 3-layer ns:      request / gateway / upstream
+//!                                       |-- http_status:  u16 (100..=599 -> 0..500, else 500 "other")
+//!                                       |-- source:       ResponseSource (1 B)
+//!                                       |-- bytes_in/out: u64
+//!                                       '-- 3-layer ns:   request / gateway / upstream
 //! ```
 
-pub use aurora_engine::lut::InternalStatus;
+/// Minimum valid HTTP status code tracked individually in per-code counters.
+pub const HTTP_STATUS_MIN: u16 = 100;
+
+/// Maximum valid HTTP status code tracked individually in per-code counters.
+pub const HTTP_STATUS_MAX: u16 = 599;
+
+/// Catch-all slot index (`500`) for out-of-range HTTP status codes (`< 100` or `>= 600`).
+pub const HTTP_STATUS_OTHER_IDX: usize = 500;
+
+/// Total HTTP status counter slots per response source (`100..=599` + `other`).
+pub const HTTP_STATUS_SLOTS: usize = 501;
+
+/// Cacheline-padded array length (`8 * 64 = 512` slots = `4096 B`) matching `STATUS_MASK_WORDS`.
+pub const HTTP_STATUS_ARRAY_LEN: usize = STATUS_MASK_WORDS * 64;
+
+/// Number of `u64` bitmask words per response source (`8 * 64 = 512 >= 501` bits = 64 B cache line).
+pub const STATUS_MASK_WORDS: usize = 8;
+
+/// Maps an HTTP status code to its contiguous dense slot index (`0..=500`) in O(1) without branches.
+#[inline(always)]
+pub const fn http_status_to_slot(code: u16) -> usize {
+    if code >= HTTP_STATUS_MIN && code <= HTTP_STATUS_MAX {
+        (code - HTTP_STATUS_MIN) as usize
+    } else {
+        HTTP_STATUS_OTHER_IDX
+    }
+}
+
+/// Maps a dense slot index (`0..=500`) back to its HTTP status code (`0` denotes `"other"`).
+#[inline(always)]
+pub const fn slot_to_http_status(idx: usize) -> u16 {
+    if idx < HTTP_STATUS_OTHER_IDX {
+        (idx as u16) + HTTP_STATUS_MIN
+    } else {
+        0
+    }
+}
 
 /// Origin that produced the final HTTP response observed in Phase 3 log.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -40,8 +75,6 @@ impl ResponseSource {
 /// Point-in-time request metrics sample recorded once per completed HTTP request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RequestMetricsSample {
-    /// Canonical internal gateway outcome (`aurora_engine::lut::InternalStatus`).
-    pub internal_status: InternalStatus,
     /// Final HTTP status code sent to the downstream client.
     pub http_status: u16,
     /// Whether the final response was produced by an upstream peer or locally by the gateway.

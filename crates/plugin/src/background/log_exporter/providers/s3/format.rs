@@ -5,7 +5,7 @@ use std::io::Write;
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use aurora_engine::lut::decimal::{fast_write_u16_ptr, fast_write_u64_ptr};
-use aurora_engine::lut::ip::{fast_write_ip_ptr, fast_write_ipv4_ptr};
+use aurora_engine::lut::ip::fast_write_ip_ptr;
 use aurora_observability::{TelemetryBatch, TelemetryRecord};
 
 use crate::background::log_exporter::config::S3Compression;
@@ -16,20 +16,17 @@ const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
 const JSON_PREFIX: &[u8] = b"{\"timestamp\":";
 const JSON_REQ_ID: &[u8] = b",\"request_id\":";
 const JSON_DURATION: &[u8] = b",\"duration_ns\":";
+const JSON_GW_DURATION: &[u8] = b",\"gateway_duration_ns\":";
+const JSON_UP_DURATION: &[u8] = b",\"upstream_duration_ns\":";
 const JSON_PEER_IP: &[u8] = b",\"peer_ip\":\"";
-const JSON_UPSTREAM_IP: &[u8] = b"\",\"upstream_ip\":\"";
-const JSON_NONE: &[u8] = b"none";
-const JSON_UPSTREAM_PORT: &[u8] = b"\",\"upstream_port\":";
-const JSON_ROUTE_ID: &[u8] = b",\"route_id\":";
-const JSON_PIPE: &[u8] = b",\"pipe\":\"";
+const JSON_ROUTE_ID: &[u8] = b"\",\"route_id\":";
+const JSON_HTTP_STATUS: &[u8] = b",\"http_status\":";
+const JSON_SOURCE: &[u8] = b",\"source\":\"";
 const JSON_METHOD: &[u8] = b"\",\"method\":\"";
 const JSON_URL: &[u8] = b"\",\"url\":\"";
 const JSON_BYTES_RX: &[u8] = b"\",\"bytes_rx\":";
 const JSON_BYTES_TX: &[u8] = b",\"bytes_tx\":";
-const JSON_INTERNAL_STATUS: &[u8] = b",\"internal_status\":\"";
-const JSON_UA_FAMILY: &[u8] = b"\",\"user_agent_family\":\"";
-const JSON_UA_OS: &[u8] = b"\",\"user_agent_os\":\"";
-const JSON_SUFFIX: &[u8] = b"\"}\n";
+const JSON_SUFFIX: &[u8] = b"}\n";
 
 #[inline]
 unsafe fn write_json_escaped_ptr(ptr: *mut u8, s: &[u8]) -> usize {
@@ -98,40 +95,43 @@ pub fn format_ndjson(batches: &[TelemetryBatch], out: &mut Vec<u8>) -> usize {
                 ptr = ptr.add(JSON_DURATION.len());
                 ptr = ptr.add(fast_write_u64_ptr(ptr, rec.duration_ns));
 
+                core::ptr::copy_nonoverlapping(
+                    JSON_GW_DURATION.as_ptr(),
+                    ptr,
+                    JSON_GW_DURATION.len(),
+                );
+                ptr = ptr.add(JSON_GW_DURATION.len());
+                ptr = ptr.add(fast_write_u64_ptr(ptr, rec.gateway_duration_ns));
+
+                core::ptr::copy_nonoverlapping(
+                    JSON_UP_DURATION.as_ptr(),
+                    ptr,
+                    JSON_UP_DURATION.len(),
+                );
+                ptr = ptr.add(JSON_UP_DURATION.len());
+                ptr = ptr.add(fast_write_u64_ptr(ptr, rec.upstream_duration_ns));
+
                 core::ptr::copy_nonoverlapping(JSON_PEER_IP.as_ptr(), ptr, JSON_PEER_IP.len());
                 ptr = ptr.add(JSON_PEER_IP.len());
                 ptr = ptr.add(fast_write_ip_ptr(ptr, rec.peer_ip));
-
-                core::ptr::copy_nonoverlapping(
-                    JSON_UPSTREAM_IP.as_ptr(),
-                    ptr,
-                    JSON_UPSTREAM_IP.len(),
-                );
-                ptr = ptr.add(JSON_UPSTREAM_IP.len());
-                if rec.upstream_ip != 0 {
-                    ptr = ptr.add(fast_write_ipv4_ptr(ptr, rec.upstream_ip));
-                } else {
-                    core::ptr::copy_nonoverlapping(JSON_NONE.as_ptr(), ptr, JSON_NONE.len());
-                    ptr = ptr.add(JSON_NONE.len());
-                }
-
-                core::ptr::copy_nonoverlapping(
-                    JSON_UPSTREAM_PORT.as_ptr(),
-                    ptr,
-                    JSON_UPSTREAM_PORT.len(),
-                );
-                ptr = ptr.add(JSON_UPSTREAM_PORT.len());
-                ptr = ptr.add(fast_write_u16_ptr(ptr, rec.upstream_port));
 
                 core::ptr::copy_nonoverlapping(JSON_ROUTE_ID.as_ptr(), ptr, JSON_ROUTE_ID.len());
                 ptr = ptr.add(JSON_ROUTE_ID.len());
                 ptr = ptr.add(fast_write_u16_ptr(ptr, rec.route_id));
 
-                core::ptr::copy_nonoverlapping(JSON_PIPE.as_ptr(), ptr, JSON_PIPE.len());
-                ptr = ptr.add(JSON_PIPE.len());
-                let pipe = rec.pipe.as_bytes();
-                core::ptr::copy_nonoverlapping(pipe.as_ptr(), ptr, pipe.len());
-                ptr = ptr.add(pipe.len());
+                core::ptr::copy_nonoverlapping(
+                    JSON_HTTP_STATUS.as_ptr(),
+                    ptr,
+                    JSON_HTTP_STATUS.len(),
+                );
+                ptr = ptr.add(JSON_HTTP_STATUS.len());
+                ptr = ptr.add(fast_write_u16_ptr(ptr, rec.http_status));
+
+                core::ptr::copy_nonoverlapping(JSON_SOURCE.as_ptr(), ptr, JSON_SOURCE.len());
+                ptr = ptr.add(JSON_SOURCE.len());
+                let src = rec.response_source.as_str().as_bytes();
+                core::ptr::copy_nonoverlapping(src.as_ptr(), ptr, src.len());
+                ptr = ptr.add(src.len());
 
                 core::ptr::copy_nonoverlapping(JSON_METHOD.as_ptr(), ptr, JSON_METHOD.len());
                 ptr = ptr.add(JSON_METHOD.len());
@@ -150,28 +150,6 @@ pub fn format_ndjson(batches: &[TelemetryBatch], out: &mut Vec<u8>) -> usize {
                 core::ptr::copy_nonoverlapping(JSON_BYTES_TX.as_ptr(), ptr, JSON_BYTES_TX.len());
                 ptr = ptr.add(JSON_BYTES_TX.len());
                 ptr = ptr.add(fast_write_u64_ptr(ptr, rec.bytes_tx as u64));
-
-                core::ptr::copy_nonoverlapping(
-                    JSON_INTERNAL_STATUS.as_ptr(),
-                    ptr,
-                    JSON_INTERNAL_STATUS.len(),
-                );
-                ptr = ptr.add(JSON_INTERNAL_STATUS.len());
-                let comp = rec.internal_status.as_bytes();
-                core::ptr::copy_nonoverlapping(comp.as_ptr(), ptr, comp.len());
-                ptr = ptr.add(comp.len());
-
-                core::ptr::copy_nonoverlapping(JSON_UA_FAMILY.as_ptr(), ptr, JSON_UA_FAMILY.len());
-                ptr = ptr.add(JSON_UA_FAMILY.len());
-                let fam = rec.ua_family.as_bytes();
-                core::ptr::copy_nonoverlapping(fam.as_ptr(), ptr, fam.len());
-                ptr = ptr.add(fam.len());
-
-                core::ptr::copy_nonoverlapping(JSON_UA_OS.as_ptr(), ptr, JSON_UA_OS.len());
-                ptr = ptr.add(JSON_UA_OS.len());
-                let os = rec.ua_os.as_bytes();
-                core::ptr::copy_nonoverlapping(os.as_ptr(), ptr, os.len());
-                ptr = ptr.add(os.len());
 
                 core::ptr::copy_nonoverlapping(JSON_SUFFIX.as_ptr(), ptr, JSON_SUFFIX.len());
                 ptr = ptr.add(JSON_SUFFIX.len());
@@ -205,5 +183,46 @@ pub fn compress_object<'a>(
             Ok((buf.as_slice(), "jsonl.gz"))
         }
         S3Compression::None => Ok((raw, "jsonl")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use aurora_engine::HttpMethod;
+    use aurora_observability::ResponseSource;
+
+    #[test]
+    fn test_s3_ndjson_formatting() {
+        let mut rec = TelemetryRecord::zeroed();
+        rec.ingress_time_nanos = 1_732_011_000_123_456_789;
+        rec.request_id = 42;
+        rec.duration_ns = 12_500;
+        rec.gateway_duration_ns = 2_500;
+        rec.upstream_duration_ns = 10_000;
+        rec.peer_ip = 0x0000_0000_0000_0000_0000_FFFF_C0A8_010A;
+        rec.route_id = 7;
+        rec.http_status = 200;
+        rec.response_source = ResponseSource::Upstream;
+        rec.method = HttpMethod::Get;
+        rec.bytes_rx = 64;
+        rec.bytes_tx = 256;
+        rec.set_url("/v1/items?a=\"1\"");
+
+        let batch = TelemetryBatch::from_arc(Arc::new([rec]));
+        let mut out = Vec::new();
+        let count = format_ndjson(&[batch], &mut out);
+        assert_eq!(count, 1);
+
+        let doc: serde_json::Value =
+            serde_json::from_str(std::str::from_utf8(&out).unwrap().trim_end()).unwrap();
+        assert_eq!(doc["request_id"], 42);
+        assert_eq!(doc["http_status"], 200);
+        assert_eq!(doc["source"], "upstream");
+        assert_eq!(doc["gateway_duration_ns"], 2_500);
+        assert_eq!(doc["upstream_duration_ns"], 10_000);
+        assert_eq!(doc["peer_ip"], "192.168.1.10");
+        assert_eq!(doc["url"], "/v1/items?a=\"1\"");
     }
 }

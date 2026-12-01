@@ -11,15 +11,13 @@
 //!
 //! # Strict Declarative Contract
 //! - **L7 Application Protocols Only**: Compatible with HTTP/1.1, HTTP/2, HTTP/3, and gRPC (rejected on Raw L4).
-//! - **Protocol-Blind Status**: `abort.internal_status` uses canonical [`aurora_engine::InternalStatus`]
-//!   identifiers (e.g. `"service_unavailable"`, `"upstream_timeout"`, `"rate_limited"`).
+//! - **HTTP Error Status**: `abort.http_status` uses an HTTP 4xx/5xx status code (`400..=599`, e.g. `503`, `504`, `429`).
 //! - **Bounded Delay**: Fixed latency delay is constrained to `1..=60_000` ms when enabled.
 //! - **Scoped Dynamic Overrides**: `scope.allow_header_override` requires `client_ips` or `header_match`.
 
 use std::net::IpAddr;
 
 use serde::{Deserialize, Serialize};
-use aurora_engine::InternalStatus;
 
 use crate::error::PluginError;
 
@@ -48,8 +46,8 @@ pub struct FaultInjectionDelayConfig {
 pub struct FaultInjectionAbortConfig {
     /// Whether synthetic abort injection is active.
     pub enabled: bool,
-    /// Canonical `InternalStatus` snake_case identifier returned on abort (e.g. `"service_unavailable"`).
-    pub internal_status: String,
+    /// HTTP error status code returned on abort (`400..=599`, e.g. `503`).
+    pub http_status: u16,
     /// Probability percentage of applying abort (0 to 100).
     pub percentage: u32,
 }
@@ -240,23 +238,15 @@ pub fn validate_fault_injection_config(
         )));
     }
 
-    let trimmed_status = cfg.abort.internal_status.trim();
-    if cfg.abort.enabled || !trimmed_status.is_empty() {
-        let parsed = InternalStatus::from_name(trimmed_status).ok_or_else(|| {
-            PluginError::Config(format!(
-                "Plugin '{plugin_id}': abort.internal_status '{}' is not a valid InternalStatus",
-                cfg.abort.internal_status
-            ))
-        })?;
-        if !parsed.is_aborted() {
+    if cfg.abort.enabled || cfg.abort.http_status != 0 {
+        if !(400..=599).contains(&cfg.abort.http_status) {
             return Err(PluginError::Config(format!(
-                "Plugin '{plugin_id}': abort.internal_status '{}' is not an aborted fault status",
-                cfg.abort.internal_status
+                "Plugin '{plugin_id}': abort.http_status ({}) must be between 400 and 599",
+                cfg.abort.http_status
             )));
         }
-        cfg.abort.internal_status = parsed.as_str().to_string();
     } else if cfg.scope.allow_header_override {
-        cfg.abort.internal_status = InternalStatus::ServiceUnavailable.as_str().to_string();
+        cfg.abort.http_status = 503;
     }
 
     if cfg.abort.enabled && cfg.abort.percentage == 0 && !cfg.scope.allow_header_override {
@@ -283,13 +273,13 @@ mod tests {
             },
             "abort": {
                 "enabled": true,
-                "internal_status": "service_unavailable",
+                "http_status": 503,
                 "percentage": 2
             }
         });
         let cfg = validate_fault_injection_config("fault_1", &val).unwrap();
         assert_eq!(cfg.scope.max_override_delay_ms, 5000);
-        assert_eq!(cfg.abort.internal_status, "service_unavailable");
+        assert_eq!(cfg.abort.http_status, 503);
     }
 
     #[test]
@@ -311,7 +301,7 @@ mod tests {
             },
             "abort": {
                 "enabled": false,
-                "internal_status": "upstream_timeout",
+                "http_status": 504,
                 "percentage": 0
             }
         });
@@ -334,7 +324,7 @@ mod tests {
             },
             "abort": {
                 "enabled": false,
-                "internal_status": "service_unavailable",
+                "http_status": 503,
                 "percentage": 0
             }
         });
@@ -347,27 +337,27 @@ mod tests {
     }
 
     #[test]
-    fn test_invalid_or_completed_internal_status_rejected() {
-        let completed = json!({
+    fn test_out_of_range_http_status_rejected() {
+        let ok_status = json!({
             "delay": { "enabled": false, "fixed_delay_ms": 0, "percentage": 0 },
-            "abort": { "enabled": true, "internal_status": "completed", "percentage": 10 }
+            "abort": { "enabled": true, "http_status": 200, "percentage": 10 }
         });
         assert!(
-            validate_fault_injection_config("fault_completed", &completed)
+            validate_fault_injection_config("fault_200", &ok_status)
                 .unwrap_err()
                 .to_string()
-                .contains("not an aborted fault status")
+                .contains("must be between 400 and 599")
         );
 
-        let unknown = json!({
+        let too_high = json!({
             "delay": { "enabled": false, "fixed_delay_ms": 0, "percentage": 0 },
-            "abort": { "enabled": true, "internal_status": "unknown_status", "percentage": 10 }
+            "abort": { "enabled": true, "http_status": 600, "percentage": 10 }
         });
         assert!(
-            validate_fault_injection_config("fault_unknown_status", &unknown)
+            validate_fault_injection_config("fault_600", &too_high)
                 .unwrap_err()
                 .to_string()
-                .contains("not a valid InternalStatus")
+                .contains("must be between 400 and 599")
         );
     }
 
@@ -375,7 +365,7 @@ mod tests {
     fn test_delay_exceeds_max_rejected() {
         let val = json!({
             "delay": { "enabled": true, "fixed_delay_ms": 120_000, "percentage": 10 },
-            "abort": { "enabled": false, "internal_status": "service_unavailable", "percentage": 0 }
+            "abort": { "enabled": false, "http_status": 503, "percentage": 0 }
         });
         assert!(
             validate_fault_injection_config("fault_delay_high", &val)
@@ -389,7 +379,7 @@ mod tests {
     fn test_noop_and_unknown_fields_rejected() {
         let noop = json!({
             "delay": { "enabled": false, "fixed_delay_ms": 0, "percentage": 0 },
-            "abort": { "enabled": false, "internal_status": "service_unavailable", "percentage": 0 }
+            "abort": { "enabled": false, "http_status": 503, "percentage": 0 }
         });
         assert!(
             validate_fault_injection_config("fault_noop", &noop)
@@ -400,7 +390,7 @@ mod tests {
 
         let unknown_field = json!({
             "delay": { "enabled": true, "fixed_delay_ms": 100, "percentage": 10, "extra": true },
-            "abort": { "enabled": false, "internal_status": "service_unavailable", "percentage": 0 }
+            "abort": { "enabled": false, "http_status": 503, "percentage": 0 }
         });
         assert!(
             validate_fault_injection_config("fault_unknown_field", &unknown_field)

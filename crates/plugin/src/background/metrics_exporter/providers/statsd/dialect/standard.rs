@@ -2,17 +2,36 @@
 //!
 //! ```text
 //!   [Initialization: StandardTemplate::new(prefix)]
-//!     '-- Pre-bakes dot-path heads for HTTP source/class, InternalStatus, bytes,
-//!         3 latency histograms, and 6 global process metrics.
+//!     '-- Pre-bakes dot-path heads for exact HTTP status codes (100..=599 + other) per
+//!         ResponseSource, bytes, 3 latency histograms, and 6 global process metrics.
 //!
 //!   [Runtime: format_with_writer(snapshot, writer)]
 //!     '-- Single-pass direct-to-MTU-packet write via StatsdBatchWriter (0 heap allocs)
 //! ```
 
-use aurora_engine::lut::InternalStatus;
-use aurora_observability::{LatencyHistogramSnapshot, MetricsSnapshot};
+use aurora_observability::{
+    HTTP_STATUS_SLOTS, LatencyHistogramSnapshot, MetricsSnapshot, ResponseSource,
+    http_status_to_slot, slot_to_http_status,
+};
 
 use super::StatsdBatchWriter;
+
+fn build_http_heads(pfx: &str, source: ResponseSource) -> Box<[Box<[u8]>]> {
+    let source_str = source.as_str();
+    (0..HTTP_STATUS_SLOTS)
+        .map(|slot| {
+            let code = slot_to_http_status(slot);
+            if code > 0 {
+                format!("{pfx}.http.requests.{source_str}.{code}:")
+            } else {
+                format!("{pfx}.http.requests.{source_str}.other:")
+            }
+            .into_bytes()
+            .into_boxed_slice()
+        })
+        .collect::<Vec<_>>()
+        .into_boxed_slice()
+}
 
 #[inline]
 fn write_histogram_buckets<F: FnMut(&[u8])>(
@@ -37,20 +56,11 @@ pub struct StandardTemplate {
     pub config_reload_errors_head: Box<[u8]>,
     pub active_generation_head: Box<[u8]>,
 
-    // 2. HTTP Source x Status-Class Heads
-    pub http_gw_2xx_head: Box<[u8]>,
-    pub http_gw_3xx_head: Box<[u8]>,
-    pub http_gw_4xx_head: Box<[u8]>,
-    pub http_gw_5xx_head: Box<[u8]>,
-    pub http_up_2xx_head: Box<[u8]>,
-    pub http_up_3xx_head: Box<[u8]>,
-    pub http_up_4xx_head: Box<[u8]>,
-    pub http_up_5xx_head: Box<[u8]>,
+    // 2. Exact HTTP Status Heads per ResponseSource (sparse bit-scan)
+    pub gw_http_heads: Box<[Box<[u8]>]>,
+    pub up_http_heads: Box<[Box<[u8]>]>,
 
-    // 3. Gateway InternalStatus Heads (sparse bit-scan)
-    pub status_heads: Box<[Box<[u8]>]>,
-
-    // 4. Bandwidth Heads
+    // 3. Bandwidth Heads
     pub bytes_in_head: Box<[u8]>,
     pub bytes_out_head: Box<[u8]>,
 
@@ -65,16 +75,8 @@ impl StandardTemplate {
     pub fn new(prefix: &str) -> Self {
         let pfx = prefix.trim();
 
-        let status_heads = InternalStatus::ALL
-            .iter()
-            .map(|s| {
-                let name = s.as_str();
-                format!("{pfx}.requests.{name}:")
-                    .into_bytes()
-                    .into_boxed_slice()
-            })
-            .collect::<Vec<_>>()
-            .into_boxed_slice();
+        let gw_http_heads = build_http_heads(pfx, ResponseSource::Gateway);
+        let up_http_heads = build_http_heads(pfx, ResponseSource::Upstream);
 
         let ms_suffixes = ["1", "5", "10", "50", "250", "1000", "inf"];
         let us_suffixes = ["100", "500", "1000", "5000", "10000", "50000", "inf"];
@@ -115,32 +117,8 @@ impl StandardTemplate {
                 .into_bytes()
                 .into_boxed_slice(),
 
-            http_gw_2xx_head: format!("{pfx}.http.requests.gateway.2xx:")
-                .into_bytes()
-                .into_boxed_slice(),
-            http_gw_3xx_head: format!("{pfx}.http.requests.gateway.3xx:")
-                .into_bytes()
-                .into_boxed_slice(),
-            http_gw_4xx_head: format!("{pfx}.http.requests.gateway.4xx:")
-                .into_bytes()
-                .into_boxed_slice(),
-            http_gw_5xx_head: format!("{pfx}.http.requests.gateway.5xx:")
-                .into_bytes()
-                .into_boxed_slice(),
-            http_up_2xx_head: format!("{pfx}.http.requests.upstream.2xx:")
-                .into_bytes()
-                .into_boxed_slice(),
-            http_up_3xx_head: format!("{pfx}.http.requests.upstream.3xx:")
-                .into_bytes()
-                .into_boxed_slice(),
-            http_up_4xx_head: format!("{pfx}.http.requests.upstream.4xx:")
-                .into_bytes()
-                .into_boxed_slice(),
-            http_up_5xx_head: format!("{pfx}.http.requests.upstream.5xx:")
-                .into_bytes()
-                .into_boxed_slice(),
-
-            status_heads,
+            gw_http_heads,
+            up_http_heads,
             bytes_in_head: format!("{pfx}.bytes.in:")
                 .into_bytes()
                 .into_boxed_slice(),
@@ -194,27 +172,19 @@ impl StandardTemplate {
             b"|g\n",
         );
 
-        // 2. HTTP Source x Status-Class Counters
-        writer.append_metric_u64(&self.http_gw_2xx_head, gw.http_gateway_2xx, b"|c\n");
-        writer.append_metric_u64(&self.http_gw_3xx_head, gw.http_gateway_3xx, b"|c\n");
-        writer.append_metric_u64(&self.http_gw_4xx_head, gw.http_gateway_4xx, b"|c\n");
-        writer.append_metric_u64(&self.http_gw_5xx_head, gw.http_gateway_5xx, b"|c\n");
-        writer.append_metric_u64(&self.http_up_2xx_head, gw.http_upstream_2xx, b"|c\n");
-        writer.append_metric_u64(&self.http_up_3xx_head, gw.http_upstream_3xx, b"|c\n");
-        writer.append_metric_u64(&self.http_up_4xx_head, gw.http_upstream_4xx, b"|c\n");
-        writer.append_metric_u64(&self.http_up_5xx_head, gw.http_upstream_5xx, b"|c\n");
-
-        // 3. Gateway InternalStatus Counters (sparse bit-scan)
-        let mut mask = gw.status_mask;
-        while mask != 0 {
-            let idx = mask.trailing_zeros() as usize;
-            mask &= mask - 1;
-            if let Some(head) = self.status_heads.get(idx) {
-                writer.append_metric_u64(head, gw.status_counts[idx], b"|c\n");
+        // 2. Exact HTTP Status Counters (sparse bit-scan per ResponseSource)
+        gw.for_each_status(ResponseSource::Gateway, |code, count| {
+            if let Some(head) = self.gw_http_heads.get(http_status_to_slot(code)) {
+                writer.append_metric_u64(head, count, b"|c\n");
             }
-        }
+        });
+        gw.for_each_status(ResponseSource::Upstream, |code, count| {
+            if let Some(head) = self.up_http_heads.get(http_status_to_slot(code)) {
+                writer.append_metric_u64(head, count, b"|c\n");
+            }
+        });
 
-        // 4. Bandwidth
+        // 3. Bandwidth
         writer.append_metric_u64(&self.bytes_in_head, gw.bytes_in, b"|c\n");
         writer.append_metric_u64(&self.bytes_out_head, gw.bytes_out, b"|c\n");
 
@@ -250,7 +220,6 @@ mod tests {
         store.record_request_on_core(
             0,
             &RequestMetricsSample {
-                internal_status: InternalStatus::Completed,
                 http_status: 200,
                 source: ResponseSource::Upstream,
                 bytes_in: 120,
@@ -275,9 +244,9 @@ mod tests {
         assert!(metrics > 0);
         assert!(out.contains("velda.requests.in_flight:1|g\n"));
         assert!(out.contains("velda.config.active_generation:5|g\n"));
-        assert!(out.contains("velda.http.requests.upstream.2xx:1|c\n"));
-        assert!(out.contains("velda.http.requests.gateway.2xx:0|c\n"));
-        assert!(out.contains("velda.requests.completed:1|c\n"));
+        assert!(out.contains("velda.http.requests.upstream.200:1|c\n"));
+        assert!(!out.contains("velda.requests.completed"));
+        assert!(!out.contains("2xx"));
         assert!(out.contains("velda.bytes.in:120|c\n"));
         assert!(out.contains("velda.bytes.out:240|c\n"));
         assert!(out.contains("velda.request_duration_ms.1:1|c\n"));

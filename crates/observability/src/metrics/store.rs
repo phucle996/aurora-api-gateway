@@ -1,36 +1,28 @@
 //! Central Lock-Free Per-Core Metrics Store (`aurora_observability::metrics::store`).
 //!
 //! ```text
-//!   Core 0                Core 1                Core C-1
-//!   GatewaySlot (592 B)   GatewaySlot (592 B)   GatewaySlot (592 B)
-//!         |                     |                     |
-//!         '---------------------+---------------------'
-//!                               |  snapshot() (zero heap alloc, mask-gated)
-//!                               v
-//!                        MetricsSnapshot
-//!                          |-- gateway: GatewaySnapshot
-//!                          '-- global:  GlobalSnapshot
+//!   GatewaySlot (1 per core)
+//!         |
+//!         '---> snapshot() (zero hot-path locks, mask-gated)
+//!                 v
+//!           MetricsSnapshot { gateway, global }
 //! ```
 
 use std::sync::atomic::Ordering;
-
-use aurora_engine::lut::InternalStatus;
 
 use crate::worker_tls::{WORKER_TLS, init_auto_lane};
 
 use super::counter::{GATEWAY_COUNTERS_LEN, add_gateway_counters};
 use super::global::GlobalMetrics;
 use super::slot::{
-    GatewaySlot, IDX_BYTES_IN, IDX_BYTES_OUT, IDX_GW_DUR_BASE, IDX_HTTP_GW_2XX,
-    IDX_HTTP_GW_3XX, IDX_HTTP_GW_4XX, IDX_HTTP_GW_5XX, IDX_HTTP_UP_2XX, IDX_HTTP_UP_3XX,
-    IDX_HTTP_UP_4XX, IDX_HTTP_UP_5XX, IDX_REQ_DUR_BASE, IDX_UP_DUR_BASE,
+    GatewaySlot, IDX_BYTES_IN, IDX_BYTES_OUT, IDX_GW_DUR_BASE, IDX_REQ_DUR_BASE, IDX_UP_DUR_BASE,
 };
 use super::snapshot::{
     GatewaySnapshot, GlobalSnapshot, LatencyHistogramSnapshot, MetricsSnapshot,
 };
-use super::types::RequestMetricsSample;
+use super::types::{HTTP_STATUS_ARRAY_LEN, RequestMetricsSample, ResponseSource, STATUS_MASK_WORDS};
 
-/// Maximum number of hardware worker core shards supported.
+/// Maximum number of hardware worker core shards supported (power of two).
 pub const MAX_METRIC_WORKERS: usize = 128;
 
 /// Sets the explicit zero-based metrics lane for the calling thread.
@@ -59,6 +51,8 @@ pub fn current_worker_lane() -> usize {
 pub struct MetricsStore {
     slots: Box<[GatewaySlot]>,
     active_cores: usize,
+    shard_mask: usize,
+    single_writer: bool,
     global: GlobalMetrics,
 }
 
@@ -77,9 +71,21 @@ impl MetricsStore {
         Self::with_cores(detected_cores)
     }
 
-    /// Creates a metrics store explicitly bounded to `active_cores` shards (1 `GatewaySlot` per core).
+    /// Creates a single-worker metrics store for multi-process NGINX workers (SWMR, zero `lock` / zero `div` / zero TLS).
+    pub fn single_worker() -> Self {
+        Self {
+            slots: vec![GatewaySlot::new()].into_boxed_slice(),
+            active_cores: 1,
+            shard_mask: 0,
+            single_writer: true,
+            global: GlobalMetrics::new(),
+        }
+    }
+
+    /// Creates a metrics store explicitly bounded to a power-of-two shard count (1 `GatewaySlot` per shard).
     pub fn with_cores(active_cores: usize) -> Self {
-        let cores = active_cores.clamp(1, MAX_METRIC_WORKERS);
+        let cores = active_cores.clamp(1, MAX_METRIC_WORKERS).next_power_of_two();
+        let shard_mask = cores - 1;
         let mut slots = Vec::with_capacity(cores);
         for _ in 0..cores {
             slots.push(GatewaySlot::new());
@@ -88,8 +94,16 @@ impl MetricsStore {
         Self {
             slots: slots.into_boxed_slice(),
             active_cores: cores,
+            shard_mask,
+            single_writer: false,
             global: GlobalMetrics::new(),
         }
+    }
+
+    /// Returns `true` when this store was initialized for a single NGINX worker event-loop thread.
+    #[inline(always)]
+    pub fn is_single_writer(&self) -> bool {
+        self.single_writer
     }
 
     /// Returns the active number of sharded core lanes.
@@ -101,8 +115,8 @@ impl MetricsStore {
     /// Returns a reference to the [`GatewaySlot`] bound to `core_id`.
     #[inline(always)]
     pub fn slot_on_core(&self, core_id: usize) -> &GatewaySlot {
-        let core_idx = core_id % self.active_cores;
-        // SAFETY: core_idx < self.active_cores == self.slots.len().
+        let core_idx = core_id & self.shard_mask;
+        // SAFETY: `self.active_cores` is a power of two == `self.slots.len()` and `shard_mask == cores - 1`.
         unsafe { self.slots.get_unchecked(core_idx) }
     }
 
@@ -118,10 +132,16 @@ impl MetricsStore {
         &self.global
     }
 
-    /// Records a completed HTTP request onto the calling thread's core-local slot.
+    /// Records a completed HTTP request using the single-writer fast path when possible,
+    /// falling back to TLS-indexed atomic writes for multi-threaded stores.
     #[inline(always)]
     pub fn record_request(&self, sample: &RequestMetricsSample) {
-        self.slot().record_request(sample);
+        if self.single_writer {
+            // SAFETY: `single_worker()` always constructs exactly 1 slot at index 0.
+            unsafe { self.slots.get_unchecked(0) }.record_request_single_writer(sample);
+        } else {
+            self.slot().record_request(sample);
+        }
     }
 
     /// Records a completed HTTP request onto an explicit worker core slot.
@@ -130,19 +150,33 @@ impl MetricsStore {
         self.slot_on_core(core_id).record_request(sample);
     }
 
-    /// Captures a point-in-time pure snapshot across all per-core slots with zero heap allocations.
+    /// Captures a point-in-time pure snapshot across all active per-core slots.
     pub fn snapshot(&self) -> MetricsSnapshot {
         let mut totals = [0u64; GATEWAY_COUNTERS_LEN];
-        let mut status_mask = 0u64;
-        let mut status_counts = [0u64; InternalStatus::COUNT];
+        let mut gw_mask = [0u64; STATUS_MASK_WORDS];
+        let mut up_mask = [0u64; STATUS_MASK_WORDS];
+        let mut gw_counts = Box::new([0u64; HTTP_STATUS_ARRAY_LEN]);
+        let mut up_counts = Box::new([0u64; HTTP_STATUS_ARRAY_LEN]);
 
         for slot in self.slots.iter() {
-            let mask = slot.status_mask.load(Ordering::Acquire);
-            if mask == 0 {
+            let (slot_gw_mask, slot_up_mask) = slot.load_masks();
+            let has_gw = GatewaySlot::has_any_bit(&slot_gw_mask);
+            let has_up = GatewaySlot::has_any_bit(&slot_up_mask);
+            if !has_gw && !has_up {
                 continue;
             }
-            status_mask |= mask;
-            slot.accumulate_status_counts(mask, &mut status_counts);
+            if has_gw {
+                for w in 0..STATUS_MASK_WORDS {
+                    gw_mask[w] |= slot_gw_mask[w];
+                }
+                slot.accumulate_status_counts(ResponseSource::Gateway, &slot_gw_mask, &mut gw_counts);
+            }
+            if has_up {
+                for w in 0..STATUS_MASK_WORDS {
+                    up_mask[w] |= slot_up_mask[w];
+                }
+                slot.accumulate_status_counts(ResponseSource::Upstream, &slot_up_mask, &mut up_counts);
+            }
             let mut temp = [0u64; GATEWAY_COUNTERS_LEN];
             slot.load_counters(&mut temp);
             add_gateway_counters(&mut totals, &temp);
@@ -177,16 +211,10 @@ impl MetricsStore {
         ];
 
         let gateway = GatewaySnapshot {
-            status_mask,
-            status_counts,
-            http_gateway_2xx: totals[IDX_HTTP_GW_2XX],
-            http_gateway_3xx: totals[IDX_HTTP_GW_3XX],
-            http_gateway_4xx: totals[IDX_HTTP_GW_4XX],
-            http_gateway_5xx: totals[IDX_HTTP_GW_5XX],
-            http_upstream_2xx: totals[IDX_HTTP_UP_2XX],
-            http_upstream_3xx: totals[IDX_HTTP_UP_3XX],
-            http_upstream_4xx: totals[IDX_HTTP_UP_4XX],
-            http_upstream_5xx: totals[IDX_HTTP_UP_5XX],
+            gateway_status_mask: gw_mask,
+            upstream_status_mask: up_mask,
+            gateway_status_counts: gw_counts,
+            upstream_status_counts: up_counts,
             bytes_in: totals[IDX_BYTES_IN],
             bytes_out: totals[IDX_BYTES_OUT],
             request_duration: LatencyHistogramSnapshot::from_disjoint(&req_buckets),

@@ -47,6 +47,16 @@ impl LocalResponse {
             body: Body::Bytes(bytes.into()),
         }
     }
+
+    /// Zero-allocation static JSON error response (`application/json` by default in FFI).
+    #[inline]
+    pub fn json_error(status: StatusCode, body: &'static [u8]) -> Self {
+        Self {
+            status,
+            version: Version::HTTP_11,
+            body: Body::Bytes(bytes::Bytes::from_static(body)),
+        }
+    }
 }
 
 /// Egress HTTP response view pairing borrowed upstream headers with directive mutations.

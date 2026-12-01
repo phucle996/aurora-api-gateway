@@ -3,18 +3,20 @@
 //! ```text
 //!   [Initialization: OtlpProtoTemplate::new(service_name, temporality)]
 //!     |-- resource_header + scope_header + metric0_meta + sum_trailer
-//!     |-- status_fragments[InternalStatus::COUNT]: pre-encoded NumberDataPoint slices
-//!     '-- static_metrics_wire: http_requests (8 DPs), bytes_in/out, 3 Histograms, 6 Globals
+//!     |-- {gateway,upstream}_fragments[501]: pre-encoded NumberDataPoint slices (100..=599 + other)
+//!     '-- static_metrics_wire: bytes_in/out, 3 Histograms, 6 Globals
 //!
 //!   [Runtime: update_and_encode(snapshot, buf)]
-//!     |-- 1. Bit-scan `status_mask` -> splice active DPs into `sum_dps_buf` + patch ts/val
+//!     |-- 1. Bit-scan exact HTTP status masks -> splice active DPs into `sum_dps_buf` + patch ts/val
 //!     |-- 2. Frame ExportMetricsServiceRequest -> ResourceMetrics -> ScopeMetrics
 //!     '-- 3. Patch static timestamps, counters, and histogram bucket counts in place
 //! ```
 
 use prost::Message;
-use aurora_engine::lut::InternalStatus;
-use aurora_observability::{LatencyHistogramSnapshot, MetricsSnapshot};
+use aurora_observability::{
+    HTTP_STATUS_SLOTS, LatencyHistogramSnapshot, MetricsSnapshot, ResponseSource,
+    http_status_to_slot, slot_to_http_status,
+};
 
 use super::model::{
     Gauge, InstrumentationScope, KeyValue, Metric, NumberDataPoint, Resource, ScopeMetrics, Sum,
@@ -25,13 +27,12 @@ use crate::background::metrics_exporter::config::OtlpTemporality;
 const MAGIC_TIMESTAMP: u64 = 0xFEED_FACE_CAFE_BABE;
 
 #[inline(always)]
-fn make_status_marker(idx: usize) -> i64 {
-    ((0x51u64 << 56) | (idx as u64)) as i64
-}
-
-#[inline(always)]
-fn make_http_marker(idx: usize) -> i64 {
-    ((0x52u64 << 56) | (idx as u64)) as i64
+fn make_status_marker(source: ResponseSource, slot: usize) -> i64 {
+    let tag: u64 = match source {
+        ResponseSource::Gateway => 0x51,
+        ResponseSource::Upstream => 0x52,
+    };
+    ((tag << 56) | (slot as u64)) as i64
 }
 
 #[inline(always)]
@@ -175,16 +176,59 @@ struct HistogramWireOffsets {
     buckets_offset: usize,
 }
 
+fn prebake_source_fragments(source: ResponseSource) -> Vec<PrebakedDpFragment> {
+    let mut fragments = Vec::with_capacity(HTTP_STATUS_SLOTS);
+    let ts_needle = MAGIC_TIMESTAMP.to_le_bytes();
+    let mut dp_tmp = Vec::with_capacity(128);
+    let source_str = source.as_str();
+
+    for slot in 0..HTTP_STATUS_SLOTS {
+        let code = slot_to_http_status(slot);
+        let code_str = if code > 0 {
+            code.to_string()
+        } else {
+            "other".to_string()
+        };
+        let marker = make_status_marker(source, slot);
+        let dp = NumberDataPoint {
+            attributes: vec![
+                KeyValue::new_string("source", source_str),
+                KeyValue::new_string("http.response.status_code", code_str),
+            ],
+            start_time_unix_nano: 0,
+            time_unix_nano: MAGIC_TIMESTAMP,
+            value: Some(number_data_point::Value::AsInt(marker)),
+            flags: 0,
+        };
+        dp_tmp.clear();
+        dp.encode(&mut dp_tmp).expect("encode dp");
+        let mut framed = Vec::with_capacity(dp_tmp.len() + 3);
+        write_len_field(&mut framed, 0x0a, dp_tmp.len());
+        framed.extend_from_slice(&dp_tmp);
+
+        let ts_offset = find_fixed64_offset(&framed, 0x19, ts_needle);
+        let val_offset = find_fixed64_offset(&framed, 0x31, marker.to_le_bytes());
+
+        fragments.push(PrebakedDpFragment {
+            raw: framed.into_boxed_slice(),
+            ts_offset,
+            val_offset,
+        });
+    }
+
+    fragments
+}
+
 /// Pre-allocated, zero-heap-churn template for OTLP Protobuf metrics export.
 pub struct OtlpProtoTemplate {
     resource_header: Vec<u8>,
     scope_header: Vec<u8>,
     metric0_meta: Vec<u8>,
     sum_trailer: Vec<u8>,
-    status_fragments: Vec<PrebakedDpFragment>,
+    gateway_fragments: Vec<PrebakedDpFragment>,
+    upstream_fragments: Vec<PrebakedDpFragment>,
     static_metrics_wire: Vec<u8>,
     static_ts_offsets: Vec<usize>,
-    http_offsets: [usize; 8],
     bytes_in_offset: usize,
     bytes_out_offset: usize,
     hist_offsets: [HistogramWireOffsets; 3],
@@ -201,6 +245,7 @@ impl OtlpProtoTemplate {
     /// Creates a new template pre-populated with metric definitions and static dimension attributes.
     pub fn new(service_name: &str, temporality: OtlpTemporality) -> Self {
         let agg_proto = temporality.as_otlp_proto_int();
+        let ts_needle = MAGIC_TIMESTAMP.to_le_bytes();
 
         // 1. Pre-bake Resource field inside ResourceMetrics (tag 1: 0x0a)
         let resource = Resource {
@@ -230,10 +275,10 @@ impl OtlpProtoTemplate {
         write_len_field(&mut scope_header, 0x0a, scope_encoded.len());
         scope_header.extend_from_slice(&scope_encoded);
 
-        // 3. Pre-bake Metric 0 metadata prefix (`velda.requests.total` sparse InternalStatus Sum)
+        // 3. Pre-bake Metric 0 metadata prefix (`velda_http_requests_total` sparse exact HTTP Sum)
         let metric0_stub = Metric {
-            name: "velda.requests.total".to_string(),
-            description: "Total gateway requests processed by canonical internal outcome"
+            name: "velda_http_requests_total".to_string(),
+            description: "Total HTTP requests served partitioned by response source and status code"
                 .to_string(),
             unit: "1".to_string(),
             data: None,
@@ -252,82 +297,14 @@ impl OtlpProtoTemplate {
         let mut sum_trailer = Vec::new();
         empty_sum.encode(&mut sum_trailer).expect("encode sum meta");
 
-        // 5. Pre-bake `InternalStatus::COUNT` repeated field-1 NumberDataPoint fragments
-        let mut status_fragments = Vec::with_capacity(InternalStatus::COUNT);
-        let ts_needle = MAGIC_TIMESTAMP.to_le_bytes();
-        let mut dp_tmp = Vec::with_capacity(96);
+        // 5. Pre-bake `HTTP_STATUS_SLOTS` (100..=599 + other) NumberDataPoint fragments per source
+        let gateway_fragments = prebake_source_fragments(ResponseSource::Gateway);
+        let upstream_fragments = prebake_source_fragments(ResponseSource::Upstream);
 
-        for (status_idx, &status) in InternalStatus::ALL.iter().enumerate() {
-            let dp = NumberDataPoint {
-                attributes: vec![KeyValue::new_string("internal_status", status.as_str())],
-                start_time_unix_nano: 0,
-                time_unix_nano: MAGIC_TIMESTAMP,
-                value: Some(number_data_point::Value::AsInt(make_status_marker(
-                    status_idx,
-                ))),
-                flags: 0,
-            };
-            dp_tmp.clear();
-            dp.encode(&mut dp_tmp).expect("encode dp");
-            let mut framed = Vec::with_capacity(dp_tmp.len() + 3);
-            write_len_field(&mut framed, 0x0a, dp_tmp.len());
-            framed.extend_from_slice(&dp_tmp);
-
-            let ts_offset = find_fixed64_offset(&framed, 0x19, ts_needle);
-            let val_offset = find_fixed64_offset(
-                &framed,
-                0x31,
-                make_status_marker(status_idx).to_le_bytes(),
-            );
-
-            status_fragments.push(PrebakedDpFragment {
-                raw: framed.into_boxed_slice(),
-                ts_offset,
-                val_offset,
-            });
-        }
-
-        // 6. Pre-bake static metrics (HTTP source x status_class, bytes_in/out, 6 globals, 3 histograms)
-        let http_dims = [
-            ("gateway", "2xx"),
-            ("gateway", "3xx"),
-            ("gateway", "4xx"),
-            ("gateway", "5xx"),
-            ("upstream", "2xx"),
-            ("upstream", "3xx"),
-            ("upstream", "4xx"),
-            ("upstream", "5xx"),
-        ];
-        let http_dps = http_dims
-            .iter()
-            .enumerate()
-            .map(|(i, &(source, class))| NumberDataPoint {
-                attributes: vec![
-                    KeyValue::new_string("source", source),
-                    KeyValue::new_string("status_class", class),
-                ],
-                start_time_unix_nano: 0,
-                time_unix_nano: MAGIC_TIMESTAMP,
-                value: Some(number_data_point::Value::AsInt(make_http_marker(i))),
-                flags: 0,
-            })
-            .collect();
-
+        // 6. Pre-bake static metrics (bytes_in/out, 6 globals, 3 histograms)
         let static_scope = ScopeMetrics {
             scope: None,
             metrics: vec![
-                Metric {
-                    name: "velda.http.requests.total".to_string(),
-                    description:
-                        "Total HTTP requests served partitioned by response source and status class"
-                            .to_string(),
-                    unit: "1".to_string(),
-                    data: Some(metric::Data::Sum(Sum {
-                        data_points: http_dps,
-                        aggregation_temporality: agg_proto,
-                        is_monotonic: true,
-                    })),
-                },
                 Metric {
                     name: "velda.bytes_in_total".to_string(),
                     description: "Total request payload bytes received from downstream clients"
@@ -439,7 +416,7 @@ impl OtlpProtoTemplate {
             &ms_bounds,
         ));
 
-        let mut static_ts_offsets = Vec::with_capacity(19);
+        let mut static_ts_offsets = Vec::with_capacity(11);
         let mut i = 0;
         while i + 9 <= static_metrics_wire.len() {
             if static_metrics_wire[i] == 0x19 && static_metrics_wire[i + 1..i + 9] == ts_needle {
@@ -449,16 +426,7 @@ impl OtlpProtoTemplate {
                 i += 1;
             }
         }
-        assert_eq!(static_ts_offsets.len(), 19);
-
-        let mut http_offsets = [0usize; 8];
-        for (idx, off) in http_offsets.iter_mut().enumerate() {
-            *off = find_fixed64_offset(
-                &static_metrics_wire,
-                0x31,
-                make_http_marker(idx).to_le_bytes(),
-            );
-        }
+        assert_eq!(static_ts_offsets.len(), 11);
 
         let bytes_in_offset = find_fixed64_offset(
             &static_metrics_wire,
@@ -522,10 +490,10 @@ impl OtlpProtoTemplate {
             scope_header,
             metric0_meta,
             sum_trailer,
-            status_fragments,
+            gateway_fragments,
+            upstream_fragments,
             static_metrics_wire,
             static_ts_offsets,
-            http_offsets,
             bytes_in_offset,
             bytes_out_offset,
             hist_offsets,
@@ -539,7 +507,7 @@ impl OtlpProtoTemplate {
         }
     }
 
-    /// Encodes `snapshot` into `buf` with bit-scan filtering on `status_mask`.
+    /// Encodes `snapshot` into `buf` with sparse bit-scan filtering on exact HTTP status masks.
     #[inline]
     pub fn update_and_encode(&mut self, snapshot: &MetricsSnapshot, buf: &mut Vec<u8>) {
         let now_nanos = if snapshot.captured_at_nanos > 0 {
@@ -550,20 +518,22 @@ impl OtlpProtoTemplate {
         let now_bytes = now_nanos.to_le_bytes();
         let gw = &snapshot.gateway;
 
-        // 1. Assemble active Sum NumberDataPoints via bit-scan on status_mask
+        // 1. Assemble active Sum NumberDataPoints via bit-scan on exact HTTP status masks
         self.sum_dps_buf.clear();
-        let mut mask = gw.status_mask;
-        while mask != 0 {
-            let status_idx = mask.trailing_zeros() as usize;
-            mask &= mask - 1;
-            if let Some(frag) = self.status_fragments.get(status_idx) {
-                let start = self.sum_dps_buf.len();
-                self.sum_dps_buf.extend_from_slice(&frag.raw);
-                self.sum_dps_buf[start + frag.ts_offset..start + frag.ts_offset + 8]
-                    .copy_from_slice(&now_bytes);
-                self.sum_dps_buf[start + frag.val_offset..start + frag.val_offset + 8]
-                    .copy_from_slice(&(gw.status_counts[status_idx] as i64).to_le_bytes());
-            }
+        for (source, fragments) in [
+            (ResponseSource::Gateway, &self.gateway_fragments),
+            (ResponseSource::Upstream, &self.upstream_fragments),
+        ] {
+            gw.for_each_status(source, |code, count| {
+                if let Some(frag) = fragments.get(http_status_to_slot(code)) {
+                    let start = self.sum_dps_buf.len();
+                    self.sum_dps_buf.extend_from_slice(&frag.raw);
+                    self.sum_dps_buf[start + frag.ts_offset..start + frag.ts_offset + 8]
+                        .copy_from_slice(&now_bytes);
+                    self.sum_dps_buf[start + frag.val_offset..start + frag.val_offset + 8]
+                        .copy_from_slice(&(count as i64).to_le_bytes());
+                }
+            });
         }
 
         let sum_len = self.sum_dps_buf.len() + self.sum_trailer.len();
@@ -591,25 +561,10 @@ impl OtlpProtoTemplate {
         let static_base = buf.len();
         buf.extend_from_slice(&self.static_metrics_wire);
 
-        // 2. Patch static metric timestamps, scalar counters, HTTP breakdown, and histograms in place
+        // 2. Patch static metric timestamps, scalar counters, and histograms in place
         let slice = buf.as_mut_slice();
         for &off in &self.static_ts_offsets {
             slice[static_base + off..static_base + off + 8].copy_from_slice(&now_bytes);
-        }
-
-        let http_vals = [
-            gw.http_gateway_2xx,
-            gw.http_gateway_3xx,
-            gw.http_gateway_4xx,
-            gw.http_gateway_5xx,
-            gw.http_upstream_2xx,
-            gw.http_upstream_3xx,
-            gw.http_upstream_4xx,
-            gw.http_upstream_5xx,
-        ];
-        for (off, val) in self.http_offsets.iter().zip(http_vals) {
-            slice[static_base + off..static_base + off + 8]
-                .copy_from_slice(&(val as i64).to_le_bytes());
         }
 
         for &(off, val) in &[
@@ -675,7 +630,6 @@ mod tests {
         store.record_request_on_core(
             0,
             &RequestMetricsSample {
-                internal_status: InternalStatus::Completed,
                 http_status: 200,
                 source: ResponseSource::Upstream,
                 bytes_in: 120,
@@ -688,7 +642,6 @@ mod tests {
         store.record_request_on_core(
             1,
             &RequestMetricsSample {
-                internal_status: InternalStatus::UpstreamTimeout,
                 http_status: 504,
                 source: ResponseSource::Gateway,
                 bytes_in: 10,
@@ -721,32 +674,35 @@ mod tests {
         let official = <opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest as prost_otlp::Message>::decode(&bytes[..])
             .expect("OTLP Proto metrics must decode against official opentelemetry-proto schema");
         let off_metrics = &official.resource_metrics[0].scope_metrics[0].metrics;
-        assert_eq!(off_metrics.len(), 13);
-        assert_eq!(off_metrics[0].name, "velda.requests.total");
-        assert_eq!(off_metrics[1].name, "velda.http.requests.total");
-        assert_eq!(off_metrics[2].name, "velda.bytes_in_total");
-        assert_eq!(off_metrics[3].name, "velda.bytes_out_total");
-        assert_eq!(off_metrics[4].name, "velda.requests_in_flight");
-        assert_eq!(off_metrics[5].name, "velda.ingress_rejected_total");
-        assert_eq!(off_metrics[6].name, "velda.cache_hits_total");
-        assert_eq!(off_metrics[7].name, "velda.config_reloads_total");
-        assert_eq!(off_metrics[8].name, "velda.config_reload_errors_total");
-        assert_eq!(off_metrics[9].name, "velda.active_generation");
-        assert_eq!(off_metrics[10].name, "velda.request_duration_seconds");
-        assert_eq!(off_metrics[11].name, "velda.gateway_duration_seconds");
-        assert_eq!(off_metrics[12].name, "velda.upstream_duration_seconds");
+        assert_eq!(off_metrics.len(), 12);
+        assert_eq!(off_metrics[0].name, "velda_http_requests_total");
+        assert_eq!(off_metrics[1].name, "velda.bytes_in_total");
+        assert_eq!(off_metrics[2].name, "velda.bytes_out_total");
+        assert_eq!(off_metrics[3].name, "velda.requests_in_flight");
+        assert_eq!(off_metrics[4].name, "velda.ingress_rejected_total");
+        assert_eq!(off_metrics[5].name, "velda.cache_hits_total");
+        assert_eq!(off_metrics[6].name, "velda.config_reloads_total");
+        assert_eq!(off_metrics[7].name, "velda.config_reload_errors_total");
+        assert_eq!(off_metrics[8].name, "velda.active_generation");
+        assert_eq!(off_metrics[9].name, "velda.request_duration_seconds");
+        assert_eq!(off_metrics[10].name, "velda.gateway_duration_seconds");
+        assert_eq!(off_metrics[11].name, "velda.upstream_duration_seconds");
 
         if let Some(opentelemetry_proto::tonic::metrics::v1::metric::Data::Sum(sum)) =
             &off_metrics[0].data
         {
             assert_eq!(sum.aggregation_temporality, 1);
             assert_eq!(sum.data_points.len(), 2);
-            assert_eq!(sum.data_points[0].attributes[0].key, "internal_status");
+            assert_eq!(sum.data_points[0].attributes[0].key, "source");
+            assert_eq!(
+                sum.data_points[0].attributes[1].key,
+                "http.response.status_code"
+            );
         } else {
             panic!("Expected Sum metric");
         }
         if let Some(opentelemetry_proto::tonic::metrics::v1::metric::Data::Histogram(hist)) =
-            &off_metrics[12].data
+            &off_metrics[11].data
         {
             assert_eq!(hist.aggregation_temporality, 1);
             assert_eq!(hist.data_points[0].count, 1);

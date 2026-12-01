@@ -96,15 +96,15 @@ impl OtlpTraceJsonEnvelope {
         buf.push_str(",\"endTimeUnixNano\":");
         buf.push_str(itoa_buf.format(end_time_unix_nano));
         buf.push_str(",\"status\":{\"code\":");
-        buf.push_str(if record.internal_status.is_success() {
-            "1"
-        } else {
+        buf.push_str(if record.http_status >= 500 {
             "2"
+        } else {
+            "1"
         });
-        buf.push_str(
-            "},\"attributes\":[{\"key\":\"velda.internal_status\",\"value\":{\"stringValue\":\"",
-        );
-        buf.push_str(record.internal_status.as_str());
+        buf.push_str("},\"attributes\":[{\"key\":\"http.response.status_code\",\"value\":{\"intValue\":");
+        buf.push_str(itoa_buf.format(record.http_status));
+        buf.push_str("}},{\"key\":\"aurora.response.source\",\"value\":{\"stringValue\":\"");
+        buf.push_str(record.response_source.as_str());
         buf.push_str("\"}},{\"key\":\"http.method\",\"value\":{\"stringValue\":\"");
         buf.push_str(record.method.as_str());
         buf.push_str("\"}},{\"key\":\"http.target\",\"value\":{\"stringValue\":\"");
@@ -123,18 +123,6 @@ impl OtlpTraceJsonEnvelope {
             buf.push_str("}}");
         }
 
-        if record.upstream_id != aurora_engine::UNASSIGNED_UPSTREAM_ID {
-            buf.push_str(",{\"key\":\"net.peer.name\",\"value\":{\"stringValue\":\"");
-            aurora_engine::catalog::with_upstream_bytes(record.upstream_id, |up_bytes| {
-                if let Ok(up) = std::str::from_utf8(up_bytes) {
-                    buf.push_str(up);
-                } else {
-                    buf.push_str("unmatched");
-                }
-            });
-            buf.push_str("\"}}");
-        }
-
         if record.peer_ip != 0 {
             buf.push_str(",{\"key\":\"net.peer.ip\",\"value\":{\"stringValue\":\"");
             let (bytes, len) = aurora_engine::lut::ip::format_ip_bytes(record.peer_ip);
@@ -149,6 +137,7 @@ impl OtlpTraceJsonEnvelope {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aurora_observability::ResponseSource;
     use std::sync::Arc;
 
     #[test]
@@ -158,16 +147,26 @@ mod tests {
         rec.ingress_time_nanos = 0x0102_0304_0506_0708;
         rec.duration_ns = 15_000_000;
         rec.request_id = 0x090a_0b0c_0d0e_0f10;
-        rec.internal_status = aurora_engine::InternalStatus::Completed;
+        rec.http_status = 200;
+        rec.response_source = ResponseSource::Upstream;
         rec.route_id = aurora_engine::UNMATCHED_ROUTE_ID;
         rec.method = aurora_engine::HttpMethod::Get;
         rec.peer_ip = aurora_engine::lut::ip::encode_ipv4_u128(u32::from_be_bytes([192, 168, 1, 10]));
 
-        let batch = TelemetryBatch::from_arc(Arc::from([rec]));
+        let mut err_rec = TelemetryRecord::zeroed();
+        err_rec.ingress_time_nanos = 0x0102_0304_0506_0709;
+        err_rec.duration_ns = 5_000_000;
+        err_rec.request_id = 0x191a_1b1c_1d1e_1f20;
+        err_rec.http_status = 502;
+        err_rec.response_source = ResponseSource::Gateway;
+        err_rec.route_id = aurora_engine::UNMATCHED_ROUTE_ID;
+        err_rec.method = aurora_engine::HttpMethod::Post;
+
+        let batch = TelemetryBatch::from_arc(Arc::from([rec, err_rec]));
         let mut json_buf = String::new();
         let total = envelope.format_spans_json(&[batch], &mut json_buf);
 
-        assert_eq!(total, 1);
+        assert_eq!(total, 2);
         let parsed: serde_json::Value =
             serde_json::from_str(&json_buf).expect("Valid OTLP JSON output");
         let s = &parsed["resourceSpans"][0]["scopeSpans"][0]["spans"][0];
@@ -175,7 +174,15 @@ mod tests {
         assert_eq!(s["traceId"], "0102030405060708090a0b0c0d0e0f10");
         assert_eq!(s["spanId"], "090a0b0c0d0e0f10");
         assert_eq!(s["kind"], 2);
-        assert_eq!(s["attributes"][0]["key"], "velda.internal_status");
-        assert_eq!(s["attributes"][0]["value"]["stringValue"], "completed");
+        assert_eq!(s["status"]["code"], 1);
+        assert_eq!(s["attributes"][0]["key"], "http.response.status_code");
+        assert_eq!(s["attributes"][0]["value"]["intValue"], 200);
+        assert_eq!(s["attributes"][1]["key"], "aurora.response.source");
+        assert_eq!(s["attributes"][1]["value"]["stringValue"], "upstream");
+
+        let s_err = &parsed["resourceSpans"][0]["scopeSpans"][0]["spans"][1];
+        assert_eq!(s_err["status"]["code"], 2);
+        assert_eq!(s_err["attributes"][0]["value"]["intValue"], 502);
+        assert_eq!(s_err["attributes"][1]["value"]["stringValue"], "gateway");
     }
 }

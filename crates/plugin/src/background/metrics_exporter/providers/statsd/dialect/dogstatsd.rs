@@ -2,17 +2,36 @@
 //!
 //! ```text
 //!   [Initialization: DogStatsdTemplate::new(prefix)]
-//!     '-- Pre-bakes metric heads + #tag:val tails for HTTP source/class,
-//!         InternalStatus, bytes, 3 latency histograms, and 6 global metrics.
+//!     '-- Pre-bakes metric heads + #tag:val tails for exact HTTP status codes (100..=599 + other)
+//!         per ResponseSource, bytes, 3 latency histograms, and 6 global metrics.
 //!
 //!   [Runtime: format_with_writer(snapshot, writer)]
 //!     '-- Single-pass direct-to-MTU-packet write via StatsdBatchWriter (0 heap allocs)
 //! ```
 
-use aurora_engine::lut::InternalStatus;
-use aurora_observability::{LatencyHistogramSnapshot, MetricsSnapshot};
+use aurora_observability::{
+    HTTP_STATUS_SLOTS, LatencyHistogramSnapshot, MetricsSnapshot, ResponseSource,
+    http_status_to_slot, slot_to_http_status,
+};
 
 use super::StatsdBatchWriter;
+
+fn build_http_tails(source: ResponseSource) -> Box<[Box<[u8]>]> {
+    let source_str = source.as_str();
+    (0..HTTP_STATUS_SLOTS)
+        .map(|slot| {
+            let code = slot_to_http_status(slot);
+            if code > 0 {
+                format!("|c|#source:{source_str},code:{code}\n")
+            } else {
+                format!("|c|#source:{source_str},code:other\n")
+            }
+            .into_bytes()
+            .into_boxed_slice()
+        })
+        .collect::<Vec<_>>()
+        .into_boxed_slice()
+}
 
 #[inline]
 fn write_histogram_buckets<F: FnMut(&[u8])>(
@@ -38,15 +57,12 @@ pub struct DogStatsdTemplate {
     pub config_reload_errors_head: Box<[u8]>,
     pub active_generation_head: Box<[u8]>,
 
-    // 2. HTTP Source x Status-Class
+    // 2. Exact HTTP status counters per ResponseSource (sparse bit-scan)
     pub http_requests_head: Box<[u8]>,
-    pub http_tails: [Box<[u8]>; 8],
+    pub gw_http_tails: Box<[Box<[u8]>]>,
+    pub up_http_tails: Box<[Box<[u8]>]>,
 
-    // 3. Gateway InternalStatus (sparse bit-scan)
-    pub requests_head: Box<[u8]>,
-    pub status_tails: Box<[Box<[u8]>]>,
-
-    // 4. Bandwidth
+    // 3. Bandwidth
     pub bytes_in_head: Box<[u8]>,
     pub bytes_out_head: Box<[u8]>,
 
@@ -63,27 +79,8 @@ impl DogStatsdTemplate {
     pub fn new(prefix: &str) -> Self {
         let pfx = prefix.trim();
 
-        let status_tails = InternalStatus::ALL
-            .iter()
-            .map(|s| {
-                let name = s.as_str();
-                format!("|c|#internal_status:{name}\n")
-                    .into_bytes()
-                    .into_boxed_slice()
-            })
-            .collect::<Vec<_>>()
-            .into_boxed_slice();
-
-        let http_tails = [
-            b"|c|#source:gateway,status_class:2xx\n".to_vec().into_boxed_slice(),
-            b"|c|#source:gateway,status_class:3xx\n".to_vec().into_boxed_slice(),
-            b"|c|#source:gateway,status_class:4xx\n".to_vec().into_boxed_slice(),
-            b"|c|#source:gateway,status_class:5xx\n".to_vec().into_boxed_slice(),
-            b"|c|#source:upstream,status_class:2xx\n".to_vec().into_boxed_slice(),
-            b"|c|#source:upstream,status_class:3xx\n".to_vec().into_boxed_slice(),
-            b"|c|#source:upstream,status_class:4xx\n".to_vec().into_boxed_slice(),
-            b"|c|#source:upstream,status_class:5xx\n".to_vec().into_boxed_slice(),
-        ];
+        let gw_http_tails = build_http_tails(ResponseSource::Gateway);
+        let up_http_tails = build_http_tails(ResponseSource::Upstream);
 
         let ms_suffixes = ["1", "5", "10", "50", "250", "1000", "inf"];
         let us_suffixes = ["100", "500", "1000", "5000", "10000", "50000", "inf"];
@@ -118,15 +115,11 @@ impl DogStatsdTemplate {
                 .into_bytes()
                 .into_boxed_slice(),
 
-            http_requests_head: format!("{pfx}.http.requests.total:")
+            http_requests_head: format!("{pfx}.http.requests:")
                 .into_bytes()
                 .into_boxed_slice(),
-            http_tails,
-
-            requests_head: format!("{pfx}.requests.total:")
-                .into_bytes()
-                .into_boxed_slice(),
-            status_tails,
+            gw_http_tails,
+            up_http_tails,
 
             bytes_in_head: format!("{pfx}.bytes.in:")
                 .into_bytes()
@@ -190,32 +183,19 @@ impl DogStatsdTemplate {
             b"|g\n",
         );
 
-        // 2. HTTP Source x Status-Class Counters
-        let http_vals = [
-            gw.http_gateway_2xx,
-            gw.http_gateway_3xx,
-            gw.http_gateway_4xx,
-            gw.http_gateway_5xx,
-            gw.http_upstream_2xx,
-            gw.http_upstream_3xx,
-            gw.http_upstream_4xx,
-            gw.http_upstream_5xx,
-        ];
-        for (val, tail) in http_vals.into_iter().zip(self.http_tails.iter()) {
-            writer.append_metric_u64(&self.http_requests_head, val, tail);
-        }
-
-        // 3. Gateway InternalStatus Counters (sparse bit-scan)
-        let mut mask = gw.status_mask;
-        while mask != 0 {
-            let idx = mask.trailing_zeros() as usize;
-            mask &= mask - 1;
-            if let Some(tail) = self.status_tails.get(idx) {
-                writer.append_metric_u64(&self.requests_head, gw.status_counts[idx], tail);
+        // 2. Exact HTTP Status Counters (sparse bit-scan per ResponseSource)
+        gw.for_each_status(ResponseSource::Gateway, |code, count| {
+            if let Some(tail) = self.gw_http_tails.get(http_status_to_slot(code)) {
+                writer.append_metric_u64(&self.http_requests_head, count, tail);
             }
-        }
+        });
+        gw.for_each_status(ResponseSource::Upstream, |code, count| {
+            if let Some(tail) = self.up_http_tails.get(http_status_to_slot(code)) {
+                writer.append_metric_u64(&self.http_requests_head, count, tail);
+            }
+        });
 
-        // 4. Bandwidth
+        // 3. Bandwidth
         writer.append_metric_u64(&self.bytes_in_head, gw.bytes_in, b"|c\n");
         writer.append_metric_u64(&self.bytes_out_head, gw.bytes_out, b"|c\n");
 
@@ -266,7 +246,6 @@ mod tests {
         store.record_request_on_core(
             0,
             &RequestMetricsSample {
-                internal_status: InternalStatus::IpBlocked,
                 http_status: 403,
                 source: ResponseSource::Gateway,
                 bytes_in: 64,
@@ -291,8 +270,9 @@ mod tests {
         assert!(metrics > 0);
         assert!(out.contains("velda.ingress.rejected:1|c\n"));
         assert!(out.contains("velda.cache.hits:1|c\n"));
-        assert!(out.contains("velda.http.requests.total:1|c|#source:gateway,status_class:4xx\n"));
-        assert!(out.contains("velda.requests.total:1|c|#internal_status:ip_blocked\n"));
+        assert!(out.contains("velda.http.requests:1|c|#source:gateway,code:403\n"));
+        assert!(!out.contains("internal_status"));
+        assert!(!out.contains("status_class"));
         assert!(out.contains("velda.bytes.in:64|c\n"));
         assert!(out.contains("velda.bytes.out:128|c\n"));
         assert!(out.contains("velda.request_duration_ms.bucket:1|c|#le:1\n"));

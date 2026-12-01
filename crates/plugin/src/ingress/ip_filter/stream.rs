@@ -32,7 +32,8 @@
 //! ```
 
 use http::header::HeaderName;
-use aurora_engine::{Action, InternalStatus, L7Request};
+use http::StatusCode;
+use aurora_engine::{Action, L7Request, LocalResponse};
 
 use super::config::{ClientIpSource, IpFilterMode, extract_embedded_ipv4};
 use super::engine::IpFilterEngine;
@@ -309,9 +310,15 @@ pub fn evaluate_stream(
 
     match status {
         StreamStatus::Continue => Action::Continue,
-        StreamStatus::Reject => Action::Status(InternalStatus::IpBlocked),
+        StreamStatus::Reject => Action::Respond(LocalResponse::json_error(
+            StatusCode::FORBIDDEN,
+            br#"{"error":"ip_blocked"}"#,
+        )),
         StreamStatus::HeaderMissing => match mode {
-            IpFilterMode::AllowList => Action::Status(InternalStatus::IpBlocked),
+            IpFilterMode::AllowList => Action::Respond(LocalResponse::json_error(
+                StatusCode::FORBIDDEN,
+                br#"{"error":"ip_blocked"}"#,
+            )),
             IpFilterMode::DenyList => Action::Continue,
         },
     }

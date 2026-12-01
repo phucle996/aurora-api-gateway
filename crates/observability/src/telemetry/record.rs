@@ -8,58 +8,31 @@
 //! │ 0..8   : request_id (u64 entropy)       │ 8..16  : duration_ns (u64 elapsed)           │
 //! │ 16..32 : peer_ip (u128 RFC 4291 mapped) │ 32..40 : ingress_time_nanos (u64 epoch nano) │
 //! │ 40..44 : bytes_rx (u32)                 │ 44..48 : bytes_tx (u32)                      │
-//! │ 48..52 : upstream_ip (u32 IPv4 bits)    │ 52..54 : upstream_port (u16)                 │
-//! │ 54..56 : _cl0_pad (u16)                 │ 56..58 : route_id (u16)                      │
-//! │ 58..60 : upstream_id (u16)              │ 60..61 : method (HttpMethod: u8)             │
-//! │ 61..62 : pipe (PipeKind: u8)            │ 62..63 : internal_status (u8)            │
-//! │ 63..64 : _reserved (u8)                 │                                              │
+//! │ 48..56 : upstream_duration_ns (u64)     │ 56..58 : route_id (u16)                      │
+//! │ 58..60 : http_status (u16)              │ 60..61 : method (HttpMethod: u8)             │
+//! │ 61..62 : response_source (u8)           │ 62..64 : _cl0_pad ([u8; 2])                  │
 //! ├────────────────────────────────────────────────────────────────────────────────────────┤
-//! │ CACHE LINE 1 (Bytes 64..128): Client Classification & URL Buffer Head                  │
-//! │ 64..66 : ua_major_version (u16)         │ 66..68 : rpc_msgs_or_flags (u16)             │
-//! │ 68..69 : ua_family (UaFamily: u8)       │ 69..70 : ua_os (UaOs: u8)                    │
-//! │ 70..72 : url_len (u16: 0..=184)         │ 72..128: url_bytes[0..56] (56 bytes)         │
-//! ├────────────────────────────────────────────────────────────────────────────────────────┤
-//! │ CACHE LINE 2 (Bytes 128..192): URL Buffer Body                                         │
-//! │ 128..192: url_bytes[56..120] (64 bytes contiguous URL payload)                         │
-//! ├────────────────────────────────────────────────────────────────────────────────────────┤
-//! │ CACHE LINE 3 (Bytes 192..256): URL Buffer Tail                                         │
-//! │ 192..256: url_bytes[120..184] (64 bytes contiguous URL payload)                        │
+//! │ CACHE LINE 1..3 (Bytes 64..256): Gateway Overhead Duration & URL Buffer                │
+//! │ 64..72 : gateway_duration_ns (u64)      │ 72..74 : url_len (u16: 0..=182)              │
+//! │ 74..256: url_bytes ([u8; 182])                                                         │
 //! └────────────────────────────────────────────────────────────────────────────────────────┘
 //! ```
 //!
 //! # Hardware Layout & Rationale
 //! Exactly 256 bytes (`#[repr(C, align(64))]`, exactly 4 CPU cache lines) with zero compiler padding
 //! and zero heap pointers. All fields read by trace exporters (`request_id`, `ingress_time_nanos`,
-//! `duration_ns`, `peer_ip`, `internal_status`, `route_id`, `upstream_id`, `method`) sit in Cache Line 0
-//! so trace serialization touches only the first 64-byte line of each record while log shippers read
-//! the full 256-byte record.
+//! `duration_ns`, `peer_ip`, `http_status`, `route_id`, `method`, `response_source`,
+//! `upstream_duration_ns`) sit in Cache Line 0 (`0..64 B`) so trace serialization touches only the
+//! first cache line of each record while log shippers read the full 256-byte record.
 
-use aurora_engine::lut::{HttpMethod, InternalStatus, PipeKind, UaFamily, UaOs, WireProtocol};
+use aurora_engine::lut::HttpMethod;
+
+use crate::metrics::ResponseSource;
+
+/// Maximum UTF-8 bytes stored inside `TelemetryRecord::url_bytes`.
+pub const MAX_URL_BYTES: usize = 182;
 
 /// Canonical 256-byte (exactly 4 CPU cache lines) pure POD Access Log + Trace Record.
-///
-/// # Memory Layout (256 bytes, 64-byte aligned, zero compiler padding)
-/// - `0..8`:    `request_id: u64` (low 64-bit entropy of W3C RequestId / SpanId)
-/// - `8..16`:   `duration_ns: u64` (lossless nanoseconds, prevents 32-bit overflow on streaming/L4)
-/// - `16..32`:  `peer_ip: u128` (16-byte aligned at offset 16; lossless IPv6 or RFC 4291 IPv4-mapped)
-/// - `32..40`:  `ingress_time_nanos: u64` (true hardware Unix epoch nanoseconds at request arrival)
-/// - `40..44`:  `bytes_rx: u32`
-/// - `44..48`:  `bytes_tx: u32`
-/// - `48..52`:  `upstream_ip: u32`
-/// - `52..54`:  `upstream_port: u16`
-/// - `54..56`:  `_cl0_pad: u16` (cacheline alignment padding)
-/// - `56..58`:  `route_id: u16`
-/// - `58..60`:  `upstream_id: u16`
-/// - `60..61`:  `method: HttpMethod` (`#[repr(u8)]`, 1 byte)
-/// - `61..62`:  `pipe: PipeKind` (`#[repr(u8)]`, 1 byte, strongly typed pipeline variant)
-/// - `62..63`:  `internal_status: InternalStatus` (`#[repr(u8)]`, 1 byte, canonical internal status)
-/// - `63..64`:  `_reserved: u8` (cacheline alignment padding)
-/// - `64..66`:  `ua_major_version: u16`
-/// - `66..68`:  `rpc_msgs_or_flags: u16`
-/// - `68..69`:  `ua_family: UaFamily` (`#[repr(u8)]`, 1 byte)
-/// - `69..70`:  `ua_os: UaOs` (`#[repr(u8)]`, 1 byte)
-/// - `70..72`:  `url_len: u16`
-/// - `72..256`: `url_bytes: [u8; 184]` (184 bytes monolithic URL: scheme + host + path_and_query)
 #[repr(C, align(64))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TelemetryRecord {
@@ -69,21 +42,15 @@ pub struct TelemetryRecord {
     pub ingress_time_nanos: u64,
     pub bytes_rx: u32,
     pub bytes_tx: u32,
-    pub upstream_ip: u32,
-    pub upstream_port: u16,
-    pub _cl0_pad: u16,
+    pub upstream_duration_ns: u64,
     pub route_id: u16,
-    pub upstream_id: u16,
+    pub http_status: u16,
     pub method: HttpMethod,
-    pub pipe: PipeKind,
-    pub internal_status: InternalStatus,
-    pub _reserved: u8,
-    pub ua_major_version: u16,
-    pub rpc_msgs_or_flags: u16,
-    pub ua_family: UaFamily,
-    pub ua_os: UaOs,
+    pub response_source: ResponseSource,
+    pub _cl0_pad: [u8; 2],
+    pub gateway_duration_ns: u64,
     pub url_len: u16,
-    pub url_bytes: [u8; 184],
+    pub url_bytes: [u8; MAX_URL_BYTES],
 }
 
 const _: () = assert!(std::mem::size_of::<TelemetryRecord>() == 256);
@@ -93,25 +60,19 @@ const _: () = assert!(std::mem::offset_of!(TelemetryRecord, peer_ip) == 16);
 const _: () = assert!(std::mem::offset_of!(TelemetryRecord, ingress_time_nanos) == 32);
 const _: () = assert!(std::mem::offset_of!(TelemetryRecord, bytes_rx) == 40);
 const _: () = assert!(std::mem::offset_of!(TelemetryRecord, bytes_tx) == 44);
-const _: () = assert!(std::mem::offset_of!(TelemetryRecord, upstream_ip) == 48);
-const _: () = assert!(std::mem::offset_of!(TelemetryRecord, upstream_port) == 52);
-const _: () = assert!(std::mem::offset_of!(TelemetryRecord, _cl0_pad) == 54);
+const _: () = assert!(std::mem::offset_of!(TelemetryRecord, upstream_duration_ns) == 48);
 const _: () = assert!(std::mem::offset_of!(TelemetryRecord, route_id) == 56);
-const _: () = assert!(std::mem::offset_of!(TelemetryRecord, upstream_id) == 58);
+const _: () = assert!(std::mem::offset_of!(TelemetryRecord, http_status) == 58);
 const _: () = assert!(std::mem::offset_of!(TelemetryRecord, method) == 60);
-const _: () = assert!(std::mem::offset_of!(TelemetryRecord, pipe) == 61);
-const _: () = assert!(std::mem::offset_of!(TelemetryRecord, internal_status) == 62);
-const _: () = assert!(std::mem::offset_of!(TelemetryRecord, _reserved) == 63);
-const _: () = assert!(std::mem::offset_of!(TelemetryRecord, ua_major_version) == 64);
-const _: () = assert!(std::mem::offset_of!(TelemetryRecord, rpc_msgs_or_flags) == 66);
-const _: () = assert!(std::mem::offset_of!(TelemetryRecord, ua_family) == 68);
-const _: () = assert!(std::mem::offset_of!(TelemetryRecord, ua_os) == 69);
-const _: () = assert!(std::mem::offset_of!(TelemetryRecord, url_len) == 70);
-const _: () = assert!(std::mem::offset_of!(TelemetryRecord, url_bytes) == 72);
+const _: () = assert!(std::mem::offset_of!(TelemetryRecord, response_source) == 61);
+const _: () = assert!(std::mem::offset_of!(TelemetryRecord, _cl0_pad) == 62);
+const _: () = assert!(std::mem::offset_of!(TelemetryRecord, gateway_duration_ns) == 64);
+const _: () = assert!(std::mem::offset_of!(TelemetryRecord, url_len) == 72);
+const _: () = assert!(std::mem::offset_of!(TelemetryRecord, url_bytes) == 74);
 
 pub const BATCH_FLAG_HAS_ERRORS: u8 = 1 << 0;
 
-/// Compact per-batch summary stamped into Cache Line header of [`TelemetryBatchSlot`]
+/// Compact per-batch summary stamped into Cache Line header of [`super::pool::TelemetryBatchSlot`]
 /// during ring draining so background exporters can skip/pre-size payloads in 1 cache line read.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TelemetryBatchSummary {
@@ -133,11 +94,11 @@ impl TelemetryBatchSummary {
         let mut payload_bytes: u32 = 0;
         let mut url_bytes_sum: u32 = 0;
         for rec in records {
-            if rec.internal_status != aurora_engine::lut::InternalStatus::Completed {
+            if rec.http_status >= 400 {
                 error_count += 1;
             }
             payload_bytes = payload_bytes.saturating_add(rec.bytes_rx.saturating_add(rec.bytes_tx));
-            url_bytes_sum = url_bytes_sum.saturating_add((rec.url_len as u32).min(184));
+            url_bytes_sum = url_bytes_sum.saturating_add((rec.url_len as u32).min(MAX_URL_BYTES as u32));
         }
         Self {
             first_ts_ns: first.ingress_time_nanos,
@@ -173,27 +134,37 @@ impl TelemetryRecord {
             ingress_time_nanos: 0,
             bytes_rx: 0,
             bytes_tx: 0,
-            upstream_ip: 0,
-            upstream_port: 0,
-            _cl0_pad: 0,
+            upstream_duration_ns: 0,
             route_id: aurora_engine::UNMATCHED_ROUTE_ID,
-            upstream_id: aurora_engine::UNASSIGNED_UPSTREAM_ID,
+            http_status: 200,
             method: HttpMethod::Unknown,
-            pipe: PipeKind::BufferedH1H1,
-            internal_status: InternalStatus::Completed,
-            _reserved: 0,
-            ua_major_version: 0,
-            rpc_msgs_or_flags: 0,
-            ua_family: UaFamily::None,
-            ua_os: UaOs::Unknown,
+            response_source: ResponseSource::Gateway,
+            _cl0_pad: [0; 2],
+            gateway_duration_ns: 0,
             url_len: 0,
-            url_bytes: [0; 184],
+            url_bytes: [0; MAX_URL_BYTES],
         }
     }
 
+    /// Returns `true` for 1xx–3xx HTTP status codes (`< 400`).
+    #[inline(always)]
+    pub const fn is_success(&self) -> bool {
+        self.http_status < 400
+    }
+
+    /// Returns `true` for 4xx client error HTTP status codes (`400..=499`).
+    #[inline(always)]
+    pub const fn is_client_error(&self) -> bool {
+        self.http_status >= 400 && self.http_status < 500
+    }
+
+    /// Returns `true` for 5xx server/upstream error HTTP status codes (`>= 500`).
+    #[inline(always)]
+    pub const fn is_server_error(&self) -> bool {
+        self.http_status >= 500
+    }
+
     /// Reconstructs the 16-byte W3C trace ID from Edge-minted timestamp and entropy.
-    ///
-    /// Edge is zero-trust for trace correlation: incoming client trace IDs are never adopted.
     #[inline(always)]
     pub const fn trace_id_bytes(&self) -> [u8; 16] {
         (((self.ingress_time_nanos as u128) << 64) | (self.request_id as u128)).to_be_bytes()
@@ -211,41 +182,45 @@ impl TelemetryRecord {
         if self.url_len == 0 {
             "-"
         } else {
-            let len = (self.url_len as usize).min(184);
+            let len = (self.url_len as usize).min(MAX_URL_BYTES);
             std::str::from_utf8(&self.url_bytes[..len]).unwrap_or("-")
         }
     }
 
-    /// Sets the request URL, copying up to 184 bytes on a valid UTF-8 boundary without allocation.
+    /// Sets the request URL, copying up to `MAX_URL_BYTES` (182 B) on a valid UTF-8 boundary.
     #[inline(always)]
     pub fn set_url(&mut self, url: &str) {
-        let len = url.floor_char_boundary(184);
+        let len = url.floor_char_boundary(MAX_URL_BYTES);
         self.url_len = len as u16;
         self.url_bytes[..len].copy_from_slice(&url.as_bytes()[..len]);
-        if len < 184 {
+        if len < MAX_URL_BYTES {
             self.url_bytes[len..].fill(0);
         }
     }
 
-    /// Formats a complete URL (scheme + host + path_and_query) directly into the 184-byte buffer
-    /// on a valid UTF-8 char boundary with zero heap allocations using bounded block copies.
+    /// Formats a complete URL (scheme + host + path_and_query) directly into the 182-byte buffer
+    /// on a valid UTF-8 char boundary with zero heap allocations.
     #[inline(always)]
-    pub fn encode_url(is_tls: bool, host: Option<&str>, path_and_query: &str) -> (u16, [u8; 184]) {
-        let mut bytes = [0u8; 184];
+    pub fn encode_url(
+        is_tls: bool,
+        host: Option<&str>,
+        path_and_query: &str,
+    ) -> (u16, [u8; MAX_URL_BYTES]) {
+        let mut bytes = [0u8; MAX_URL_BYTES];
         let mut len = 0usize;
 
         if let Some(h) = host {
             let scheme: &[u8] = if is_tls { b"https://" } else { b"http://" };
             let copy_s = scheme.len();
-            // SAFETY: `scheme.len()` is at most 8 <= 184, `len == 0`.
+            // SAFETY: `scheme.len()` <= 8 <= MAX_URL_BYTES, `len == 0`.
             unsafe {
                 std::ptr::copy_nonoverlapping(scheme.as_ptr(), bytes.as_mut_ptr(), copy_s);
             }
             len = copy_s;
 
-            let copy_h = h.floor_char_boundary(184 - len);
+            let copy_h = h.floor_char_boundary(MAX_URL_BYTES - len);
             if copy_h > 0 {
-                // SAFETY: `len + copy_h <= 184` and source/destination do not overlap.
+                // SAFETY: `len + copy_h <= MAX_URL_BYTES` and buffers do not overlap.
                 unsafe {
                     std::ptr::copy_nonoverlapping(
                         h.as_bytes().as_ptr(),
@@ -257,9 +232,9 @@ impl TelemetryRecord {
             }
         }
 
-        let copy_pq = path_and_query.floor_char_boundary(184 - len);
+        let copy_pq = path_and_query.floor_char_boundary(MAX_URL_BYTES - len);
         if copy_pq > 0 {
-            // SAFETY: `len + copy_pq <= 184` and source/destination do not overlap.
+            // SAFETY: `len + copy_pq <= MAX_URL_BYTES` and buffers do not overlap.
             unsafe {
                 std::ptr::copy_nonoverlapping(
                     path_and_query.as_bytes().as_ptr(),
@@ -273,36 +248,21 @@ impl TelemetryRecord {
         (len as u16, bytes)
     }
 
-    /// Encodes a raw byte slice into the fixed 184-byte URL buffer without heap allocation.
+    /// Encodes a raw byte slice into the fixed 182-byte URL buffer without heap allocation.
     #[inline(always)]
-    pub const fn from_url_bytes(url: &[u8]) -> (u16, [u8; 184]) {
-        let len = if url.len() > 184 { 184 } else { url.len() };
-        let mut bytes = [0u8; 184];
+    pub const fn from_url_bytes(url: &[u8]) -> (u16, [u8; MAX_URL_BYTES]) {
+        let len = if url.len() > MAX_URL_BYTES {
+            MAX_URL_BYTES
+        } else {
+            url.len()
+        };
+        let mut bytes = [0u8; MAX_URL_BYTES];
         let mut i = 0;
         while i < len {
             bytes[i] = url[i];
             i += 1;
         }
         (len as u16, bytes)
-    }
-
-    /// Returns the concise, canonical pipeline execution identifier (e.g. `"buffered_h1_h1"`,
-    /// `"server_stream_h2_h2"`, `"buffered_grpc_tcp_tcp"`, `"tcp_tcp"`).
-    #[inline(always)]
-    pub const fn pipe_name(&self) -> &'static str {
-        self.pipe.as_str()
-    }
-
-    /// Returns the downstream wire protocol derived directly from the `pipe` discriminant.
-    #[inline(always)]
-    pub const fn downstream_protocol(&self) -> WireProtocol {
-        self.pipe.downstream_protocol()
-    }
-
-    /// Returns the upstream wire protocol derived directly from the `pipe` discriminant.
-    #[inline(always)]
-    pub const fn upstream_protocol(&self) -> WireProtocol {
-        self.pipe.upstream_protocol()
     }
 }
 
@@ -314,9 +274,12 @@ mod tests {
     fn test_record_geometry_and_alignment() {
         assert_eq!(std::mem::size_of::<TelemetryRecord>(), 256);
         assert_eq!(std::mem::align_of::<TelemetryRecord>(), 64);
-        assert_eq!(std::mem::offset_of!(TelemetryRecord, upstream_id), 58);
+        assert_eq!(std::mem::offset_of!(TelemetryRecord, http_status), 58);
         assert_eq!(std::mem::offset_of!(TelemetryRecord, method), 60);
-        assert_eq!(std::mem::offset_of!(TelemetryRecord, url_bytes), 72);
+        assert_eq!(std::mem::offset_of!(TelemetryRecord, response_source), 61);
+        assert_eq!(std::mem::offset_of!(TelemetryRecord, gateway_duration_ns), 64);
+        assert_eq!(std::mem::offset_of!(TelemetryRecord, url_len), 72);
+        assert_eq!(std::mem::offset_of!(TelemetryRecord, url_bytes), 74);
 
         let mut rec = TelemetryRecord::zeroed();
         rec.ingress_time_nanos = 0x1122_3344_5566_7788;
@@ -332,6 +295,13 @@ mod tests {
             rec.span_id_bytes(),
             [0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x00]
         );
+
+        rec.http_status = 200;
+        assert!(rec.is_success() && !rec.is_client_error() && !rec.is_server_error());
+        rec.http_status = 429;
+        assert!(!rec.is_success() && rec.is_client_error() && !rec.is_server_error());
+        rec.http_status = 502;
+        assert!(!rec.is_success() && !rec.is_client_error() && rec.is_server_error());
     }
 
     #[test]
@@ -347,17 +317,17 @@ mod tests {
     #[test]
     fn proof_observability_bug_utf8_url_truncation() {
         let mut rec = TelemetryRecord::zeroed();
-        let mut s = "a".repeat(183);
-        s.push('é'); // 2 bytes -> total 185 bytes, byte 184 splits 'é' in half
+        let mut s = "a".repeat(MAX_URL_BYTES - 1);
+        s.push('é'); // 2 bytes -> byte 182 splits 'é' in half
         rec.set_url(&s);
-        assert_eq!(rec.url(), "a".repeat(183));
+        assert_eq!(rec.url(), "a".repeat(MAX_URL_BYTES - 1));
 
-        let prefix = format!("/{}", "b".repeat(164)); // https://example.com/ (20 bytes) + 164 = 184? exact test:
+        let prefix = format!("/{}", "b".repeat(162));
         let path = format!("{prefix}é");
         let (len, bytes) = TelemetryRecord::encode_url(true, Some("example.com"), &path);
         assert!(
             std::str::from_utf8(&bytes[..len as usize]).is_ok(),
-            "encode_url must never split a multi-byte UTF-8 character across the 184-byte cap"
+            "encode_url must never split a multi-byte UTF-8 character across the 182-byte cap"
         );
     }
 }

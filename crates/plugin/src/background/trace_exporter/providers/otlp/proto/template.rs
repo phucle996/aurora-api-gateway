@@ -5,7 +5,7 @@
 //!                            ├── trace_id / span_id (derived from ingress_time_nanos | request_id)
 //!                            ├── name ("<method> <route_bytes>") ◄── RouteCatalog &[u8]
 //!                            ├── timestamps (fixed64)
-//!                            └── attributes ◄───────────────────── UpstreamCatalog &[u8]
+//!                            └── attributes ◄───────────────────── http_status + ResponseSource
 //! ```
 
 use aurora_observability::{TelemetryBatch, TelemetryRecord};
@@ -229,10 +229,15 @@ impl OtlpTraceProtoEnvelope {
         buf.extend_from_slice(&end_time_unix_nano.to_le_bytes());
 
         // Tag 9: attributes
+        write_int_attribute(
+            buf,
+            b"http.response.status_code",
+            record.http_status as i64,
+        );
         write_str_attribute(
             buf,
-            b"velda.internal_status",
-            record.internal_status.as_bytes(),
+            b"aurora.response.source",
+            record.response_source.as_str().as_bytes(),
         );
         write_str_attribute(buf, b"http.method", method_bytes);
 
@@ -244,23 +249,13 @@ impl OtlpTraceProtoEnvelope {
             write_int_attribute(buf, b"velda.route_id", record.route_id as i64);
         }
 
-        if record.upstream_id != aurora_engine::UNASSIGNED_UPSTREAM_ID {
-            aurora_engine::catalog::with_upstream_bytes(record.upstream_id, |up_bytes| {
-                write_str_attribute(buf, b"net.peer.name", up_bytes);
-            });
-        }
-
         if record.peer_ip != 0 {
             let (ip_buf, ip_len) = aurora_engine::lut::ip::format_ip_bytes(record.peer_ip);
             write_str_attribute(buf, b"net.peer.ip", &ip_buf[..ip_len]);
         }
 
         // Tag 15: status (1 = OK, 2 = ERROR)
-        let status_code = if record.internal_status.is_success() {
-            1
-        } else {
-            2
-        };
+        let status_code = if record.http_status >= 500 { 2 } else { 1 };
         let status_len = 1 + varint_len(status_code);
         buf.push(0x7A);
         write_varint(buf, status_len as u64);
@@ -272,34 +267,42 @@ impl OtlpTraceProtoEnvelope {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aurora_observability::ResponseSource;
     use std::sync::Arc;
 
     #[test]
     fn wire_encode_decode() {
         let route_cat = aurora_engine::catalog::RouteCatalog::build(["/api/health", "/api/orders"]);
         aurora_engine::catalog::set_global_route_catalog(route_cat);
-        let up_cat = aurora_engine::catalog::UpstreamCatalog::build(["orders-cluster"]);
-        aurora_engine::catalog::set_global_upstream_catalog(up_cat);
 
         let mut envelope = OtlpTraceProtoEnvelope::new("order-gateway");
         let mut rec = TelemetryRecord::zeroed();
         rec.ingress_time_nanos = 0x1798_09b1_5174_0000;
         rec.duration_ns = 15_000_000;
         rec.request_id = 0x0a14_1e28_323c_4650;
-        rec.internal_status = aurora_engine::InternalStatus::Completed;
+        rec.http_status = 200;
+        rec.response_source = ResponseSource::Upstream;
         rec.route_id = 0; // first route: "/api/health"
-        rec.upstream_id = 0; // first upstream: "orders-cluster"
         rec.method = aurora_engine::HttpMethod::Get;
         rec.peer_ip = aurora_engine::lut::ip::encode_ipv4_u128(u32::from_be_bytes([10, 20, 30, 40]));
+
+        let mut err_rec = TelemetryRecord::zeroed();
+        err_rec.ingress_time_nanos = 0x1798_09b1_5174_0001;
+        err_rec.duration_ns = 5_000_000;
+        err_rec.request_id = 0x1a14_1e28_323c_4650;
+        err_rec.http_status = 503;
+        err_rec.response_source = ResponseSource::Gateway;
+        err_rec.route_id = 1;
+        err_rec.method = aurora_engine::HttpMethod::Post;
 
         let expected_trace_id = rec.trace_id_bytes();
         let expected_span_id = rec.span_id_bytes();
 
-        let batch = TelemetryBatch::from_arc(Arc::from([rec]));
+        let batch = TelemetryBatch::from_arc(Arc::from([rec, err_rec]));
         let mut out_buf = Vec::new();
         let total = envelope.format_spans_wire(&[batch], &mut out_buf);
 
-        assert_eq!(total, 1);
+        assert_eq!(total, 2);
         assert!(!out_buf.is_empty());
 
         let official = <opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest as prost_otlp::Message>::decode(&out_buf[..])
@@ -324,11 +327,14 @@ mod tests {
         assert_eq!(os.status.as_ref().unwrap().code, 1);
 
         let keys: Vec<&str> = os.attributes.iter().map(|kv| kv.key.as_str()).collect();
-        assert!(keys.contains(&"velda.internal_status"));
+        assert!(keys.contains(&"http.response.status_code"));
+        assert!(keys.contains(&"aurora.response.source"));
         assert!(keys.contains(&"http.method"));
         assert!(keys.contains(&"http.target"));
         assert!(keys.contains(&"velda.route_id"));
-        assert!(keys.contains(&"net.peer.name"));
         assert!(keys.contains(&"net.peer.ip"));
+
+        let os_err = &scope_spans.spans[1];
+        assert_eq!(os_err.status.as_ref().unwrap().code, 2);
     }
 }

@@ -5,11 +5,11 @@
 //!   prebaked_action = b"{\"create\":{\"_index\":\"aurora-logs\"}}\n"  (1-time bake)
 //!
 //! Per-Batch Hot Path (0 serde_json, 0 String allocs, L2 _MM_HINT_T1 prefetch):
-//!   [prebaked_action] + {"@timestamp":<ms>,"timestamp":<ns>,...,"user_agent_os":"..."}\n
+//!   [prebaked_action] + {"@timestamp":<ms>,"timestamp":<ns>,...,"bytes_tx":<n>}\n
 //! ```
 
 use aurora_engine::lut::decimal::{fast_write_u16_ptr, fast_write_u64_ptr};
-use aurora_engine::lut::ip::{fast_write_ip_ptr, fast_write_ipv4_ptr};
+use aurora_engine::lut::ip::fast_write_ip_ptr;
 use aurora_observability::{TelemetryBatch, TelemetryRecord};
 
 use crate::background::log_exporter::config::EsBulkOpType;
@@ -21,20 +21,17 @@ const JSON_PREFIX: &[u8] = b"{\"@timestamp\":";
 const JSON_TS_NS: &[u8] = b",\"timestamp\":";
 const JSON_REQ_ID: &[u8] = b",\"request_id\":\"";
 const JSON_DURATION: &[u8] = b"\",\"duration_ns\":";
+const JSON_GW_DURATION: &[u8] = b",\"gateway_duration_ns\":";
+const JSON_UP_DURATION: &[u8] = b",\"upstream_duration_ns\":";
 const JSON_PEER_IP: &[u8] = b",\"peer_ip\":\"";
-const JSON_UPSTREAM_IP: &[u8] = b"\",\"upstream_ip\":\"";
-const JSON_NONE: &[u8] = b"none";
-const JSON_UPSTREAM_PORT: &[u8] = b"\",\"upstream_port\":";
-const JSON_ROUTE_ID: &[u8] = b",\"route_id\":";
-const JSON_PIPE: &[u8] = b",\"pipe\":\"";
+const JSON_ROUTE_ID: &[u8] = b"\",\"route_id\":";
+const JSON_HTTP_STATUS: &[u8] = b",\"http_status\":";
+const JSON_SOURCE: &[u8] = b",\"source\":\"";
 const JSON_METHOD: &[u8] = b"\",\"method\":\"";
 const JSON_URL: &[u8] = b"\",\"url\":\"";
 const JSON_BYTES_RX: &[u8] = b"\",\"bytes_rx\":";
 const JSON_BYTES_TX: &[u8] = b",\"bytes_tx\":";
-const JSON_INTERNAL_STATUS: &[u8] = b",\"internal_status\":\"";
-const JSON_UA_FAMILY: &[u8] = b"\",\"user_agent_family\":\"";
-const JSON_UA_OS: &[u8] = b"\",\"user_agent_os\":\"";
-const JSON_SUFFIX: &[u8] = b"\"}\n";
+const JSON_SUFFIX: &[u8] = b"}\n";
 
 /// Prebakes the immutable `_bulk` action line once at plugin initialization.
 pub fn prebake_bulk_action_line(op_type: EsBulkOpType, index: &str) -> Vec<u8> {
@@ -134,45 +131,49 @@ pub fn format_bulk_ndjson(
                 ptr = ptr.add(JSON_DURATION.len());
                 ptr = ptr.add(fast_write_u64_ptr(ptr, rec.duration_ns));
 
-                // 5. `,"peer_ip":"`
+                // 5. `,"gateway_duration_ns":`
+                core::ptr::copy_nonoverlapping(
+                    JSON_GW_DURATION.as_ptr(),
+                    ptr,
+                    JSON_GW_DURATION.len(),
+                );
+                ptr = ptr.add(JSON_GW_DURATION.len());
+                ptr = ptr.add(fast_write_u64_ptr(ptr, rec.gateway_duration_ns));
+
+                // 6. `,"upstream_duration_ns":`
+                core::ptr::copy_nonoverlapping(
+                    JSON_UP_DURATION.as_ptr(),
+                    ptr,
+                    JSON_UP_DURATION.len(),
+                );
+                ptr = ptr.add(JSON_UP_DURATION.len());
+                ptr = ptr.add(fast_write_u64_ptr(ptr, rec.upstream_duration_ns));
+
+                // 7. `,"peer_ip":"`
                 core::ptr::copy_nonoverlapping(JSON_PEER_IP.as_ptr(), ptr, JSON_PEER_IP.len());
                 ptr = ptr.add(JSON_PEER_IP.len());
                 ptr = ptr.add(fast_write_ip_ptr(ptr, rec.peer_ip));
 
-                // 6. `","upstream_ip":"`
-                core::ptr::copy_nonoverlapping(
-                    JSON_UPSTREAM_IP.as_ptr(),
-                    ptr,
-                    JSON_UPSTREAM_IP.len(),
-                );
-                ptr = ptr.add(JSON_UPSTREAM_IP.len());
-                if rec.upstream_ip != 0 {
-                    ptr = ptr.add(fast_write_ipv4_ptr(ptr, rec.upstream_ip));
-                } else {
-                    core::ptr::copy_nonoverlapping(JSON_NONE.as_ptr(), ptr, JSON_NONE.len());
-                    ptr = ptr.add(JSON_NONE.len());
-                }
-
-                // 7. `","upstream_port":`
-                core::ptr::copy_nonoverlapping(
-                    JSON_UPSTREAM_PORT.as_ptr(),
-                    ptr,
-                    JSON_UPSTREAM_PORT.len(),
-                );
-                ptr = ptr.add(JSON_UPSTREAM_PORT.len());
-                ptr = ptr.add(fast_write_u16_ptr(ptr, rec.upstream_port));
-
-                // 8. `,"route_id":`
+                // 8. `","route_id":`
                 core::ptr::copy_nonoverlapping(JSON_ROUTE_ID.as_ptr(), ptr, JSON_ROUTE_ID.len());
                 ptr = ptr.add(JSON_ROUTE_ID.len());
                 ptr = ptr.add(fast_write_u16_ptr(ptr, rec.route_id));
 
-                // 9. `,"pipe":"`
-                core::ptr::copy_nonoverlapping(JSON_PIPE.as_ptr(), ptr, JSON_PIPE.len());
-                ptr = ptr.add(JSON_PIPE.len());
-                let pipe = rec.pipe.as_bytes();
-                core::ptr::copy_nonoverlapping(pipe.as_ptr(), ptr, pipe.len());
-                ptr = ptr.add(pipe.len());
+                // 9. `,"http_status":`
+                core::ptr::copy_nonoverlapping(
+                    JSON_HTTP_STATUS.as_ptr(),
+                    ptr,
+                    JSON_HTTP_STATUS.len(),
+                );
+                ptr = ptr.add(JSON_HTTP_STATUS.len());
+                ptr = ptr.add(fast_write_u16_ptr(ptr, rec.http_status));
+
+                // 10. `,"source":"`
+                core::ptr::copy_nonoverlapping(JSON_SOURCE.as_ptr(), ptr, JSON_SOURCE.len());
+                ptr = ptr.add(JSON_SOURCE.len());
+                let src = rec.response_source.as_str().as_bytes();
+                core::ptr::copy_nonoverlapping(src.as_ptr(), ptr, src.len());
+                ptr = ptr.add(src.len());
 
                 // 11. `","method":"`
                 core::ptr::copy_nonoverlapping(JSON_METHOD.as_ptr(), ptr, JSON_METHOD.len());
@@ -196,32 +197,7 @@ pub fn format_bulk_ndjson(
                 ptr = ptr.add(JSON_BYTES_TX.len());
                 ptr = ptr.add(fast_write_u64_ptr(ptr, rec.bytes_tx as u64));
 
-                // 15. `,"internal_status":"`
-                core::ptr::copy_nonoverlapping(
-                    JSON_INTERNAL_STATUS.as_ptr(),
-                    ptr,
-                    JSON_INTERNAL_STATUS.len(),
-                );
-                ptr = ptr.add(JSON_INTERNAL_STATUS.len());
-                let comp = rec.internal_status.as_bytes();
-                core::ptr::copy_nonoverlapping(comp.as_ptr(), ptr, comp.len());
-                ptr = ptr.add(comp.len());
-
-                // 17. `","user_agent_family":"`
-                core::ptr::copy_nonoverlapping(JSON_UA_FAMILY.as_ptr(), ptr, JSON_UA_FAMILY.len());
-                ptr = ptr.add(JSON_UA_FAMILY.len());
-                let fam = rec.ua_family.as_bytes();
-                core::ptr::copy_nonoverlapping(fam.as_ptr(), ptr, fam.len());
-                ptr = ptr.add(fam.len());
-
-                // 18. `","user_agent_os":"`
-                core::ptr::copy_nonoverlapping(JSON_UA_OS.as_ptr(), ptr, JSON_UA_OS.len());
-                ptr = ptr.add(JSON_UA_OS.len());
-                let os = rec.ua_os.as_bytes();
-                core::ptr::copy_nonoverlapping(os.as_ptr(), ptr, os.len());
-                ptr = ptr.add(os.len());
-
-                // 19. `"}\n`
+                // 15. `}\n`
                 core::ptr::copy_nonoverlapping(JSON_SUFFIX.as_ptr(), ptr, JSON_SUFFIX.len());
                 ptr = ptr.add(JSON_SUFFIX.len());
 
@@ -237,7 +213,8 @@ pub fn format_bulk_ndjson(
 mod tests {
     use super::*;
     use std::sync::Arc;
-    use aurora_engine::{HttpMethod, InternalStatus, PipeKind, UaFamily, UaOs};
+    use aurora_engine::HttpMethod;
+    use aurora_observability::ResponseSource;
 
     #[test]
     fn test_bulk_ndjson_formatting() {
@@ -245,15 +222,13 @@ mod tests {
         rec.ingress_time_nanos = 1_732_011_000_123_456_789;
         rec.request_id = 42;
         rec.duration_ns = 12_500;
+        rec.gateway_duration_ns = 2_500;
+        rec.upstream_duration_ns = 10_000;
         rec.peer_ip = 0x0000_0000_0000_0000_0000_FFFF_C0A8_010A;
-        rec.upstream_ip = 0x0A00_0001;
-        rec.upstream_port = 8081;
         rec.route_id = 7;
-        rec.pipe = PipeKind::BufferedH1H1;
+        rec.http_status = 200;
+        rec.response_source = ResponseSource::Upstream;
         rec.method = HttpMethod::Get;
-        rec.internal_status = InternalStatus::Completed;
-        rec.ua_family = UaFamily::Curl;
-        rec.ua_os = UaOs::Linux;
         rec.set_url("/v1/items?a=\"1\"");
 
         let action = prebake_bulk_action_line(EsBulkOpType::Create, "velda-logs");
@@ -271,10 +246,10 @@ mod tests {
         let doc: serde_json::Value = serde_json::from_str(lines.next().unwrap()).unwrap();
         assert_eq!(doc["@timestamp"], 1_732_011_000_123u64);
         assert_eq!(doc["request_id"], "42");
-        assert!(doc.get("internal_code").is_none());
-        assert_eq!(doc["internal_status"], "completed");
-        assert!(doc.get("status_code").is_none());
-        assert!(doc.get("grpc_status").is_none());
+        assert_eq!(doc["http_status"], 200);
+        assert_eq!(doc["source"], "upstream");
+        assert_eq!(doc["gateway_duration_ns"], 2_500);
+        assert_eq!(doc["upstream_duration_ns"], 10_000);
         assert_eq!(doc["peer_ip"], "192.168.1.10");
         assert_eq!(doc["url"], "/v1/items?a=\"1\"");
     }

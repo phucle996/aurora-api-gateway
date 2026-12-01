@@ -54,13 +54,13 @@ impl GlobalMetrics {
         }
     }
 
-    /// Marks a request entering Phase 1 ingress.
+    /// Marks a request entering Phase 1 ingress (multi-writer atomic RMW).
     #[inline(always)]
     pub fn request_enter(&self) {
         self.requests_in_flight.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Marks a request leaving Phase 3 log (saturating at zero).
+    /// Marks a request leaving Phase 3 log (multi-writer atomic CAS, saturating at zero).
     #[inline(always)]
     pub fn request_leave(&self) {
         let _ = self
@@ -68,6 +68,22 @@ impl GlobalMetrics {
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
                 Some(v.saturating_sub(1))
             });
+    }
+
+    /// Marks a request entering Phase 1 ingress on a single-writer NGINX worker process (zero `lock` prefix).
+    #[inline(always)]
+    pub fn request_enter_local(&self) {
+        let cur = self.requests_in_flight.load(Ordering::Relaxed);
+        self.requests_in_flight
+            .store(cur.wrapping_add(1), Ordering::Relaxed);
+    }
+
+    /// Marks a request leaving Phase 3 log on a single-writer NGINX worker process (zero `lock` prefix).
+    #[inline(always)]
+    pub fn request_leave_local(&self) {
+        let cur = self.requests_in_flight.load(Ordering::Relaxed);
+        self.requests_in_flight
+            .store(cur.saturating_sub(1), Ordering::Relaxed);
     }
 
     /// Records a request terminated by an ingress plugin.

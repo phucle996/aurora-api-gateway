@@ -9,13 +9,13 @@
 //! │                           ▼                        ▼                            ▼       │
 //! │                      [L7 Hooks]               [L7 Hooks]                   [L7 Hooks]   │
 //! │                           │                        │                            │       │
-//! │                           └──► Action::{ Continue, Respond, Status, Delay } ◄───┘       │
+//! │                           └──► Action::{ Continue, Respond, Delay } ◄───────────┘       │
 //! └─────────────────────────────────────────────────────────────────────────────────────────┘
 //! ```
 
 use std::time::Duration;
 
-use crate::{l7::response::LocalResponse, lut::InternalStatus};
+use crate::l7::response::LocalResponse;
 
 /// A phase in the Aurora request lifecycle.
 ///
@@ -98,11 +98,7 @@ impl Phase {
 /// 2. `Respond(LocalResponse)`: Short-circuits immediately with an explicit, caller-provided
 ///    HTTP response. Used when a plugin supplies explicit status and body while response
 ///    headers are queued in `req.headers` via `HEADER_FLAG_BYPASS`.
-/// 3. `Status(InternalStatus)`: Protocol-agnostic internal status code (`1 byte`).
-///    Outer protocol pipelines map [`InternalStatus`] into protocol-native external wire
-///    responses, emit `HEADER_FLAG_BYPASS` directives from `HeaderView`, and record this
-///    status directly in observability telemetry.
-/// 4. `Delay { duration, and_then }`: Non-blocking asynchronous sleep (used for chaos fault
+/// 3. `Delay { duration, and_then }`: Non-blocking asynchronous sleep (used for chaos fault
 ///    injection / artificial latency) before evaluating the boxed `and_then` action.
 ///
 /// # Memory Layout
@@ -117,12 +113,6 @@ pub enum Action {
     /// Stop the normal lifecycle and return a response directly
     /// to the client.
     Respond(LocalResponse),
-
-    /// Stop processing with an internal status code.
-    ///
-    /// Outer protocol pipelines translate [`InternalStatus`] into a client-facing
-    /// protocol response while preserving bypass-flagged header directives.
-    Status(InternalStatus),
 
     /// Delay execution for the specified duration before continuing with `and_then`.
     Delay {
@@ -154,12 +144,6 @@ impl Action {
         Self::Respond(response)
     }
 
-    /// Constructs a `Status` action with the given canonical internal status code.
-    #[inline]
-    pub const fn status(status: InternalStatus) -> Self {
-        Self::Status(status)
-    }
-
     /// Returns `true` when processing should continue.
     #[inline]
     pub const fn is_continue(&self) -> bool {
@@ -170,12 +154,6 @@ impl Action {
     #[inline]
     pub const fn is_response(&self) -> bool {
         matches!(self, Self::Respond(_))
-    }
-
-    /// Returns `true` when the hook terminated processing with an [`InternalStatus`].
-    #[inline]
-    pub const fn is_status(&self) -> bool {
-        matches!(self, Self::Status(_))
     }
 
     /// Returns `true` when the action requires a delay before proceeding.
@@ -204,23 +182,15 @@ mod tests {
         let c = Action::r#continue();
         assert!(c.is_continue());
         assert!(!c.is_response());
-        assert!(!c.is_status());
 
         let r = Action::respond(LocalResponse::empty(StatusCode::OK));
         assert!(!r.is_continue());
         assert!(r.is_response());
-        assert!(!r.is_status());
-
-        let st = Action::status(InternalStatus::Forbidden);
-        assert!(!st.is_continue());
-        assert!(!st.is_response());
-        assert!(st.is_status());
-        assert!(!st.is_delay());
+        assert!(!r.is_delay());
 
         let d = Action::delay(Duration::from_millis(100), Action::r#continue());
         assert!(!d.is_continue());
         assert!(!d.is_response());
-        assert!(!d.is_status());
         assert!(d.is_delay());
     }
 }

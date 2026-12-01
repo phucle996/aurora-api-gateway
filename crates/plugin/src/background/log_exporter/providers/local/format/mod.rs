@@ -19,7 +19,7 @@
 //! │        └── format == "text" ──► format_text_records (format/text.rs)                   │
 //! │            (Extended)           ├─ Pre-baked Text chunks                               │
 //! │                                 ├─ Division-free 2-digit ASCII LUT integer conversions │
-//! │                                 └─ Multi-protocol dispatch (HTTP / gRPC / Raw L4)      │
+//! │                                 └─ Unified HTTP access log fields                      │
 //! └────────────────────────────────────────────────────────────────────────────────────────┘
 //! ```
 
@@ -104,8 +104,8 @@ pub fn format_std_log_payload(
 mod tests {
     use super::*;
     use std::sync::Arc;
-    use aurora_engine::{HttpMethod, InternalStatus, PipeKind};
-    use aurora_observability::TelemetryRecord;
+    use aurora_engine::HttpMethod;
+    use aurora_observability::{ResponseSource, TelemetryRecord};
 
     #[test]
     fn test_format_std_log_payload_all_modes() {
@@ -113,20 +113,15 @@ mod tests {
         http_rec.request_id = 0x1234_5678;
         http_rec.ingress_time_nanos = 1_710_000_000_000_000_000;
         http_rec.duration_ns = 250;
+        http_rec.gateway_duration_ns = 50;
+        http_rec.upstream_duration_ns = 200;
         http_rec.peer_ip = aurora_engine::lut::ip::encode_ip_u128("192.168.1.100".parse().unwrap());
-        http_rec.upstream_ip =
-            aurora_engine::lut::ip::encode_upstream_ip_u32("10.0.0.1".parse().unwrap());
-        http_rec.upstream_port = 8080;
         http_rec.bytes_rx = 64;
         http_rec.bytes_tx = 512;
         http_rec.route_id = 1;
-        http_rec.pipe = PipeKind::BufferedH1H1;
-        http_rec.internal_status = InternalStatus::Completed;
+        http_rec.http_status = 200;
+        http_rec.response_source = ResponseSource::Upstream;
         http_rec.method = HttpMethod::Get;
-        let (fam, os, ver) = aurora_engine::lut::classify_user_agent(b"curl/8.6.0");
-        http_rec.ua_family = fam;
-        http_rec.ua_os = os;
-        http_rec.ua_major_version = ver;
 
         let batch: Arc<[TelemetryRecord]> = Arc::from(vec![http_rec]);
         let batches = vec![TelemetryBatch::from_arc(batch)];
@@ -137,22 +132,22 @@ mod tests {
         assert_eq!(count, 1);
         let text_str = String::from_utf8(text_out).unwrap();
         assert!(text_str.contains("192.168.1.100"));
-        assert!(text_str.contains("duration_ns=250 pipe=buffered_h1_h1"));
-        assert!(text_str.contains("internal_status=completed"));
+        assert!(text_str.contains("duration_ns=250 gateway_duration_ns=50 upstream_duration_ns=200 source=upstream"));
+        assert!(text_str.contains("\"GET - HTTP\" 200 512"));
 
         // 2. JSON Format
         let mut json_out = Vec::new();
         let count = format_std_log_payload(&batches, "json", &mut json_out);
         assert_eq!(count, 1);
         let json_str = String::from_utf8(json_out).unwrap();
-        assert!(json_str.contains("\"pipe\":\"buffered_h1_h1\""));
-        assert!(json_str.contains("\"duration_ns\":250"));
-        assert!(!json_str.contains("\"downstream_protocol\""));
-        assert!(!json_str.contains("\"upstream_protocol\""));
-        assert!(!json_str.contains("\"internal_code\""));
-        assert!(json_str.contains("\"internal_status\":\"completed\""));
+        let parsed: serde_json::Value = serde_json::from_str(json_str.trim_end()).unwrap();
+        assert_eq!(parsed["http_status"], 200);
+        assert_eq!(parsed["source"], "upstream");
+        assert_eq!(parsed["duration_ns"], 250);
+        assert_eq!(parsed["gateway_duration_ns"], 50);
+        assert_eq!(parsed["upstream_duration_ns"], 200);
         // 32-char hex request ID check (timestamp_nanos 1_710_000_000_000_000_000 = 0x17bb23f0a5eb0000, id = 0x12345678)
-        assert!(json_str.contains("\"request_id\":\"17bb23f0a5eb00000000000012345678\""));
+        assert_eq!(parsed["request_id"], "17bb23f0a5eb00000000000012345678");
 
         // 3. CLF Format
         let mut clf_out = Vec::new();
@@ -160,7 +155,7 @@ mod tests {
         assert_eq!(count, 1);
         let clf_str = String::from_utf8(clf_out).unwrap();
         assert!(clf_str.contains(
-            "192.168.1.100 - - [2024-03-09T16:00:00Z] \"GET - http/1.1\" completed 512\n"
+            "192.168.1.100 - - [2024-03-09T16:00:00Z] \"GET - HTTP\" 200 512\n"
         ));
     }
 }

@@ -9,14 +9,15 @@
 //! │    ▼ Read req.state.{is_tls, ja4} inside 64B L1d RequestState cache line                │
 //! │    ├── !is_tls (plaintext listener) ─────────────────────► Action::Continue             │
 //! │    └── is_tls == true                                                                   │
-//! │          ├── ja4 == 0 (fail-closed) ─────────────────────► Action::Status(Forbidden)    │
+//! │          ├── ja4 == 0 (fail-closed) ─────────────────────► Action::Respond(403)       │
 //! │          └── Scan/BSearch denied_ids: Box<[u64]>                                        │
-//! │                ├── Match    ─────────────────────────────► Action::Status(Forbidden)    │
+//! │                ├── Match    ─────────────────────────────► Action::Respond(403)       │
 //! │                └── No Match ─────────────────────────────► Action::Continue             │
 //! └─────────────────────────────────────────────────────────────────────────────────────────┘
 //! ```
 
-use aurora_engine::{Action, InternalStatus, L7Request};
+use aurora_engine::{Action, L7Request, LocalResponse};
+use http::StatusCode;
 
 use crate::capability::{AccessLevel, PluginCapability, SupportedProtocols};
 use crate::config::PluginConfig;
@@ -96,7 +97,10 @@ impl PreUpstreamPlugin for Ja4FilterPlugin {
         }
         let ja4 = req.state.ja4;
         if ja4 == 0 || self.is_denied(ja4) {
-            return Action::Status(InternalStatus::IpBlocked);
+            return Action::Respond(LocalResponse::json_error(
+                StatusCode::FORBIDDEN,
+                br#"{"error":"ip_blocked"}"#,
+            ));
         }
         Action::Continue
     }
@@ -151,17 +155,23 @@ mod tests {
 
         // Matching canonical JA4 string on TLS -> Reject
         let mut req1 = make_req(true, fp_id);
-        assert!(matches!(
-            plugin.on_upstream_request(&mut req1, &mut target),
-            Action::Status(InternalStatus::IpBlocked)
-        ));
+        match plugin.on_upstream_request(&mut req1, &mut target) {
+            Action::Respond(resp) => {
+                assert_eq!(resp.status, StatusCode::FORBIDDEN);
+                assert_eq!(resp.body.as_slice(), br#"{"error":"ip_blocked"}"#);
+            }
+            other => panic!("Expected Action::Respond(403 ip_blocked), got {other:?}"),
+        }
 
         // Matching hex ID on TLS -> Reject
         let mut req2 = make_req(true, hex_id);
-        assert!(matches!(
-            plugin.on_upstream_request(&mut req2, &mut target),
-            Action::Status(InternalStatus::IpBlocked)
-        ));
+        match plugin.on_upstream_request(&mut req2, &mut target) {
+            Action::Respond(resp) => {
+                assert_eq!(resp.status, StatusCode::FORBIDDEN);
+                assert_eq!(resp.body.as_slice(), br#"{"error":"ip_blocked"}"#);
+            }
+            other => panic!("Expected Action::Respond(403 ip_blocked), got {other:?}"),
+        }
 
         // Non-matching JA4 on TLS -> Continue
         let mut req3 = make_req(
@@ -182,10 +192,13 @@ mod tests {
 
         // TLS listener missing JA4 (is_tls=true, ja4=0) -> Fail-closed Reject
         let mut req_tls_missing = make_req(true, 0);
-        assert!(matches!(
-            plugin.on_upstream_request(&mut req_tls_missing, &mut target),
-            Action::Status(InternalStatus::IpBlocked)
-        ));
+        match plugin.on_upstream_request(&mut req_tls_missing, &mut target) {
+            Action::Respond(resp) => {
+                assert_eq!(resp.status, StatusCode::FORBIDDEN);
+                assert_eq!(resp.body.as_slice(), br#"{"error":"ip_blocked"}"#);
+            }
+            other => panic!("Expected Action::Respond(403 ip_blocked), got {other:?}"),
+        }
     }
 
     #[test]
@@ -198,10 +211,13 @@ mod tests {
         let mut target = 0u32;
 
         let mut req_hit = make_req(true, 32_007);
-        assert!(matches!(
-            plugin.on_upstream_request(&mut req_hit, &mut target),
-            Action::Status(InternalStatus::IpBlocked)
-        ));
+        match plugin.on_upstream_request(&mut req_hit, &mut target) {
+            Action::Respond(resp) => {
+                assert_eq!(resp.status, StatusCode::FORBIDDEN);
+                assert_eq!(resp.body.as_slice(), br#"{"error":"ip_blocked"}"#);
+            }
+            other => panic!("Expected Action::Respond(403 ip_blocked), got {other:?}"),
+        }
 
         let mut req_miss = make_req(true, 32_008);
         assert!(matches!(

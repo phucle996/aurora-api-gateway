@@ -197,6 +197,11 @@ impl TelemetryStore {
         )
     }
 
+    /// Creates a single-worker telemetry store (1 SPSC ring + 1 SubPool) for multi-process NGINX workers.
+    pub fn single_worker() -> Self {
+        Self::with_cores_and_capacity(1, DEFAULT_CORE_RING_CAPACITY)
+    }
+
     /// Creates a store for explicit core count and per-core ring capacity.
     pub fn with_cores_and_capacity(cores: usize, ring_capacity: usize) -> Self {
         Self::with_hardware(cores, ring_capacity, 0)
@@ -227,6 +232,12 @@ impl TelemetryStore {
     #[inline(always)]
     pub fn emit(&self, record: &TelemetryRecord) -> bool {
         self.emit_on_core(current_worker_lane(), record)
+    }
+
+    /// Returns `true` when at least one background log/trace exporter is subscribed.
+    #[inline(always)]
+    pub fn has_subscribers(&self) -> bool {
+        self.active_subscriber_count.load(Ordering::Relaxed) > 0
     }
 
     /// Emits a 256-byte [`TelemetryRecord`] onto an explicit worker core's SPSC ring.
@@ -432,8 +443,10 @@ mod tests {
 
     #[test]
     fn proof_observability_bug_concurrent_emit_aliased_shard_and_zero_flush() {
-        let store = Arc::new(TelemetryStore::with_cores_and_capacity(1, 4096));
+        let store = Arc::new(TelemetryStore::single_worker());
+        assert!(!store.has_subscribers());
         let sub = store.subscribe(256);
+        assert!(store.has_subscribers());
 
         // Exhaust subpool slots to also exercise heap-fallback flush_lane(0, 0) path.
         let mut held = Vec::new();
@@ -490,5 +503,15 @@ mod tests {
             drained, 2000,
             "aliased multi-thread emitters on 1-shard TelemetryStore must never lose records"
         );
+    }
+
+    #[test]
+    fn test_telemetry_has_subscribers_lifecycle() {
+        let store = Arc::new(TelemetryStore::single_worker());
+        assert!(!store.has_subscribers());
+        let sub = store.subscribe(16);
+        assert!(store.has_subscribers());
+        drop(sub);
+        assert!(!store.has_subscribers());
     }
 }

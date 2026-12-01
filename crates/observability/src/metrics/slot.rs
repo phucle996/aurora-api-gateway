@@ -1,102 +1,95 @@
 //! Cacheline-Aligned Per-Core Gateway Metrics Slot (`aurora_observability::metrics::slot`).
 //!
 //! ```text
-//!   GatewaySlot (#[repr(C, align(64))], 1 slot per worker core)
-//!     |-- 0..8    : status_mask    (AtomicU64 bit i set iff status_counts[i] > 0)
-//!     |-- 8..336  : status_counts  ([AtomicU64; InternalStatus::COUNT])
-//!     '-- 336..592: counters       ([AtomicU64; 32], 256 B)
-//!                     |-- [ 0..2  ] bytes_in, bytes_out
-//!                     |-- [ 2..6  ] http_gw_{2xx,3xx,4xx,5xx}
-//!                     |-- [ 6..10 ] http_up_{2xx,3xx,4xx,5xx}
-//!                     |-- [10..17 ] request_dur  (<=1ms..>1000ms)
-//!                     |-- [17..24 ] gateway_dur  (<=100us..>50ms)
-//!                     |-- [24..31 ] upstream_dur (<=1ms..>1000ms; Upstream only)
-//!                     '-- [  31   ] alignment pad (0)
+//!   GatewaySlot (#[repr(C, align(64))], 0x2140 = 8,512 B = 133 cache lines)
+//!     |-- 0x0000..0x0040 : gateway_status_mask    ([AtomicU64; 8],   64 B =  1 CL)
+//!     |-- 0x0040..0x0080 : upstream_status_mask   ([AtomicU64; 8],   64 B =  1 CL)
+//!     |-- 0x0080..0x0140 : counters               ([AtomicU64; 24], 192 B =  3 CL)
+//!     |                      |-- [ 0..2  ] bytes_in, bytes_out
+//!     |                      |-- [ 2..9  ] request_dur  (<=1ms..>1000ms)
+//!     |                      |-- [ 9..16 ] gateway_dur  (<=100us..>50ms)
+//!     |                      |-- [16..23 ] upstream_dur (<=1ms..>1000ms; Upstream only)
+//!     |                      '-- [  23   ] alignment pad (0)
+//!     |-- 0x0140..0x1140 : gateway_status_counts  ([AtomicU64; 512], 4 KiB = 64 CL)
+//!     '-- 0x1140..0x2140 : upstream_status_counts ([AtomicU64; 512], 4 KiB = 64 CL)
 //!
-//!   record_request(&sample)
-//!     |-- status_counts[idx] += 1 (Relaxed)
-//!     |-- bytes_in/out, http_{gw|up}_{2xx..5xx}, 3-layer latency buckets (Relaxed)
-//!     '-- if (status_mask & bit) == 0 -> status_mask.fetch_or(bit, Release)
+//!   record_request(&sample) / record_request_single_writer(&sample)
+//!     |-- branchless predicate-sum latency buckets (zero jb ladders)
+//!     |-- exact HTTP slot (http_status_to_slot(http_status))
+//!     '-- single-writer worker path emits zero `lock` prefixes (SWMR safe with Relaxed loads/stores)
 //! ```
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use aurora_engine::lut::InternalStatus;
-
 use super::counter::GATEWAY_COUNTERS_LEN;
-use super::types::{RequestMetricsSample, ResponseSource};
+use super::types::{
+    HTTP_STATUS_ARRAY_LEN, HTTP_STATUS_SLOTS, RequestMetricsSample, ResponseSource,
+    STATUS_MASK_WORDS, http_status_to_slot,
+};
 
-// Compile-time guard: 64-bit `status_mask` accommodates up to 64 states.
-const _: () = assert!(InternalStatus::COUNT <= 64);
+// Compile-time guard: 8 x 64-bit mask words accommodate all 501 active slots inside 512 aligned slots.
+const _: () = assert!(STATUS_MASK_WORDS * 64 == HTTP_STATUS_ARRAY_LEN);
+const _: () = assert!(HTTP_STATUS_ARRAY_LEN >= HTTP_STATUS_SLOTS);
 
 pub const IDX_BYTES_IN: usize = 0;
 pub const IDX_BYTES_OUT: usize = 1;
 
-pub const IDX_HTTP_GW_2XX: usize = 2;
-pub const IDX_HTTP_GW_3XX: usize = 3;
-pub const IDX_HTTP_GW_4XX: usize = 4;
-pub const IDX_HTTP_GW_5XX: usize = 5;
-
-pub const IDX_HTTP_UP_2XX: usize = 6;
-pub const IDX_HTTP_UP_3XX: usize = 7;
-pub const IDX_HTTP_UP_4XX: usize = 8;
-pub const IDX_HTTP_UP_5XX: usize = 9;
-
-pub const IDX_REQ_DUR_BASE: usize = 10;
-pub const IDX_GW_DUR_BASE: usize = 17;
-pub const IDX_UP_DUR_BASE: usize = 24;
-pub const IDX_PAD: usize = 31;
+pub const IDX_REQ_DUR_BASE: usize = 2;
+pub const IDX_GW_DUR_BASE: usize = 9;
+pub const IDX_UP_DUR_BASE: usize = 16;
+pub const IDX_PAD: usize = 23;
 
 #[inline(always)]
-const fn ms_latency_bucket_offset(ns: u64) -> usize {
-    if ns <= 1_000_000 {
-        0
-    } else if ns <= 5_000_000 {
-        1
-    } else if ns <= 10_000_000 {
-        2
-    } else if ns <= 50_000_000 {
-        3
-    } else if ns <= 250_000_000 {
-        4
-    } else if ns <= 1_000_000_000 {
-        5
-    } else {
-        6
-    }
+pub(crate) const fn ms_latency_bucket_offset(ns: u64) -> usize {
+    (ns > 1_000_000) as usize
+        + (ns > 5_000_000) as usize
+        + (ns > 10_000_000) as usize
+        + (ns > 50_000_000) as usize
+        + (ns > 250_000_000) as usize
+        + (ns > 1_000_000_000) as usize
 }
 
 #[inline(always)]
-const fn gw_latency_bucket_offset(ns: u64) -> usize {
-    if ns <= 100_000 {
-        0
-    } else if ns <= 500_000 {
-        1
-    } else if ns <= 1_000_000 {
-        2
-    } else if ns <= 5_000_000 {
-        3
-    } else if ns <= 10_000_000 {
-        4
-    } else if ns <= 50_000_000 {
-        5
+pub(crate) const fn gw_latency_bucket_offset(ns: u64) -> usize {
+    (ns > 100_000) as usize
+        + (ns > 500_000) as usize
+        + (ns > 1_000_000) as usize
+        + (ns > 5_000_000) as usize
+        + (ns > 10_000_000) as usize
+        + (ns > 50_000_000) as usize
+}
+
+#[inline(always)]
+fn add_slot_u64<const ATOMIC_RMW: bool>(slot: &AtomicU64, delta: u64) {
+    if ATOMIC_RMW {
+        slot.fetch_add(delta, Ordering::Relaxed);
     } else {
-        6
+        slot.store(slot.load(Ordering::Relaxed).wrapping_add(delta), Ordering::Relaxed);
     }
 }
 
-/// Cacheline-aligned per-core atomic metrics slot for gateway HTTP telemetry.
+/// Cacheline-aligned per-core atomic metrics slot for exact HTTP status and 3-layer latency telemetry.
 #[repr(C, align(64))]
 pub struct GatewaySlot {
-    /// Bitmask where bit `i` is set once `status_counts[i]` has been incremented at least once.
-    pub status_mask: AtomicU64,
-    /// Per-state monotonic request counters indexed by `InternalStatus as usize`.
-    pub status_counts: [AtomicU64; InternalStatus::COUNT],
-    /// Contiguous bandwidth, HTTP status-class, and 3-layer latency histogram counters.
+    /// Occupancy bitmap for `gateway_status_counts` (`1` bit per observed status slot).
+    pub gateway_status_mask: [AtomicU64; STATUS_MASK_WORDS],
+    /// Occupancy bitmap for `upstream_status_counts` (`1` bit per observed status slot).
+    pub upstream_status_mask: [AtomicU64; STATUS_MASK_WORDS],
+    /// Contiguous bandwidth and 3-layer latency histogram counters (starts at offset 128, 3 CLs).
     pub counters: [AtomicU64; GATEWAY_COUNTERS_LEN],
+    /// Exact per-status monotonic request counters for gateway-originated responses (4 KiB = 64 CLs).
+    pub gateway_status_counts: [AtomicU64; HTTP_STATUS_ARRAY_LEN],
+    /// Exact per-status monotonic request counters for upstream-originated responses (4 KiB = 64 CLs).
+    pub upstream_status_counts: [AtomicU64; HTTP_STATUS_ARRAY_LEN],
 }
 
 const _: () = assert!(std::mem::align_of::<GatewaySlot>() == 64);
+const _: () = assert!(std::mem::offset_of!(GatewaySlot, gateway_status_mask) == 0);
+const _: () = assert!(std::mem::offset_of!(GatewaySlot, upstream_status_mask) == 64);
+const _: () = assert!(std::mem::offset_of!(GatewaySlot, counters) == 128);
+const _: () = assert!(std::mem::offset_of!(GatewaySlot, gateway_status_counts) == 320);
+const _: () = assert!(std::mem::offset_of!(GatewaySlot, upstream_status_counts) == 4416);
+const _: () = assert!(std::mem::size_of::<GatewaySlot>() == 8512);
 
 impl Default for GatewaySlot {
     fn default() -> Self {
@@ -108,71 +101,109 @@ impl GatewaySlot {
     /// Creates a new zeroed gateway metrics slot.
     pub const fn new() -> Self {
         Self {
-            status_mask: AtomicU64::new(0),
-            status_counts: [const { AtomicU64::new(0) }; InternalStatus::COUNT],
+            gateway_status_mask: [const { AtomicU64::new(0) }; STATUS_MASK_WORDS],
+            upstream_status_mask: [const { AtomicU64::new(0) }; STATUS_MASK_WORDS],
             counters: [const { AtomicU64::new(0) }; GATEWAY_COUNTERS_LEN],
+            gateway_status_counts: [const { AtomicU64::new(0) }; HTTP_STATUS_ARRAY_LEN],
+            upstream_status_counts: [const { AtomicU64::new(0) }; HTTP_STATUS_ARRAY_LEN],
         }
     }
 
-    /// Records a single completed request into this core-local slot without locks.
     #[inline(always)]
-    pub fn record_request(&self, sample: &RequestMetricsSample) {
-        let idx = sample.internal_status as usize;
-        self.status_counts[idx].fetch_add(1, Ordering::Relaxed);
-
+    fn record_request_inner<const ATOMIC_RMW: bool>(&self, sample: &RequestMetricsSample) {
         if sample.bytes_in > 0 {
-            self.counters[IDX_BYTES_IN].fetch_add(sample.bytes_in, Ordering::Relaxed);
+            add_slot_u64::<ATOMIC_RMW>(&self.counters[IDX_BYTES_IN], sample.bytes_in);
         }
         if sample.bytes_out > 0 {
-            self.counters[IDX_BYTES_OUT].fetch_add(sample.bytes_out, Ordering::Relaxed);
+            add_slot_u64::<ATOMIC_RMW>(&self.counters[IDX_BYTES_OUT], sample.bytes_out);
         }
 
-        let http_idx = match (sample.source, sample.http_status / 100) {
-            (ResponseSource::Gateway, 2) => Some(IDX_HTTP_GW_2XX),
-            (ResponseSource::Gateway, 3) => Some(IDX_HTTP_GW_3XX),
-            (ResponseSource::Gateway, 4) => Some(IDX_HTTP_GW_4XX),
-            (ResponseSource::Gateway, 5) => Some(IDX_HTTP_GW_5XX),
-            (ResponseSource::Upstream, 2) => Some(IDX_HTTP_UP_2XX),
-            (ResponseSource::Upstream, 3) => Some(IDX_HTTP_UP_3XX),
-            (ResponseSource::Upstream, 4) => Some(IDX_HTTP_UP_4XX),
-            (ResponseSource::Upstream, 5) => Some(IDX_HTTP_UP_5XX),
-            _ => None,
+        let idx = http_status_to_slot(sample.http_status);
+        let word = idx >> 6;
+        let bit = 1u64 << (idx & 63);
+        let (masks, counts) = match sample.source {
+            ResponseSource::Gateway => (&self.gateway_status_mask, &self.gateway_status_counts),
+            ResponseSource::Upstream => (&self.upstream_status_mask, &self.upstream_status_counts),
         };
-        if let Some(cidx) = http_idx {
-            self.counters[cidx].fetch_add(1, Ordering::Relaxed);
-        }
+        add_slot_u64::<ATOMIC_RMW>(&counts[idx], 1);
 
         let req_bucket = IDX_REQ_DUR_BASE + ms_latency_bucket_offset(sample.request_duration_ns);
-        self.counters[req_bucket].fetch_add(1, Ordering::Relaxed);
+        add_slot_u64::<ATOMIC_RMW>(&self.counters[req_bucket], 1);
 
         let gw_bucket = IDX_GW_DUR_BASE + gw_latency_bucket_offset(sample.gateway_duration_ns);
-        self.counters[gw_bucket].fetch_add(1, Ordering::Relaxed);
+        add_slot_u64::<ATOMIC_RMW>(&self.counters[gw_bucket], 1);
 
         if sample.source == ResponseSource::Upstream {
             let up_bucket = IDX_UP_DUR_BASE + ms_latency_bucket_offset(sample.upstream_duration_ns);
-            self.counters[up_bucket].fetch_add(1, Ordering::Relaxed);
+            add_slot_u64::<ATOMIC_RMW>(&self.counters[up_bucket], 1);
         }
 
-        // Publish bitmask last with Release so readers observing status_mask (Acquire) see all updates.
-        let bit = 1u64 << idx;
-        if (self.status_mask.load(Ordering::Relaxed) & bit) == 0 {
-            self.status_mask.fetch_or(bit, Ordering::Release);
-        }
-    }
-
-    /// Accumulates active status counters indicated by `mask` directly into `dst`.
-    #[inline(always)]
-    pub fn accumulate_status_counts(&self, mut mask: u64, dst: &mut [u64; InternalStatus::COUNT]) {
-        while mask != 0 {
-            let idx = mask.trailing_zeros() as usize;
-            mask &= mask - 1;
-            if idx < InternalStatus::COUNT {
-                dst[idx] = dst[idx].saturating_add(self.status_counts[idx].load(Ordering::Relaxed));
+        // Publish bitmask last with Release so readers observing Acquire see prior counter stores.
+        let mask_cur = masks[word].load(Ordering::Relaxed);
+        if (mask_cur & bit) == 0 {
+            if ATOMIC_RMW {
+                masks[word].fetch_or(bit, Ordering::Release);
+            } else {
+                masks[word].store(mask_cur | bit, Ordering::Release);
             }
         }
     }
 
-    /// Loads all 32 counters from this slot into `dst` with relaxed ordering.
+    /// Records a single completed request safely across concurrent writers on the same slot.
+    #[inline(always)]
+    pub fn record_request(&self, sample: &RequestMetricsSample) {
+        self.record_request_inner::<true>(sample);
+    }
+
+    /// Records a single completed request from the sole owning NGINX worker thread (SWMR, zero `lock`).
+    #[inline(always)]
+    pub fn record_request_single_writer(&self, sample: &RequestMetricsSample) {
+        self.record_request_inner::<false>(sample);
+    }
+
+    /// Loads both 8-word status bitmasks using `Acquire` ordering.
+    #[inline]
+    pub fn load_masks(&self) -> ([u64; STATUS_MASK_WORDS], [u64; STATUS_MASK_WORDS]) {
+        let mut gw = [0u64; STATUS_MASK_WORDS];
+        let mut up = [0u64; STATUS_MASK_WORDS];
+        for i in 0..STATUS_MASK_WORDS {
+            gw[i] = self.gateway_status_mask[i].load(Ordering::Acquire);
+            up[i] = self.upstream_status_mask[i].load(Ordering::Acquire);
+        }
+        (gw, up)
+    }
+
+    /// Returns `true` if any bit is set in `mask`.
+    #[inline(always)]
+    pub fn has_any_bit(mask: &[u64; STATUS_MASK_WORDS]) -> bool {
+        (mask[0] | mask[1] | mask[2] | mask[3] | mask[4] | mask[5] | mask[6] | mask[7]) != 0
+    }
+
+    /// Accumulates active status counters indicated by `mask` for `source` directly into `dst`.
+    #[inline]
+    pub fn accumulate_status_counts(
+        &self,
+        source: ResponseSource,
+        mask: &[u64; STATUS_MASK_WORDS],
+        dst: &mut [u64; HTTP_STATUS_ARRAY_LEN],
+    ) {
+        let counts = match source {
+            ResponseSource::Gateway => &self.gateway_status_counts,
+            ResponseSource::Upstream => &self.upstream_status_counts,
+        };
+        for (word_idx, &word) in mask.iter().enumerate() {
+            let mut m = word;
+            let base = word_idx << 6;
+            while m != 0 {
+                let bit = m.trailing_zeros() as usize;
+                m &= m - 1;
+                let idx = base + bit;
+                dst[idx] = dst[idx].saturating_add(counts[idx].load(Ordering::Relaxed));
+            }
+        }
+    }
+
+    /// Loads all 24 transport/histogram counters from this slot into `dst` with relaxed ordering.
     #[inline(always)]
     pub fn load_counters(&self, dst: &mut [u64; GATEWAY_COUNTERS_LEN]) {
         let mut i = 0;
