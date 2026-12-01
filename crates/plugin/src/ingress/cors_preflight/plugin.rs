@@ -227,16 +227,35 @@ impl CorsPreflightPlugin {
             return Action::Status(InternalStatus::Forbidden);
         }
 
-        // 6. Emit bypass directives directly into phase buffer
-        let origin_copy = if self.allow_credentials || !self.allow_all_origins {
-            Some(origin_val.to_vec())
+        // 6. Emit bypass directives directly into phase buffer (stack scratch <= 512B; cold Vec only above)
+        let mut orig_stack = [0u8; 512];
+        let mut orig_heap = Vec::new();
+        let orig_need_slice: Option<&[u8]> = if self.allow_credentials || !self.allow_all_origins {
+            if origin_val.len() <= orig_stack.len() {
+                orig_stack[..origin_val.len()].copy_from_slice(origin_val);
+                Some(&orig_stack[..origin_val.len()])
+            } else {
+                orig_heap.extend_from_slice(origin_val);
+                Some(&orig_heap)
+            }
         } else {
             None
         };
-        let req_headers_copy = if self.allow_all_headers {
+
+        let mut req_hdr_stack = [0u8; 512];
+        let mut req_hdr_heap = Vec::new();
+        let req_headers_slice: Option<&[u8]> = if self.allow_all_headers {
             req.headers
                 .get(ACCESS_CONTROL_REQUEST_HEADERS)
-                .map(|v| v.to_vec())
+                .map(|v| {
+                    if v.len() <= req_hdr_stack.len() {
+                        req_hdr_stack[..v.len()].copy_from_slice(v);
+                        &req_hdr_stack[..v.len()]
+                    } else {
+                        req_hdr_heap.extend_from_slice(v);
+                        req_hdr_heap.as_slice()
+                    }
+                })
         } else {
             None
         };
@@ -245,7 +264,7 @@ impl CorsPreflightPlugin {
             req.headers.insert_bypass(k, v.as_bytes());
         }
 
-        if let Some(ref orig) = origin_copy {
+        if let Some(orig) = orig_need_slice {
             req.headers
                 .insert_bypass(ACCESS_CONTROL_ALLOW_ORIGIN, orig);
         } else {
@@ -253,7 +272,7 @@ impl CorsPreflightPlugin {
                 .insert_bypass_static(b"access-control-allow-origin", b"*");
         }
 
-        if let Some(ref rh) = req_headers_copy {
+        if let Some(rh) = req_headers_slice {
             req.headers
                 .insert_bypass(ACCESS_CONTROL_ALLOW_HEADERS, rh);
         }

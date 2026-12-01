@@ -81,9 +81,6 @@ jobs:
       - name: Cargo cache
         uses: Swatinem/rust-cache@v2
 
-      - name: Build compiler binary
-        run: cargo build --locked -p aurora-engine --bin aurora-compile --release
-
       - name: Ensure embedded UI assets exist
         run: |
           mkdir -p control-plane/internal/console/dist
@@ -97,8 +94,6 @@ jobs:
 
       - name: Run Go unit and integration tests
         working-directory: control-plane
-        env:
-          AURORA_TEST_COMPILER: ${{ github.workspace }}/target/release/aurora-compile
         run: go test -count=1 ./...
 
   nginx-module-integration:

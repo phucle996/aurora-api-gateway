@@ -118,7 +118,7 @@ impl CpuStatSampler {
             return 0.0;
         }
 
-        let idle = fields[3] + fields[4]; // idle + iowait
+        let idle = fields[3].saturating_add(fields[4]); // idle + iowait
         let mut total = 0u64;
         for val in &fields[..field_idx] {
             total = total.saturating_add(*val);
@@ -210,9 +210,12 @@ pub fn sample_memory_optimal() -> (u64, u64, f64) {
     let mut info = std::mem::MaybeUninit::<libc::sysinfo>::uninit();
     if unsafe { libc::sysinfo(info.as_mut_ptr()) } == 0 {
         let s = unsafe { info.assume_init() };
-        let unit = s.mem_unit as u64;
-        let total = s.totalram * unit;
-        let free = (s.freeram + s.bufferram) * unit;
+        let unit = u64::from(s.mem_unit);
+        let total = s.totalram.saturating_mul(unit);
+        let free = s
+            .freeram
+            .saturating_add(s.bufferram)
+            .saturating_mul(unit);
         let used = total.saturating_sub(free);
         let ratio = if total > 0 {
             (used as f64 / total as f64).clamp(0.0, 1.0)

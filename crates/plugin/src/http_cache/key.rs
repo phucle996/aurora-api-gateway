@@ -15,7 +15,7 @@ use std::hash::Hasher;
 
 use http::header::HeaderName;
 use rustc_hash::FxHasher;
-use aurora_engine::buffer::header::HeaderKey;
+use aurora_engine::HeaderKey;
 use aurora_engine::lut::HttpMethod;
 use aurora_engine::HeaderView;
 

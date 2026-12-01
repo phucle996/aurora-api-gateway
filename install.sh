@@ -376,7 +376,6 @@ fi
 # ── Binaries ───────────────────────────────────────────────────────────────────
 echo "==> Installing Aurora API Gateway binaries..."
 install -m 755 "${PAYLOAD_DIR}/bin/aurora-controller"     /usr/local/bin/aurora-controller
-install -m 755 "${PAYLOAD_DIR}/bin/aurora-compile"        /usr/local/bin/aurora-compile
 if [ -f "${PAYLOAD_DIR}/bin/aurora-control-worker" ]; then
   install -m 755 "${PAYLOAD_DIR}/bin/aurora-control-worker" /usr/local/bin/aurora-control-worker
 fi

@@ -1,22 +1,30 @@
 //! Phase 1 Hook: `aurora_phase_ingress` (`ffi::ingress`).
+//!
+//! ```text
+//!   aurora_phase_ingress(in_ptr, out_ptr)
+//!     '-> run_ingress_inner (small stack: ID + space + lookup_plan)
+//!           |-- no space / no route / ingress_len == 0 --> emit X-Request-Id, ALLOW (0)
+//!           '-- ingress_len > 0 --> run_ingress_plugins [#[inline(never)]]
+//!                                     '-> RawHeaderStorage + L7Request + space.run_ingress
+//! ```
 
 use crate::abi::{
-    AURORA_HEADER_OP_SET, AURORA_INGRESS_ALLOW, AURORA_INGRESS_MAX_BODY_BYTES,
-    AURORA_INGRESS_RESPOND, AURORA_MAX_HEADERS, AURORA_RAW_HEADER_STACK_CAP,
+    AURORA_HEADER_OP_SET, AURORA_INGRESS_ALLOW, AURORA_INGRESS_IN_BODY_TRUNCATED,
+    AURORA_INGRESS_MAX_BODY_BYTES, AURORA_INGRESS_RESPOND, AURORA_MAX_HEADERS,
     AURORA_RESPOND_CACHE_HIT, AURORA_RESPOND_REDIRECT, AURORA_RESPOND_STATUS, AuroraHeader,
-    AuroraIngressInput, AuroraIngressOutcome, AuroraSha256Ctx, alloc_and_copy, c_slice,
-    emit_directives, load_raw_headers, push_synthetic_raw_header, raw_headers_view,
+    AuroraIngressInput, AuroraIngressOutcome, AuroraSha256Ctx, DropInPlace, RawHeaderStorage,
+    alloc_and_copy, c_slice, emit_directives,
 };
 use crate::lifecycle::load_active_space;
-use aurora_engine::header::RawHeader;
 use aurora_engine::lut::STATUS_SPECS;
 use aurora_engine::request_id::{entropy, next_request_id, timestamp_nanos};
-use aurora_engine::{Action, Body, L7Request, X_REQUEST_ID, current_unix_nano};
+use aurora_engine::{Action, Body, L7Request, X_REQUEST_ID};
 use aurora_observability::global_metrics_ref;
 use aurora_plugin::ingress::hmac_auth::canonical::{
     streaming_sha256_finish, streaming_sha256_init, streaming_sha256_update,
 };
-use bytes::Bytes;
+use bytes::{BufMut, Bytes, BytesMut};
+use http::uri::PathAndQuery;
 use http::{Method, Uri, Version};
 use std::mem::MaybeUninit;
 
@@ -141,13 +149,14 @@ pub unsafe extern "C" fn aurora_phase_ingress(
 
 unsafe fn run_ingress_inner(input: &AuroraIngressInput, out: &mut AuroraIngressOutcome) -> u32 {
     // Always mint request identity first, before routing or plugin execution.
-    let ingress_ns = current_unix_nano();
+    let ingress_ns = aurora_engine::clock::now_unix_nanos();
     let (req_id_u128, req_id_hdr) = next_request_id(ingress_ns);
     out.request_id = entropy(req_id_u128);
     out.ingress_time_nanos = timestamp_nanos(req_id_u128);
 
     let Some(space) = load_active_space() else {
         out.action = AURORA_INGRESS_ALLOW;
+        out.plan_id = u32::MAX;
         unsafe {
             emit_single_header(
                 input.alloc_ctx,
@@ -200,22 +209,76 @@ unsafe fn run_ingress_inner(input: &AuroraIngressInput, out: &mut AuroraIngressO
         return 0;
     }
 
+    let ctx = IngressExecCtx {
+        input,
+        space: &space,
+        plan_id,
+        host_bytes,
+        path_bytes,
+        ingress_ns,
+        req_id_hdr: req_id_hdr.as_bytes(),
+    };
+    unsafe { run_ingress_plugins(&ctx, out) }
+}
+
+struct IngressExecCtx<'a> {
+    input: &'a AuroraIngressInput,
+    space: &'a aurora_plugin::CompiledGatewaySpace,
+    plan_id: u32,
+    host_bytes: &'a [u8],
+    path_bytes: &'a [u8],
+    ingress_ns: u64,
+    req_id_hdr: &'a [u8],
+}
+
+/// Isolated `#[inline(never)]` slow frame keeps `RawHeaderStorage` and `L7Request`
+/// stack probing out of pass-through `aurora_phase_ingress` fast paths.
+#[inline(never)]
+unsafe fn run_ingress_plugins(ctx: &IngressExecCtx<'_>, out: &mut AuroraIngressOutcome) -> u32 {
+    let input = ctx.input;
+    let space = ctx.space;
+    let plan_id = ctx.plan_id;
+    let host_bytes = ctx.host_bytes;
+    let path_bytes = ctx.path_bytes;
+    let ingress_ns = ctx.ingress_ns;
+    let req_id_hdr = ctx.req_id_hdr;
+
     let method = Method::from_bytes(unsafe { c_slice(input.method, input.method_len) })
         .unwrap_or(Method::GET);
     let query_bytes = unsafe { c_slice(input.query, input.query_len) };
 
-    let orig_uri_str = build_uri_string(path_bytes, query_bytes);
-    let uri: Uri = orig_uri_str.parse().unwrap_or_else(|_| Uri::from_static("/"));
+    let Ok(uri) = build_ingress_uri(path_bytes, query_bytes) else {
+        out.action = AURORA_INGRESS_RESPOND;
+        out.respond_kind = AURORA_RESPOND_STATUS;
+        out.respond_status = 400;
+        global_metrics_ref().global().ingress_reject();
+        let (cp, cl) =
+            unsafe { alloc_and_copy(input.alloc_ctx, input.alloc_fn, b"application/json") };
+        out.content_type = cp;
+        out.content_type_len = cl;
+        let msg = b"{\"error\":\"bad_request\"}";
+        let (bp, bl) = unsafe { alloc_and_copy(input.alloc_ctx, input.alloc_fn, msg) };
+        out.respond_body = bp;
+        out.respond_body_len = bl;
+        unsafe {
+            emit_single_header(
+                input.alloc_ctx,
+                input.alloc_fn,
+                X_REQUEST_ID.as_str().as_bytes(),
+                req_id_hdr,
+                &mut out.headers,
+                &mut out.headers_count,
+            );
+        }
+        return 0;
+    };
 
-    let mut raw_buf: [MaybeUninit<RawHeader<'_>>; AURORA_RAW_HEADER_STACK_CAP] =
-        [const { MaybeUninit::uninit() }; AURORA_RAW_HEADER_STACK_CAP];
-    let mut raw_len =
-        unsafe { load_raw_headers(input.in_headers, input.in_headers_count, &mut raw_buf) };
-    push_synthetic_raw_header(&mut raw_buf, &mut raw_len, b"host", host_bytes);
-
-    let mut headers = raw_headers_view(&raw_buf, raw_len);
-    headers.insert("x-request-id", req_id_hdr.as_bytes());
-    headers.set_ingress_time_nanos(ingress_ns);
+    let mut raw_slot = MaybeUninit::<RawHeaderStorage<'_>>::uninit();
+    unsafe { RawHeaderStorage::init_at(raw_slot.as_mut_ptr()) };
+    let _raw_guard = DropInPlace(raw_slot.as_mut_ptr());
+    let raw_storage = unsafe { raw_slot.assume_init_mut() };
+    unsafe { raw_storage.load(input.in_headers, input.in_headers_count) };
+    raw_storage.push_synthetic(b"host", host_bytes);
 
     let req_body_bytes = unsafe { c_slice(input.req_body, input.req_body_len) };
     let body = if req_body_bytes.is_empty() {
@@ -225,9 +288,27 @@ unsafe fn run_ingress_inner(input: &AuroraIngressInput, out: &mut AuroraIngressO
         Body::Bytes(Bytes::copy_from_slice(&req_body_bytes[..cap]))
     };
 
-    let mut req = L7Request::new(method, uri, Version::HTTP_11, headers, body);
-    req.body_truncated = req_body_bytes.len() > AURORA_INGRESS_MAX_BODY_BYTES
-        || input.content_length > req.body.len() as u64;
+    let mut req_slot = MaybeUninit::<L7Request<'_>>::uninit();
+    unsafe {
+        L7Request::init_at(
+            req_slot.as_mut_ptr(),
+            method,
+            uri,
+            Version::HTTP_11,
+            raw_storage.as_slice(),
+            ingress_ns,
+            body,
+        );
+    }
+    let _req_guard = DropInPlace(req_slot.as_mut_ptr());
+    let req = unsafe { req_slot.assume_init_mut() };
+    req.headers.insert("x-request-id", req_id_hdr);
+    req.body_truncated = compute_body_truncated(
+        input.in_flags,
+        req_body_bytes.len(),
+        input.content_length,
+        req.body.len(),
+    );
     if !input.req_body_sha256.is_null() {
         let mut digest = [0u8; 32];
         unsafe { std::ptr::copy_nonoverlapping(input.req_body_sha256, digest.as_mut_ptr(), 32) };
@@ -239,7 +320,7 @@ unsafe fn run_ingress_inner(input: &AuroraIngressInput, out: &mut AuroraIngressO
     req.state.is_tls = input.is_https != 0;
     req.state.route_id = plan_id as u16;
 
-    let (mut action, chosen_upstream) = space.run_ingress(plan_id, &mut req);
+    let (mut action, chosen_upstream) = space.run_ingress(plan_id, req);
     while let Action::Delay { and_then, .. } = action {
         action = *and_then;
     }
@@ -252,20 +333,27 @@ unsafe fn run_ingress_inner(input: &AuroraIngressInput, out: &mut AuroraIngressO
                 out.target_upstream = p;
                 out.target_upstream_len = l;
             }
-            let new_uri = req.uri.path_and_query().map(|pq| pq.as_str()).unwrap_or("/");
-            if new_uri != orig_uri_str {
-                let (p, l) = unsafe { alloc_and_copy(input.alloc_ctx, input.alloc_fn, new_uri.as_bytes()) };
+            let orig_p = if path_bytes.is_empty() { b"/".as_slice() } else { path_bytes };
+            let new_pq = req.uri.path_and_query().map(|pq| pq.as_str()).unwrap_or("/");
+            let uri_changed = req.uri.path().as_bytes() != orig_p
+                || req.uri.query().map(str::as_bytes).unwrap_or(&[]) != query_bytes;
+            if uri_changed {
+                let (p, l) = unsafe { alloc_and_copy(input.alloc_ctx, input.alloc_fn, new_pq.as_bytes()) };
                 out.rewrite_uri = p;
                 out.rewrite_uri_len = l;
             }
-            unsafe {
+            let emit_ok = unsafe {
                 emit_directives(
                     input.alloc_ctx,
                     input.alloc_fn,
                     req.headers.non_bypass_directives(),
                     &mut out.headers,
                     &mut out.headers_count,
-                );
+                )
+            }
+            .is_ok();
+            if !emit_ok {
+                return 1;
             }
         }
         Action::Respond(resp) => {
@@ -304,14 +392,18 @@ unsafe fn run_ingress_inner(input: &AuroraIngressInput, out: &mut AuroraIngressO
             out.respond_body = bp;
             out.respond_body_len = bl;
 
-            unsafe {
+            let emit_ok = unsafe {
                 emit_directives(
                     input.alloc_ctx,
                     input.alloc_fn,
                     req.headers.bypass_directives(),
                     &mut out.headers,
                     &mut out.headers_count,
-                );
+                )
+            }
+            .is_ok();
+            if !emit_ok {
+                return 1;
             }
         }
         Action::Status(st) => {
@@ -333,14 +425,18 @@ unsafe fn run_ingress_inner(input: &AuroraIngressInput, out: &mut AuroraIngressO
             out.respond_body = bp;
             out.respond_body_len = bl;
 
-            unsafe {
+            let emit_ok = unsafe {
                 emit_directives(
                     input.alloc_ctx,
                     input.alloc_fn,
                     req.headers.bypass_directives(),
                     &mut out.headers,
                     &mut out.headers_count,
-                );
+                )
+            }
+            .is_ok();
+            if !emit_ok {
+                return 1;
             }
         }
         Action::Delay { .. } => {}
@@ -376,15 +472,37 @@ fn internal_status_to_http(st: aurora_engine::InternalStatus) -> u16 {
     }
 }
 
-fn build_uri_string(path: &[u8], query: &[u8]) -> String {
-    let p = std::str::from_utf8(path).unwrap_or("/");
-    let p_clean = if p.is_empty() { "/" } else { p };
-    if query.is_empty() {
-        p_clean.to_string()
-    } else {
-        let q = std::str::from_utf8(query).unwrap_or("");
-        format!("{p_clean}?{q}")
+#[inline(always)]
+fn compute_body_truncated(
+    in_flags: u32,
+    raw_len: usize,
+    content_length: u64,
+    captured_len: usize,
+) -> bool {
+    (in_flags & AURORA_INGRESS_IN_BODY_TRUNCATED) != 0
+        || raw_len > AURORA_INGRESS_MAX_BODY_BYTES
+        || content_length > captured_len as u64
+}
+
+fn build_ingress_uri(path: &[u8], query: &[u8]) -> Result<Uri, ()> {
+    let p_clean = if path.is_empty() { b"/".as_slice() } else { path };
+    if p_clean == b"/" && query.is_empty() {
+        return Ok(Uri::from_static("/"));
     }
+    let cap = p_clean.len() + if query.is_empty() { 0 } else { 1 + query.len() };
+    let mut buf = BytesMut::with_capacity(cap);
+    buf.put_slice(p_clean);
+    if !query.is_empty() {
+        buf.put_u8(b'?');
+        buf.put_slice(query);
+    }
+    let pq = PathAndQuery::from_maybe_shared(buf.freeze()).map_err(|_| ())?;
+    if !pq.path().starts_with('/') {
+        return Err(());
+    }
+    let mut parts = http::uri::Parts::default();
+    parts.path_and_query = Some(pq);
+    Uri::from_parts(parts).map_err(|_| ())
 }
 
 unsafe fn emit_single_header(
@@ -410,4 +528,22 @@ unsafe fn emit_single_header(
         _pad: [0; 3],
     };
     *count_out = 1;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proof_bug_5_chunked_truncated_32kb_detected() {
+        let chunked_buf_len = AURORA_INGRESS_MAX_BODY_BYTES;
+        assert!(compute_body_truncated(
+            AURORA_INGRESS_IN_BODY_TRUNCATED,
+            chunked_buf_len,
+            0,
+            chunked_buf_len
+        ));
+        assert!(!compute_body_truncated(0, 1024, 1024, 1024));
+        assert!(compute_body_truncated(0, 0, 50_000, 0));
+    }
 }

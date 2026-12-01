@@ -455,8 +455,48 @@ conn.request("POST", "/hmac/verify", body=ok_8k, headers=sign_hdrs("/hmac/verify
 r3 = conn.getresponse()
 d3 = json.loads(r3.read().decode("utf-8"))
 assert r3.status == 200 and d3["body_len"] == 8192, (r3.status, d3)
+
+# 4. 70 headers (> AURORA_MAX_HEADERS=64) with HMAC auth headers at #65..#69 must not be dropped (200 OK)
+hdrs_70 = {}
+for i in range(64):
+    hdrs_70[f"x-pad-{i:02d}"] = "pad"
+hdrs_70.update(sign_hdrs("/hmac/verify", ok_2k))
+conn.request("POST", "/hmac/verify", body=ok_2k, headers=hdrs_70)
+r4 = conn.getresponse()
+d4 = json.loads(r4.read().decode("utf-8"))
+assert r4.status == 200 and d4["body_len"] == 2048, (r4.status, d4)
 conn.close()
 PY
-echo "  [PASS] /hmac/verify max_payload_hash=4096 (2KB valid 200 + 2KB tampered 401 + 8KB skip-hash 200)"
+echo "  [PASS] /hmac/verify max_payload_hash=4096 (2KB valid 200 + 2KB tampered 401 + 8KB skip-hash 200 + 70 headers 200)"
+
+# Test I: Chunked Transfer-Encoding (>32KB passthrough + SQLi >32KB vs within 32KB) on /waf/submit
+python3 - "${NGINX_PORT}" <<'PY'
+import http.client, json, socket, sys
+
+port = int(sys.argv[1])
+
+def send_chunked(path, chunks):
+    s = socket.create_connection(("127.0.0.1", port), timeout=5)
+    hdr = f"POST {path} HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n".encode("ascii")
+    s.sendall(hdr)
+    for c in chunks:
+        s.sendall(f"{len(c):x}\r\n".encode("ascii") + c + b"\r\n")
+    s.sendall(b"0\r\n\r\n")
+    resp = b""
+    while True:
+        buf = s.recv(4096)
+        if not buf:
+            break
+        resp += buf
+    s.close()
+    return resp
+
+raw_ok = send_chunked("/waf/submit", [b"A" * 20000, b"B" * 20000])
+assert b"HTTP/1.1 200 OK" in raw_ok and b'"body_len": 40000' in raw_ok, raw_ok
+
+raw_sqli = send_chunked("/waf/submit", [b"hello ", b"1 UNION SELECT password"])
+assert b"HTTP/1.1 403 Forbidden" in raw_sqli and b"waf_blocked" in raw_sqli, raw_sqli
+PY
+echo "  [PASS] /waf/submit chunked Transfer-Encoding (40KB passthrough + multi-chunk SQLi 403)"
 
 echo "==> ALL LIVE NGINX + DATAPLANE V5 CHECKS PASSED!"

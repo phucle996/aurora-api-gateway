@@ -309,9 +309,10 @@ pub fn fast_format_ts_19digits_simd(now_nanos: u128, out: &mut [u8; 19]) {
     let rem = (now_nanos % 1_000_000_000) as u32;
 
     if (1_000_000_000..=9_999_999_999).contains(&sec) {
+        out[0] = b'0' + (sec / 1_000_000_000) as u8;
         let mut sec_buf = [0u8; 10];
-        format_u32_10digits_simd(sec as u32, &mut sec_buf);
-        out[..10].copy_from_slice(&sec_buf);
+        format_u32_10digits_simd((sec % 1_000_000_000) as u32 + 1_000_000_000, &mut sec_buf);
+        out[1..10].copy_from_slice(&sec_buf[1..10]);
 
         let mut rem_buf = [0u8; 10];
         format_u32_10digits_simd(rem + 1_000_000_000, &mut rem_buf);
@@ -568,5 +569,13 @@ mod tests {
         let nanos = 1_710_123_456_789_012_345u128;
         fast_format_ts_19digits_simd(nanos, &mut out);
         assert_eq!(std::str::from_utf8(&out).unwrap(), "1710123456789012345");
+    }
+
+    #[test]
+    fn proof_engine_bug_ts_19digits_u32_truncation() {
+        let mut out = [0u8; 19];
+        let nanos = 5_000_000_000_123_456_789u128;
+        fast_format_ts_19digits_simd(nanos, &mut out);
+        assert_eq!(std::str::from_utf8(&out).unwrap(), "5000000000123456789");
     }
 }

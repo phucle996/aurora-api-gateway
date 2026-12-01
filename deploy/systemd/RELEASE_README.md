@@ -33,7 +33,6 @@ The installer will:
 | Path | Description |
 |------|-------------|
 | `bin/aurora-controller` | Control Plane HTTP/gRPC server & Web UI (Go binary) |
-| `bin/aurora-compile` | Rule & Spec compiler (Rust binary) |
 | `bin/aurora-control-worker` | Dataplane Control Plane Worker (Rust binary) |
 | `bin/aurora-gateway` | Dataplane Core Gateway with in-tree C adapter & Rust FFI Engine (NGINX 1.30.4 static binary) |
 | `modules/ngx_http_gateway_module-*.so` | Pre-built NGINX dynamic modules (for external NGINX installations) |

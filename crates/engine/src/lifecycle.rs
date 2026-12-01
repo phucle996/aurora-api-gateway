@@ -13,10 +13,9 @@
 //! └─────────────────────────────────────────────────────────────────────────────────────────┘
 //! ```
 
-use std::future::Future;
 use std::time::Duration;
 
-use crate::{context::RequestContext, l7::response::LocalResponse, lut::InternalStatus};
+use crate::{l7::response::LocalResponse, lut::InternalStatus};
 
 /// A phase in the Aurora request lifecycle.
 ///
@@ -186,48 +185,6 @@ impl Action {
     }
 }
 
-/// L7 plugin extension point.
-///
-/// Implementations are provided by crates such as `aurora-plugin`.
-///
-/// The hook receives a mutable [`RequestContext`] so it can inspect
-/// the request and update request state, but it does not own or
-/// orchestrate the complete request lifecycle.
-pub trait Hook: Send + Sync {
-    /// Returns a stable name for the hook.
-    ///
-    /// This is useful for configuration, debugging, metrics,
-    /// tracing, and administration APIs.
-    fn name(&self) -> &'static str;
-
-    /// Executes the hook against the current request context.
-    fn handle(&self, ctx: &mut RequestContext) -> impl Future<Output = Action> + Send;
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum HookPhase {
-    /// Runs before route matching.
-    PreRoute,
-
-    /// Runs after route selection and before upstream execution.
-    PreUpstream,
-
-    /// Runs after an upstream response is received.
-    PostResponse,
-}
-
-impl HookPhase {
-    /// Maps the hook phase to the corresponding lifecycle phase.
-    #[inline]
-    pub const fn lifecycle_phase(self) -> Phase {
-        match self {
-            Self::PreRoute => Phase::PreRoute,
-            Self::PreUpstream => Phase::PreUpstream,
-            Self::PostResponse => Phase::PostResponse,
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -240,13 +197,6 @@ mod tests {
         assert!(Phase::PostResponse.is_l7_hook_phase());
         assert!(!Phase::Route.is_l7_hook_phase());
         assert!(Phase::Route.is_engine_phase());
-
-        assert_eq!(HookPhase::PreRoute.lifecycle_phase(), Phase::PreRoute);
-        assert_eq!(HookPhase::PreUpstream.lifecycle_phase(), Phase::PreUpstream);
-        assert_eq!(
-            HookPhase::PostResponse.lifecycle_phase(),
-            Phase::PostResponse
-        );
     }
 
     #[test]

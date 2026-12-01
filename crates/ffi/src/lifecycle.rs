@@ -1,16 +1,13 @@
 //! Lifecycle, ActiveSpace Management, SHM A/B Sync, and Shadow Supervisor (`ffi::lifecycle`).
 
 use aurora_observability::global_telemetry_store;
-use aurora_engine::{
-    BUNDLE_SHM_PATH, BundleShmReader, BundleShmWriter, ShmReadStatus, hardware::probe_kernel,
-};
+use aurora_engine::{BUNDLE_SHM_PATH, BundleShmReader, BundleShmWriter, ShmReadStatus};
 use aurora_observability::global_metrics_ref;
 use aurora_plugin::{
     CompiledGatewaySpace, LoadedPlugin, compile_bundle_from_shm, create_plugin_task_state,
     create_task_handle, reconcile_plugin_tasks, set_core_shadow_handle, set_supervisor_handle,
     shutdown_plugin_tasks,
 };
-use libc::c_void;
 use parking_lot::{Mutex, RwLock};
 use std::sync::Arc;
 use std::thread::JoinHandle;
@@ -46,7 +43,7 @@ fn ensure_shadow_started(worker_id: u32) {
     let thread = std::thread::Builder::new()
         .name(format!("aurora-shadow-{worker_id}"))
         .spawn(move || {
-            let _ = aurora_engine::set_current_thread_idle_priority();
+            let _ = aurora_engine::hardware::set_current_thread_idle_priority();
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -112,12 +109,6 @@ pub(crate) fn install_compiled_space(space: CompiledGatewaySpace) {
 #[unsafe(no_mangle)]
 pub extern "C" fn aurora_abi_version() -> u32 {
     crate::abi::AURORA_ABI_VERSION
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn aurora_probe_kernel() -> u32 {
-    let kp = probe_kernel();
-    ((kp.version.major & 0xff) << 16) | ((kp.version.minor & 0xff) << 8) | (kp.version.patch & 0xff)
 }
 
 pub(crate) fn init_worker_with_shm_path(worker_id: u32, path_str: &str) -> u32 {
@@ -204,13 +195,3 @@ pub unsafe extern "C" fn aurora_shm_publish_bundle(
         1
     }
 }
-
-#[unsafe(no_mangle)]
-pub extern "C" fn aurora_release_conn_token(_token: u64) {}
-
-/// Releases a previously pinned cache entry pointer.
-///
-/// # Safety
-/// `cache_pin_ptr` must be null or a pointer previously obtained from `AuroraIngressOutcome`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn aurora_release_cache_pin(_cache_pin_ptr: *mut c_void) {}

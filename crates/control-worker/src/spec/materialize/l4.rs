@@ -104,6 +104,7 @@ pub fn generate_l4_streams_conf(l4: &Option<L4Spec>) -> Result<String, String> {
 
     // 1. Upstreams
     for up in &l4_spec.upstreams {
+        super::validate_nginx_token("l4 upstream name", &up.name)?;
         let _ = write!(
             buf,
             "upstream l4_{} {{\n    zone aurora_l4_{} 64k;\n",
@@ -119,6 +120,7 @@ pub fn generate_l4_streams_conf(l4: &Option<L4Spec>) -> Result<String, String> {
             buf.push_str("    hash $remote_addr consistent;\n");
         }
         for s in &up.servers {
+            super::validate_nginx_token("l4 server addr", &s.addr)?;
             let _ = write!(buf, "    server {}", s.addr);
             if s.weight > 1 {
                 let _ = write!(buf, " weight={}", s.weight);
@@ -127,6 +129,7 @@ pub fn generate_l4_streams_conf(l4: &Option<L4Spec>) -> Result<String, String> {
                 let _ = write!(buf, " max_fails={}", mf);
             }
             if let Some(ref ft) = s.fail_timeout {
+                super::validate_nginx_token("l4 fail_timeout", ft)?;
                 let _ = write!(buf, " fail_timeout={}", ft);
             }
             if s.backup {
@@ -197,19 +200,23 @@ pub fn generate_l4_streams_conf(l4: &Option<L4Spec>) -> Result<String, String> {
 
         if is_endpoint {
             if let Some(ref ep) = svc.endpoint {
+                super::validate_nginx_token("l4 endpoint", ep.trim())?;
                 let _ = writeln!(buf, "    proxy_pass {};", ep.trim());
             }
         } else if !svc.upstream.trim().is_empty() {
+            super::validate_nginx_token("l4 service upstream", svc.upstream.trim())?;
             let _ = writeln!(buf, "    proxy_pass l4_{};", svc.upstream.trim());
         }
         if let Some(ref pt) = svc.proxy_timeout
             && !pt.trim().is_empty()
         {
+            super::validate_nginx_token("l4 proxy_timeout", pt.trim())?;
             let _ = writeln!(buf, "    proxy_timeout {};", pt.trim());
         }
         if let Some(ref pct) = svc.proxy_connect_timeout
             && !pct.trim().is_empty()
         {
+            super::validate_nginx_token("l4 proxy_connect_timeout", pct.trim())?;
             let _ = writeln!(buf, "    proxy_connect_timeout {};", pct.trim());
         }
         if svc.protocol.eq_ignore_ascii_case("tcp") {

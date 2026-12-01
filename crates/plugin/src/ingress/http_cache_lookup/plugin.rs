@@ -20,7 +20,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use http::Method;
-use aurora_engine::buffer::header::HeaderKey;
+use aurora_engine::HeaderKey;
 use aurora_engine::lut::HttpMethod;
 use aurora_engine::{Action, Body, L7Request, LocalResponse};
 

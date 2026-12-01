@@ -276,11 +276,10 @@ impl PostResponsePlugin for CorsResponsePlugin {
         req_headers: &HeaderView<'_>,
         resp: &mut L7Response<'_>,
     ) {
-        // Step 1 (read-only): decide everything before touching the response.
+        // Step 1 (read-only): borrow Origin directly from immutable request headers (zero heap alloc).
         let allowed_origin = req_headers
             .get(ORIGIN)
-            .filter(|val| self.is_origin_allowed(val))
-            .map(|v| v.to_vec());
+            .filter(|val| self.is_origin_allowed(val));
 
         // Step 2 (write): `Vary: Origin` for origin-dependent policies (RFC 9110 §12.5.5),
         // emitted for allowed, disallowed and missing `Origin` alike.
@@ -311,7 +310,7 @@ impl PostResponsePlugin for CorsResponsePlugin {
         // Step 4 (write): allowed Origin -> each enabled header is inserted exactly once.
         if (self.flags & CORS_FLAG_REFLECT_ORIGIN) != 0 {
             resp.headers
-                .insert(ACCESS_CONTROL_ALLOW_ORIGIN, &origin_val);
+                .insert(ACCESS_CONTROL_ALLOW_ORIGIN, origin_val);
         } else {
             resp.headers
                 .set_static(b"access-control-allow-origin", b"*");

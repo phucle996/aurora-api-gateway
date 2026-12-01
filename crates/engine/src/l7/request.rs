@@ -160,6 +160,39 @@ impl<'a> L7Request<'a> {
         }
     }
 
+    /// Initializes an `L7Request` directly in caller storage so its `HeaderView` is never moved by value.
+    ///
+    /// # Safety
+    /// `dst` must point to valid writable storage aligned for `L7Request<'a>`.
+    #[inline]
+    pub unsafe fn init_at(
+        dst: *mut Self,
+        method: Method,
+        uri: Uri,
+        version: Version,
+        base_headers: &'a [crate::header::RawHeader<'a>],
+        ingress_time_nanos: u64,
+        body: Body,
+    ) {
+        let state_method = crate::lut::HttpMethod::from_http_method(&method);
+        unsafe {
+            std::ptr::addr_of_mut!((*dst).method).write(method);
+            std::ptr::addr_of_mut!((*dst).uri).write(uri);
+            std::ptr::addr_of_mut!((*dst).version).write(version);
+            HeaderView::init_at(
+                std::ptr::addr_of_mut!((*dst).headers),
+                base_headers,
+                ingress_time_nanos,
+            );
+            std::ptr::addr_of_mut!((*dst).body).write(body);
+            std::ptr::addr_of_mut!((*dst).body_truncated).write(false);
+            std::ptr::addr_of_mut!((*dst).body_sha256).write(None);
+            std::ptr::addr_of_mut!((*dst).ingress_time_nanos).write(ingress_time_nanos);
+            std::ptr::addr_of_mut!((*dst).state)
+                .write(RequestState::default().with_method(state_method));
+        }
+    }
+
     #[inline(always)]
     pub fn ingress_time_sec(&self) -> u64 {
         self.ingress_time_nanos / 1_000_000_000

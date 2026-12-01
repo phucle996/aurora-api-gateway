@@ -116,3 +116,82 @@ async fn test_publish_rejects_invalid_plugin_config_before_shm() {
     assert!(err.to_string().contains("bundle validation failed"));
     assert!(!shm_path.exists());
 }
+
+#[tokio::test]
+async fn proof_cw_bug_injection_and_path_traversal_rejected() {
+    let base = std::env::temp_dir().join("aurora-cw-inject-test");
+    let mut bad = Spec::default();
+    bad.routing.domains = vec![DomainRoutingSpec {
+        host: "evil.com;\n}".to_string(),
+        locations: vec![LocationRoutingSpec {
+            path: "/".to_string(),
+            upstream: "../../etc/passwd".to_string(),
+            ..Default::default()
+        }],
+    }];
+    let err = materialize_nginx_configs(&bad, &base.join("p"), &base.join("r"))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("forbidden"));
+}
+
+#[tokio::test]
+async fn proof_cw_bug_origin_tls_ca_collision_isolated() {
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let base = std::env::temp_dir().join(format!("aurora-cw-ca-uniq-{unique}"));
+    let policy_dir = base.join("policy");
+    let routing_dir = base.join("routing");
+
+    let spec = Spec {
+        version: 5,
+        routing: RoutingSpec {
+            domains: vec![
+                DomainRoutingSpec {
+                    host: "a.example".to_string(),
+                    locations: vec![LocationRoutingSpec {
+                        path: "/".to_string(),
+                        upstream: "shared_pool".to_string(),
+                        origin_tls: Some(super::routing::OriginTLSSpec {
+                            enabled: true,
+                            verify_cert: true,
+                            ca_cert: "CA_PEM_ALPHA".to_string(),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }],
+                },
+                DomainRoutingSpec {
+                    host: "b.example".to_string(),
+                    locations: vec![LocationRoutingSpec {
+                        path: "/".to_string(),
+                        upstream: "shared_pool".to_string(),
+                        origin_tls: Some(super::routing::OriginTLSSpec {
+                            enabled: true,
+                            verify_cert: true,
+                            ca_cert: "CA_PEM_BETA".to_string(),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }],
+                },
+            ],
+        },
+        ..Default::default()
+    };
+
+    materialize_nginx_configs(&spec, &policy_dir, &routing_dir)
+        .await
+        .unwrap();
+    let conf = fs::read_to_string(routing_dir.join("active-domain-routing.conf")).unwrap();
+    let alpha_file = super::origin_tls_ca_filename("shared_pool", "CA_PEM_ALPHA");
+    let beta_file = super::origin_tls_ca_filename("shared_pool", "CA_PEM_BETA");
+    assert_ne!(alpha_file, beta_file);
+    assert!(routing_dir.join("origin-tls").join(&alpha_file).exists());
+    assert!(routing_dir.join("origin-tls").join(&beta_file).exists());
+    assert!(conf.contains(&alpha_file) && conf.contains(&beta_file));
+
+    let _ = fs::remove_dir_all(base);
+}

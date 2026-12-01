@@ -32,7 +32,9 @@ impl GrpcClient {
     /// Create a GrpcClient using application configuration (supports Plaintext, TLS, and mTLS).
     pub fn new(cfg: &crate::config::Config) -> anyhow::Result<Self> {
         let endpoint = cfg.grpc_endpoint();
-        let mut ep = Endpoint::from_shared(endpoint)?;
+        let mut ep = Endpoint::from_shared(endpoint)?
+            .connect_timeout(std::time::Duration::from_secs(5))
+            .timeout(std::time::Duration::from_secs(15));
 
         match cfg.grpc_tls_mode {
             crate::config::GrpcTlsMode::Plaintext => {
@@ -97,9 +99,9 @@ impl GrpcClient {
         let channel = ep.connect_lazy();
 
         let token_val = format!("Bearer {}", cfg.auth_token);
-        let token_header = token_val
+        let token_header: MetadataValue<tonic::metadata::Ascii> = token_val
             .parse()
-            .unwrap_or_else(|_| MetadataValue::from_static(""));
+            .map_err(|e| anyhow::anyhow!("invalid AUTH_TOKEN metadata value: {e}"))?;
 
         let interceptor = AuthInterceptor { token_header };
         let spec = SpecSyncServiceClient::with_interceptor(channel, interceptor);

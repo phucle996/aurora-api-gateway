@@ -23,12 +23,8 @@ use http::header::HeaderName;
 
 pub const X_REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
 pub const X_REQUEST_ID_NAME: &[u8] = b"x-request-id";
-pub const MAX_WIRE_HEADERS: usize = 256;
 
-pub const TAG_BYPASS_BIT: u64 = 1u64 << 63;
 const TAG_HASH_MASK: u64 = (1u64 << 63) - 1;
-pub const TAG_BYTE_BYPASS_BIT: u8 = 1u8 << 7;
-const TAG_BYTE_HASH_MASK: u8 = 0x7F;
 
 pub const HEADER_OP_SET: u8 = 0;
 pub const HEADER_OP_ADD: u8 = 1;
@@ -57,28 +53,18 @@ pub const fn header_key(name: &[u8]) -> u64 {
     if masked == 0 { 1 } else { masked }
 }
 
-#[inline(always)]
-pub const fn fold_tag_hash7(hash64: u64) -> u8 {
-    let folded =
-        ((hash64 ^ (hash64 >> 8) ^ (hash64 >> 16) ^ (hash64 >> 24)) as u8) & TAG_BYTE_HASH_MASK;
-    if folded == 0 { 1 } else { folded }
-}
-
 /// Pre-hashed HTTP header identifier compiled once during configuration load.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HeaderKey {
     pub hash64: u64,
-    pub tag7: u8,
     pub name: HeaderName,
 }
 
 impl HeaderKey {
     #[inline(always)]
     pub const fn from_static(lower_ascii: &'static str) -> Self {
-        let hash64 = header_key(lower_ascii.as_bytes());
         Self {
-            hash64,
-            tag7: fold_tag_hash7(hash64),
+            hash64: header_key(lower_ascii.as_bytes()),
             name: HeaderName::from_static(lower_ascii),
         }
     }
@@ -86,11 +72,7 @@ impl HeaderKey {
     #[inline]
     pub fn from_name(name: HeaderName) -> Self {
         let hash64 = header_key(name.as_str().as_bytes());
-        Self {
-            hash64,
-            tag7: fold_tag_hash7(hash64),
-            name,
-        }
+        Self { hash64, name }
     }
 
     #[inline(always)]
@@ -260,15 +242,16 @@ pub struct HeaderDirectiveItem<'a> {
 
 /// Phase-local directive ring/arena buffer.
 ///
-/// Inline arrays remain uninitialized (`MaybeUninit`) until slots are pushed so
-/// zero-mutation passthrough requests pay only scalar length initialization.
+/// Metadata fields precede the uninitialized inline arrays (`#[repr(C)]`) so zeroing
+/// lengths cannot be merged across `ops`/`arena` into a full 2.5 KiB `memset`.
+#[repr(C)]
 pub struct HeaderOpBuf {
-    ops: [MaybeUninit<HeaderDirective>; MAX_INLINE_HEADER_OPS],
-    ops_len: u16,
-    arena: [MaybeUninit<u8>; HEADER_ARENA_INLINE_CAP],
-    arena_len: u32,
     overflow_ops: Vec<HeaderDirective>,
     overflow_arena: Vec<u8>,
+    arena_len: u32,
+    ops_len: u16,
+    ops: [MaybeUninit<HeaderDirective>; MAX_INLINE_HEADER_OPS],
+    arena: [MaybeUninit<u8>; HEADER_ARENA_INLINE_CAP],
 }
 
 impl Default for HeaderOpBuf {
@@ -279,17 +262,26 @@ impl Default for HeaderOpBuf {
 }
 
 impl HeaderOpBuf {
+    /// Initializes `HeaderOpBuf` metadata in place without touching the 2.5 KiB inline arrays.
+    ///
+    /// # Safety
+    /// `dst` must be valid, non-null, and properly aligned for `HeaderOpBuf`.
+    #[inline(always)]
+    pub unsafe fn init_at(dst: *mut Self) {
+        unsafe {
+            std::ptr::addr_of_mut!((*dst).overflow_ops).write(Vec::new());
+            std::ptr::addr_of_mut!((*dst).overflow_arena).write(Vec::new());
+            std::ptr::addr_of_mut!((*dst).arena_len).write(0);
+            std::ptr::addr_of_mut!((*dst).ops_len).write(0);
+        }
+    }
+
     #[inline(always)]
     pub fn new() -> Self {
-        // SAFETY: `MaybeUninit<[MaybeUninit<T>; N]>` arrays require no initialization before slots
-        // up to `ops_len` / `arena_len` are written.
-        Self {
-            ops: unsafe { MaybeUninit::uninit().assume_init() },
-            ops_len: 0,
-            arena: unsafe { MaybeUninit::uninit().assume_init() },
-            arena_len: 0,
-            overflow_ops: Vec::new(),
-            overflow_arena: Vec::new(),
+        let mut slot = MaybeUninit::<Self>::uninit();
+        unsafe {
+            Self::init_at(slot.as_mut_ptr());
+            slot.assume_init()
         }
     }
 
@@ -569,12 +561,26 @@ impl<'a> From<&'a [RawHeader<'a>]> for HeaderView<'a> {
 }
 
 impl<'a> HeaderView<'a> {
+    /// Initializes a `HeaderView` directly inside uninitialized caller storage to avoid 2.6 KiB moves.
+    ///
+    /// # Safety
+    /// `dst` must point to valid writable storage aligned for `HeaderView<'a>`.
+    #[inline(always)]
+    pub unsafe fn init_at(dst: *mut Self, base: &'a [RawHeader<'a>], ingress_time_nanos: u64) {
+        unsafe {
+            std::ptr::addr_of_mut!((*dst).base).write(base);
+            HeaderOpBuf::init_at(std::ptr::addr_of_mut!((*dst).ops));
+            std::ptr::addr_of_mut!((*dst).ingress_time_nanos).write(ingress_time_nanos);
+        }
+    }
+
     #[inline(always)]
     pub fn new(base: &'a [RawHeader<'a>]) -> Self {
-        Self {
-            base,
-            ops: HeaderOpBuf::new(),
-            ingress_time_nanos: crate::clock::coarse_millis().saturating_mul(1_000_000),
+        let nanos = crate::clock::coarse_millis().saturating_mul(1_000_000);
+        let mut slot = MaybeUninit::<Self>::uninit();
+        unsafe {
+            Self::init_at(slot.as_mut_ptr(), base, nanos);
+            slot.assume_init()
         }
     }
 
@@ -745,19 +751,33 @@ impl<'a> HeaderView<'a> {
         }
 
         let mut target_lower = [0u8; 64];
-        let target_len = kb.len().min(64);
-        if is_lower {
-            target_lower[..target_len].copy_from_slice(&kb[..target_len]);
-        } else {
-            for (d, &s) in target_lower[..target_len].iter_mut().zip(kb.iter()) {
-                *d = s.to_ascii_lowercase();
+        let (target_len, overflow_lower) = if kb.len() <= 64 {
+            let len = kb.len();
+            if is_lower {
+                target_lower[..len].copy_from_slice(kb);
+            } else {
+                for (d, &s) in target_lower[..len].iter_mut().zip(kb.iter()) {
+                    *d = s.to_ascii_lowercase();
+                }
             }
-        }
+            (len, None)
+        } else {
+            let full = if is_lower {
+                kb.to_vec().into_boxed_slice()
+            } else {
+                kb.iter()
+                    .map(|b| b.to_ascii_lowercase())
+                    .collect::<Vec<u8>>()
+                    .into_boxed_slice()
+            };
+            (0, Some(full))
+        };
 
         HeaderValuesIter {
             view: self,
             target_lower,
             target_len,
+            overflow_lower,
             hash64: h,
             base_idx: if include_base { 0 } else { self.base.len() },
             ops_idx: ops_start,
@@ -969,19 +989,10 @@ impl<'a> HeaderView<'a> {
         }
     }
 
-    /// Iterates raw input header names plus non-bypass set/add directive names.
+    /// Iterates effective non-bypass header names (respecting `SET` and `REMOVE` shadowing).
     #[inline]
     pub fn keys(&self) -> impl Iterator<Item = &[u8]> + '_ {
-        let base_keys = self.base.iter().map(|r| r.canonical_name_or_raw());
-        let op_keys = (0..self.ops.total_slots()).filter_map(move |i| {
-            let d = self.ops.directive_at(i);
-            if d.op != HEADER_OP_SKIP && d.op != HEADER_OP_REMOVE && d.flags == 0 {
-                Some(self.ops.resolve_bytes(d.name))
-            } else {
-                None
-            }
-        });
-        base_keys.chain(op_keys)
+        self.iter().map(|(name, _)| name)
     }
 }
 
@@ -1066,6 +1077,7 @@ pub struct HeaderValuesIter<'a> {
     view: &'a HeaderView<'a>,
     target_lower: [u8; 64],
     target_len: usize,
+    overflow_lower: Option<Box<[u8]>>,
     hash64: u64,
     base_idx: usize,
     ops_idx: usize,
@@ -1077,7 +1089,10 @@ impl<'a> Iterator for HeaderValuesIter<'a> {
 
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        let target = &self.target_lower[..self.target_len];
+        let target = self
+            .overflow_lower
+            .as_deref()
+            .unwrap_or(&self.target_lower[..self.target_len]);
         while let Some(raw) = self.view.base.get(self.base_idx) {
             self.base_idx += 1;
             if raw.matches(target, true) {
@@ -1160,5 +1175,50 @@ mod tests {
             view.set_u64(k.as_str(), i as u64);
         }
         assert_eq!(view.get("x-k-39"), Some(b"39".as_slice()));
+    }
+
+    #[test]
+    fn proof_bug_1_get_all_64b_header_name_truncation() {
+        let h64 = "x-".to_string() + &"a".repeat(62);
+        let h65 = "x-".to_string() + &"a".repeat(62) + "b";
+        assert_eq!(h64.len(), 64);
+        assert_eq!(h65.len(), 65);
+
+        let mut view = HeaderView::empty();
+        view.insert(h64.as_str(), b"prefix-64");
+        view.insert(h65.as_str(), b"full-65");
+
+        assert_eq!(view.get(h65.as_str()), Some(b"full-65".as_slice()));
+        let vals_65: Vec<_> = view.get_all(h65.as_str()).collect();
+        assert_eq!(
+            vals_65,
+            vec![b"full-65".as_slice()],
+            "get_all() must match the full >64B header name instead of truncating at 64B and colliding with prefix"
+        );
+    }
+
+    #[test]
+    fn proof_bug_2_keys_leaks_removed_and_duplicates_overwritten() {
+        let raw = [
+            RawHeader::with_lowcase(b"Authorization", b"authorization", b"Bearer s"),
+            RawHeader::with_lowcase(b"X-Dup", b"x-dup", b"old"),
+        ];
+        let mut view = HeaderView::new(&raw);
+        view.remove("authorization");
+        view.insert("x-dup", b"new");
+
+        let keys: Vec<_> = view.keys().collect();
+        assert!(
+            !keys.iter().any(|k| k.eq_ignore_ascii_case(b"authorization")),
+            "keys() must not yield removed base headers: {keys:?}"
+        );
+        let dup_count = keys
+            .iter()
+            .filter(|k| k.eq_ignore_ascii_case(b"x-dup"))
+            .count();
+        assert_eq!(
+            dup_count, 1,
+            "keys() must yield overwritten header once, got {dup_count}: {keys:?}"
+        );
     }
 }

@@ -287,6 +287,9 @@ impl TelemetryStore {
     /// Drains one batch from core `lane`'s SPSC ring using a subpool slot (or heap fallback)
     /// and distributes read-only leases across active subscribers.
     pub fn flush_lane(&self, lane: usize, max_batch_size: usize) -> usize {
+        if max_batch_size == 0 {
+            return 0;
+        }
         let idx = lane & self.shard_mask;
         let ring = unsafe { self.shards.get_unchecked(idx) };
 
@@ -420,4 +423,72 @@ pub fn global_telemetry_store() -> &'static Arc<TelemetryStore> {
 /// Initializes the globally shared telemetry store at bootstrap.
 pub fn init_global_telemetry_store(store: Arc<TelemetryStore>) -> Result<(), Arc<TelemetryStore>> {
     GLOBAL_TELEMETRY_STORE.set(store)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Barrier;
+
+    #[test]
+    fn proof_observability_bug_concurrent_emit_aliased_shard_and_zero_flush() {
+        let store = Arc::new(TelemetryStore::with_cores_and_capacity(1, 4096));
+        let sub = store.subscribe(256);
+
+        // Exhaust subpool slots to also exercise heap-fallback flush_lane(0, 0) path.
+        let mut held = Vec::new();
+        for _ in 0..64 {
+            let mut rec = TelemetryRecord::zeroed();
+            rec.request_id = 1;
+            store.emit_on_core(0, &rec);
+            store.flush_lane(0, 1);
+            if let Some(b) = sub.try_recv_batch() {
+                held.push(b);
+            }
+        }
+        let mut probe = TelemetryRecord::zeroed();
+        probe.request_id = 99;
+        assert!(store.emit_on_core(0, &probe));
+        assert_eq!(
+            store.flush_lane(0, 0),
+            0,
+            "flush_lane(..., 0) must drain 0 records even on heap fallback"
+        );
+        let _ = store.flush_lane(0, 64);
+        while sub.try_recv_batch().is_some() {}
+        held.clear();
+
+        // 4 producer threads hashing to single shard (cores = 1, mask = 0)
+        // concurrently pushing 500 records each => must preserve all 2000 records.
+        let barrier = Arc::new(Barrier::new(4));
+        let mut handles = Vec::new();
+        for tid in 0..4u64 {
+            let s = Arc::clone(&store);
+            let b = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                for seq in 0..500u64 {
+                    let mut rec = TelemetryRecord::zeroed();
+                    rec.request_id = (tid << 32) | seq;
+                    assert!(s.emit_on_core(tid as usize, &rec));
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let mut drained = 0usize;
+        loop {
+            let n = store.flush_lane(0, 256);
+            if n == 0 {
+                break;
+            }
+            drained += n;
+            while sub.try_recv_batch().is_some() {}
+        }
+        assert_eq!(
+            drained, 2000,
+            "aliased multi-thread emitters on 1-shard TelemetryStore must never lose records"
+        );
+    }
 }

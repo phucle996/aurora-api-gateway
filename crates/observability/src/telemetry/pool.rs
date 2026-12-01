@@ -303,6 +303,7 @@ pub const fn compute_telemetry_pool_geometry(cores: usize, memory_bytes: usize) 
 /// Central sharded batch pool organized into per-core 64-slot [`SubPool`]s.
 pub struct TelemetryBatchPool {
     sub_pools: Box<[SubPool]>,
+    subpool_mask: usize,
     pub batch_capacity: usize,
 }
 
@@ -324,8 +325,14 @@ impl TelemetryBatchPool {
         for idx in 0..count {
             sub_pools.push(SubPool::new(idx as u16, cap));
         }
+        let subpool_mask = if count.is_power_of_two() {
+            count - 1
+        } else {
+            0
+        };
         Arc::new(Self {
             sub_pools: sub_pools.into_boxed_slice(),
+            subpool_mask,
             batch_capacity: cap,
         })
     }
@@ -351,7 +358,11 @@ impl TelemetryBatchPool {
     /// Claims a free slot strictly from `lane`'s owning [`SubPool`] without cross-core stealing.
     #[inline]
     pub fn acquire_slot_for_lane(&self, lane: usize) -> Option<AcquiredSlot> {
-        let idx = lane % self.sub_pools.len();
+        let idx = if self.subpool_mask != 0 || self.sub_pools.len() == 1 {
+            lane & self.subpool_mask
+        } else {
+            lane % self.sub_pools.len()
+        };
         self.sub_pools[idx].try_acquire(idx as u16)
     }
 

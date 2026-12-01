@@ -1,19 +1,11 @@
-//! Flat Request Context & State (`crate::context`).
+//! Flat Per-Request Metadata State (`crate::context`).
 //!
 //! ```text
-//! ┌─────────────────────────────────────────────────────────────────────────────────────────┐
-//! │                           FLAT REQUEST CONTEXT COMPOSITION                              │
-//! ├─────────────────────────────────────────────────────────────────────────────────────────┤
-//! │  RequestContext                                                                         │
-//! │    ├── l4: L4Request        (connection_id: u64, peer/local ip: u128 + port_be: u16)    │
-//! │    ├── l7: L7Request        (method, uri, headers, body)                                │
-//! │    └── state: RequestState  (request_id: u128, route_id: u16, upstream_id: u16,         │
-//! │                              upstream_ip: u128, upstream_port_be: u16, timestamps...)     │
-//! └─────────────────────────────────────────────────────────────────────────────────────────┘
+//!   RequestState (<= 64B L1 cache line)
+//!     |-- request_id (128-bit W3C trace id) | ingress_time_nanos | ja4
+//!     '-- client_ip  | route_id | upstream_id | wire_traits (40b) | tls_traits (16b)
 //! ```
 
-use crate::l4::request::L4Request;
-use crate::l7::request::L7Request;
 use crate::lut::HttpMethod;
 
 /// Sentinel value indicating no route has been matched (`u16::MAX`).
@@ -21,22 +13,6 @@ pub const UNMATCHED_ROUTE_ID: u16 = u16::MAX;
 
 /// Sentinel value indicating no upstream has been assigned (`u16::MAX`).
 pub const UNASSIGNED_UPSTREAM_ID: u16 = u16::MAX;
-
-/// Canonical 32-bit FNV-1a deterministic hash for compiling string names into `u32` IDs.
-///
-/// Offset basis: `0x811c9dc5`, Prime: `0x01000193`.
-#[inline]
-pub const fn fnv1a_hash_32(name: &str) -> u32 {
-    let bytes = name.as_bytes();
-    let mut hash: u32 = 0x811c_9dc5;
-    let mut i = 0;
-    while i < bytes.len() {
-        hash ^= bytes[i] as u32;
-        hash = hash.wrapping_mul(0x0100_0193);
-        i += 1;
-    }
-    hash
-}
 
 /// Canonical 64-bit FNV-1a deterministic fingerprint ID for JA4 byte slices.
 ///
@@ -58,34 +34,6 @@ pub const fn ja4_fingerprint_id_bytes(bytes: &[u8]) -> u64 {
 #[inline]
 pub const fn ja4_fingerprint_id(ja4: &str) -> u64 {
     ja4_fingerprint_id_bytes(ja4.as_bytes())
-}
-
-/// Context associated with a single request.
-///
-/// `RequestContext` is the main object passed through the Aurora
-/// request lifecycle and plugin hooks.
-#[derive(Debug, Clone)]
-pub struct RequestContext<'a> {
-    /// L4 connection information.
-    pub l4: L4Request,
-
-    /// L7 HTTP request.
-    pub l7: L7Request<'a>,
-
-    /// Mutable state accumulated during request processing.
-    pub state: RequestState,
-}
-
-impl<'a> RequestContext<'a> {
-    /// Creates a new request context.
-    #[inline]
-    pub fn new(l4: L4Request, l7: L7Request<'a>, request_id: u128) -> Self {
-        Self {
-            l4,
-            l7,
-            state: RequestState::new(request_id),
-        }
-    }
 }
 
 /// Mutable state accumulated throughout the request lifecycle.
@@ -123,15 +71,6 @@ pub struct RequestState {
     /// Whether the request arrived over a TLS-encrypted downstream listener.
     pub is_tls: bool,
 
-    /// Whether routing has completed.
-    pub routed: bool,
-
-    /// Whether the request has been sent to an upstream.
-    pub upstream_started: bool,
-
-    /// Whether a response has been received from the upstream.
-    pub upstream_completed: bool,
-
     /// High 8 bits of the 40-bit non-colliding L7 wire framing traits (`wire_traits`).
     pub wire_traits_hi: u8,
 }
@@ -161,9 +100,6 @@ impl RequestState {
             tls_traits: 0,
             method: HttpMethod::Unknown,
             is_tls: false,
-            routed: false,
-            upstream_started: false,
-            upstream_completed: false,
             wire_traits_hi: 0,
         }
     }
@@ -233,24 +169,5 @@ impl RequestState {
     #[inline]
     pub fn set_route(&mut self, route_id: u16) {
         self.route_id = route_id;
-        self.routed = true;
-    }
-
-    /// Stores the upstream selected for the request.
-    #[inline]
-    pub fn set_upstream(&mut self, upstream_id: u16) {
-        self.upstream_id = upstream_id;
-    }
-
-    /// Marks the upstream request as started.
-    #[inline]
-    pub fn mark_upstream_started(&mut self) {
-        self.upstream_started = true;
-    }
-
-    /// Marks the upstream request as completed.
-    #[inline]
-    pub fn mark_upstream_completed(&mut self) {
-        self.upstream_completed = true;
     }
 }

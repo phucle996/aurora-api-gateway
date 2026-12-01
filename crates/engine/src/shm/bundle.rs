@@ -29,8 +29,8 @@ static WRITER_LOCK: Mutex<()> = Mutex::new(());
 
 #[repr(C, align(4096))]
 pub struct BundleShmHeader {
-    pub magic: u32,
-    pub version: u32,
+    pub magic: AtomicU32,
+    pub version: AtomicU32,
     /// Seqlock counter: odd means a bank switch is in progress; even means quiescent.
     pub seq: AtomicU64,
     /// Currently readable bank index (0 or 1).
@@ -132,7 +132,9 @@ impl BundleShmReader {
 
         let base = self.ptr.unwrap().as_ptr();
         let header = unsafe { &*(base as *const BundleShmHeader) };
-        if header.magic != BUNDLE_SHM_MAGIC || header.version != BUNDLE_SHM_VERSION {
+        if header.magic.load(Ordering::Acquire) != BUNDLE_SHM_MAGIC
+            || header.version.load(Ordering::Acquire) != BUNDLE_SHM_VERSION
+        {
             return Err(ShmError::InvalidHeader);
         }
         Ok(header)
@@ -261,21 +263,21 @@ impl BundleShmWriter {
         }
         let _mmap_guard = MmapGuard(mapped.cast::<u8>(), BUNDLE_SHM_TOTAL_BYTES);
 
-        let header = unsafe { &mut *(mapped as *mut BundleShmHeader) };
-        if header.magic != BUNDLE_SHM_MAGIC || header.version != BUNDLE_SHM_VERSION {
+        let header = unsafe { &*(mapped as *const BundleShmHeader) };
+        if header.magic.load(Ordering::Acquire) != BUNDLE_SHM_MAGIC
+            || header.version.load(Ordering::Acquire) != BUNDLE_SHM_VERSION
+        {
             unsafe {
                 std::ptr::write_bytes(mapped.cast::<u8>(), 0, BUNDLE_SHM_HEADER_BYTES);
             }
-            header.magic = BUNDLE_SHM_MAGIC;
-            header.version = BUNDLE_SHM_VERSION;
+            header.version.store(BUNDLE_SHM_VERSION, Ordering::Release);
+            header.magic.store(BUNDLE_SHM_MAGIC, Ordering::Release);
             fence(Ordering::Release);
         }
 
-        // Recover odd seq only if a previous writer crashed while holding flock.
+        // Preserve odd seq across crash recovery so concurrent readers keep seeing BusyRetry until bank switch completes.
         let cur_seq = header.seq.load(Ordering::Acquire);
-        if (cur_seq & 1) != 0 {
-            header.seq.store(cur_seq + 1, Ordering::Release);
-        }
+        let recover_odd = (cur_seq & 1) != 0;
 
         let current_bank = header.active_bank.load(Ordering::Acquire);
         let target_bank = if current_bank == 0 { 1usize } else { 0usize };
@@ -295,9 +297,19 @@ impl BundleShmWriter {
         header.bank_generation[target_bank].store(generation, Ordering::Release);
 
         // Odd -> flip active bank -> even.
-        header.seq.fetch_add(1, Ordering::AcqRel);
-        header.active_bank.store(target_bank as u32, Ordering::Release);
-        let new_seq = header.seq.fetch_add(1, Ordering::AcqRel) + 1;
+        if !recover_odd {
+            header.seq.store(cur_seq.wrapping_add(1), Ordering::Release);
+            fence(Ordering::AcqRel);
+        }
+        header
+            .active_bank
+            .store(target_bank as u32, Ordering::Release);
+        let new_seq = if recover_odd {
+            cur_seq.wrapping_add(1)
+        } else {
+            cur_seq.wrapping_add(2)
+        };
+        header.seq.store(new_seq, Ordering::Release);
 
         drop(flock_guard);
         Ok(new_seq)
@@ -375,6 +387,59 @@ mod tests {
         assert_eq!(buf.as_slice(), payload2);
         reader.commit_seq(seq2);
 
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn proof_engine_bug_odd_seq_crash_recovery_no_intermediate_even() {
+        let path = format!(
+            "/tmp/aurora_v5_shm_recovery_test_{}.shm",
+            std::process::id()
+        );
+        let _ = std::fs::remove_file(&path);
+
+        let p1 = br#"{"generation":10}"#;
+        let seq1 = BundleShmWriter::publish(&path, 10, p1).unwrap();
+        assert_eq!(seq1, 2);
+
+        // Simulate a writer that crashed mid-publish after advancing seq to 3 (odd).
+        {
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&path)
+                .unwrap();
+            let mapped = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    BUNDLE_SHM_TOTAL_BYTES,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_SHARED,
+                    file.as_raw_fd(),
+                    0,
+                )
+            };
+            assert_ne!(mapped, libc::MAP_FAILED);
+            let header = unsafe { &*(mapped as *const BundleShmHeader) };
+            header.seq.store(3, Ordering::Release);
+            unsafe { libc::munmap(mapped, BUNDLE_SHM_TOTAL_BYTES) };
+        }
+
+        let p2 = br#"{"generation":20}"#;
+        let recovered_seq = BundleShmWriter::publish(&path, 20, p2).unwrap();
+        // Recovery from odd seq=3 must complete directly to seq=4 without stepping through 4->5->6.
+        assert_eq!(recovered_seq, 4);
+
+        let mut reader = BundleShmReader::new(&path).unwrap();
+        let mut buf = Vec::new();
+        assert_eq!(
+            reader.try_read_into(&mut buf),
+            ShmReadStatus::Updated {
+                generation: 20,
+                seq: 4
+            }
+        );
+        assert_eq!(buf.as_slice(), p2);
         let _ = std::fs::remove_file(&path);
     }
 }

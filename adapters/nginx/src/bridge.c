@@ -4,8 +4,6 @@
  *                                          |
  *                                  (on r->pool free / abort)
  *                                          +--> in_flight_leave()
- *                                          +--> release_conn_token()
- *                                          +--> release_cache_pin()
  *
  *  [Zero-Free Return Strings/Body]
  *    Rust FFI --[ngx_http_gateway_pool_alloc]--> ngx_pnalloc(r->pool, len)
@@ -42,14 +40,6 @@ static void ngx_http_gateway_pool_cleanup(void *data) {
     ctx->in_flight_active = 0;
     aurora_in_flight_leave();
   }
-  if (ctx->conn_token != 0) {
-    aurora_release_conn_token(ctx->conn_token);
-    ctx->conn_token = 0;
-  }
-  if (ctx->cache_pin_ptr != NULL) {
-    aurora_release_cache_pin(ctx->cache_pin_ptr);
-    ctx->cache_pin_ptr = NULL;
-  }
 }
 
 ngx_http_gateway_ctx_t *ngx_http_gateway_ensure_ctx(ngx_http_request_t *r) {
@@ -70,6 +60,7 @@ ngx_http_gateway_ctx_t *ngx_http_gateway_ensure_ctx(ngx_http_request_t *r) {
   cln->handler = ngx_http_gateway_pool_cleanup;
   cln->data    = ctx;
 
+  ctx->plan_id    = UINT32_MAX;
   ctx->start_msec = ngx_current_msec;
   ngx_http_set_ctx(r, ctx, ngx_http_gateway_module);
   return ctx;
@@ -87,10 +78,91 @@ ngx_str_t ngx_http_gateway_extract_host(const ngx_http_request_t *r) {
   return empty;
 }
 
-void ngx_http_gateway_collect_headers(const ngx_list_t *list,
-                                      AuroraHeader *out,
+static void fill_aurora_header(AuroraHeader *dst, const ngx_table_elt_t *elt) {
+  dst->name         = elt->key.data;
+  dst->name_len     = (uint32_t)elt->key.len;
+  dst->value        = elt->value.data;
+  dst->value_len    = (uint32_t)elt->value.len;
+  dst->lowcase_name = elt->lowcase_key;
+  dst->op           = AURORA_HEADER_OP_SET;
+  dst->_pad[0]      = 0;
+  dst->_pad[1]      = 0;
+  dst->_pad[2]      = 0;
+}
+
+static const AuroraHeader *collect_headers_overflow(ngx_pool_t *pool,
+                                                    const ngx_list_t *list,
+                                                    const AuroraHeader *stack_prefix,
+                                                    uint32_t stack_len,
+                                                    uint32_t *out_count) {
+  uint32_t               total = 0;
+  const ngx_list_part_t *part  = &list->part;
+  const ngx_table_elt_t *elts  = part->elts;
+
+  for (ngx_uint_t i = 0; /* void */; i++) {
+    while (i >= part->nelts) {
+      if (part->next == NULL) {
+        goto done_count;
+      }
+      part = part->next;
+      elts = part->elts;
+      i    = 0;
+    }
+    if (elts[i].hash != 0) {
+      total++;
+    }
+  }
+done_count:
+
+  if (total <= stack_len || pool == NULL) {
+    *out_count = stack_len;
+    return stack_prefix;
+  }
+
+  size_t bytes = (size_t)total * sizeof(AuroraHeader);
+  if (bytes / sizeof(AuroraHeader) != (size_t)total) {
+    *out_count = stack_len;
+    return stack_prefix;
+  }
+
+  /* Must use aligned ngx_palloc because Rust reads &[AuroraHeader] (8-byte aligned). */
+  AuroraHeader *heap = ngx_palloc(pool, bytes);
+  if (heap == NULL) {
+    *out_count = stack_len;
+    return stack_prefix;
+  }
+
+  uint32_t k = 0;
+  part       = &list->part;
+  elts       = part->elts;
+  for (ngx_uint_t i = 0; /* void */; i++) {
+    while (i >= part->nelts) {
+      if (part->next == NULL) {
+        *out_count = k;
+        return heap;
+      }
+      part = part->next;
+      elts = part->elts;
+      i    = 0;
+    }
+    if (elts[i].hash == 0) {
+      continue;
+    }
+    if (k < total) {
+      fill_aurora_header(&heap[k++], &elts[i]);
+    }
+  }
+  *out_count = k;
+  return heap;
+}
+
+void ngx_http_gateway_collect_headers(ngx_pool_t *pool,
+                                      const ngx_list_t *list,
+                                      AuroraHeader *stack_out,
+                                      uint32_t stack_cap,
+                                      const AuroraHeader **out_ptr,
                                       uint32_t *out_count) {
-  uint32_t              n    = 0;
+  uint32_t               n    = 0;
   const ngx_list_part_t *part = &list->part;
   const ngx_table_elt_t *elts = part->elts;
 
@@ -98,6 +170,7 @@ void ngx_http_gateway_collect_headers(const ngx_list_t *list,
     /* Loop until a non-empty part is found so third-party empty ngx_list_part_t nodes cannot index elts[0]. */
     while (i >= part->nelts) {
       if (part->next == NULL) {
+        *out_ptr   = stack_out;
         *out_count = n;
         return;
       }
@@ -109,18 +182,13 @@ void ngx_http_gateway_collect_headers(const ngx_list_t *list,
     if (elts[i].hash == 0) {
       continue;
     }
-    /* Bound marshaling to fixed stack capacity to avoid dynamic C heap arrays on the hot path. */
-    if (n >= AURORA_MAX_HEADERS) {
-      break;
+    if (n >= stack_cap) {
+      *out_ptr = collect_headers_overflow(pool, list, stack_out, n, out_count);
+      return;
     }
-    out[n].name         = elts[i].key.data;
-    out[n].name_len     = (uint32_t)elts[i].key.len;
-    out[n].value        = elts[i].value.data;
-    out[n].value_len    = (uint32_t)elts[i].value.len;
-    out[n].lowcase_name = elts[i].lowcase_key;
-    out[n].op           = AURORA_HEADER_OP_SET;
-    n++;
+    fill_aurora_header(&stack_out[n++], &elts[i]);
   }
+  *out_ptr   = stack_out;
   *out_count = n;
 }
 
@@ -166,6 +234,12 @@ done_invalidate:
       continue;
     }
 
+    u_char *lc = ngx_pnalloc(pool, m->name_len);
+    if (lc == NULL) {
+      return;
+    }
+    ngx_strlow(lc, (u_char *)m->name, m->name_len);
+
     ngx_table_elt_t *h = ngx_list_push(list);
     if (h == NULL) {
       return;
@@ -177,9 +251,6 @@ done_invalidate:
     h->key.data    = (u_char *)m->name;
     h->value.len   = m->value_len;
     h->value.data  = (u_char *)m->value;
-    h->lowcase_key = ngx_pnalloc(pool, m->name_len);
-    if (h->lowcase_key != NULL) {
-      ngx_strlow(h->lowcase_key, h->key.data, m->name_len);
-    }
+    h->lowcase_key = lc;
   }
 }

@@ -403,17 +403,6 @@ impl PipeKind {
         }
     }
 
-    /// Returns the canonical [`StreamingMode`] corresponding to this pipeline's strategy.
-    #[inline(always)]
-    pub const fn streaming_mode(self) -> crate::streaming::StreamingMode {
-        match self.pipe_strategy_u8() {
-            0 => crate::streaming::StreamingMode::DISABLED,
-            1 => crate::streaming::StreamingMode::SERVER,
-            2 => crate::streaming::StreamingMode::CLIENT,
-            _ => crate::streaming::StreamingMode::DUPLEX,
-        }
-    }
-
     /// Resolves the canonical [`PipeKind`] from 3 orthogonal dimensions
     /// (`downstream_proto: u8`, `upstream_proto: u8`, `pipe_strategy: u8`).
     pub const fn from_protocols(
@@ -529,21 +518,5 @@ mod tests {
         assert_eq!(PipeKind::ServerStreamH1H1.strategy_str(), "server_stream");
         assert_eq!(PipeKind::ClientStreamH1H1.strategy_str(), "client_stream");
         assert_eq!(PipeKind::DuplexH1H1.strategy_str(), "duplex");
-        assert_eq!(
-            PipeKind::BufferedH1H1.streaming_mode(),
-            crate::streaming::StreamingMode::DISABLED
-        );
-        assert_eq!(
-            PipeKind::ServerStreamH1H1.streaming_mode(),
-            crate::streaming::StreamingMode::SERVER
-        );
-        assert_eq!(
-            PipeKind::ClientStreamH1H1.streaming_mode(),
-            crate::streaming::StreamingMode::CLIENT
-        );
-        assert_eq!(
-            PipeKind::DuplexH1H1.streaming_mode(),
-            crate::streaming::StreamingMode::DUPLEX
-        );
     }
 }

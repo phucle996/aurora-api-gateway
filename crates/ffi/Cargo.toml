@@ -12,14 +12,12 @@ crate-type = ["rlib", "cdylib", "staticlib"]
 [dependencies]
 aurora-engine = { path = "../engine" }
 aurora-observability = { path = "../observability" }
-aurora-etp = { path = "../etp" }
 aurora-plugin = { path = "../plugin" }
 libc = "0.2"
 parking_lot = "0.12"
-serde_json = "1"
 http = "1.2"
 bytes = "1.10"
 tokio = { version = "1.43", features = ["rt", "sync", "time", "macros"] }
 
 [dev-dependencies]
-jsonwebtoken = { version = "11", default-features = false, features = ["rust_crypto", "use_pem"] }
+serde_json = "1"

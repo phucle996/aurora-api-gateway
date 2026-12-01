@@ -111,8 +111,7 @@ impl ServerTlsConfig {
         let mut sni_resolver = SniResolver::new();
         let mut client_root_store = rustls::RootCertStore::empty();
         // The composite/default ServerConfig only requires client auth if the default/primary
-        // domain (servers[0]) configures client_ca_pem. In multi-domain setups with mixed
-        // standard TLS and mTLS, individual domains are isolated via SniConfigResolver.
+        // domain (servers[0]) configures client_ca_pem.
         let requires_client_auth = servers.first().is_some_and(|s| s.client_ca_pem.is_some());
         let mut alpn_protocols = Vec::new();
         let mut all_versions = Vec::new();
@@ -121,8 +120,6 @@ impl ServerTlsConfig {
             // mTLS security boundary: In multi-domain configurations, never bundle certificates
             // from mTLS-enforced domains into the default composite config if the default config
             // does not mandate client certificate authentication (and vice-versa).
-            // mTLS domains must resolve strictly via domain-isolated SniConfigResolver,
-            // eliminating any unintended client-auth bypass on fallback paths or QUIC handshakes.
             let has_mtls = server.client_ca_pem.is_some();
             if servers.len() > 1 && has_mtls != requires_client_auth {
                 continue;
@@ -156,64 +153,6 @@ impl ServerTlsConfig {
         }
 
         let protocol_versions = crate::tls::version::resolve_protocol_versions(&all_versions)?;
-
-        let builder =
-            ServerConfig::builder_with_provider(crate::tls::version::hardware_crypto_provider())
-                .with_protocol_versions(&protocol_versions)
-                .map_err(|e| TlsError::InvalidCertificate(e.to_string()))?;
-
-        let mut server_config = if requires_client_auth {
-            let verifier = WebPkiClientVerifier::builder_with_provider(
-                Arc::new(client_root_store),
-                crate::tls::version::hardware_crypto_provider(),
-            )
-            .build()
-            .map_err(|e| TlsError::InvalidCaBundle(e.to_string()))?;
-            builder
-                .with_client_cert_verifier(verifier)
-                .with_cert_resolver(Arc::new(sni_resolver))
-        } else {
-            builder
-                .with_no_client_auth()
-                .with_cert_resolver(Arc::new(sni_resolver))
-        };
-
-        server_config.alpn_protocols = alpn_protocols;
-        server_config.max_early_data_size = params.max_early_data_size;
-        server_config.send_tls13_tickets = params.send_tls13_tickets;
-        server_config.session_storage =
-            crate::tls::server::session::ShardedServerSessionCache::with_shards(
-                params.session_cache_capacity,
-                params.session_shards,
-            );
-
-        Ok(Arc::new(server_config))
-    }
-
-    /// Compiles a single `ServerTlsConfig` definition into an `Arc<ServerConfig>`
-    /// configured strictly with this certificate's specific ALPN protocols and versions.
-    pub fn build_single(&self, params: &TlsServerParams) -> Result<Arc<ServerConfig>, TlsError> {
-        let mut sni_resolver = SniResolver::new();
-        let certs = parse_certs_pem(&self.cert_pem)?;
-        let key = parse_private_key_pem(&self.key_pem)?;
-        sni_resolver.add_certificate(&self.sni, certs, key)?;
-
-        let mut client_root_store = rustls::RootCertStore::empty();
-        let mut requires_client_auth = false;
-
-        if let Some(ca_pem) = &self.client_ca_pem {
-            let ca_certs = parse_certs_pem(ca_pem)?;
-            for cert in ca_certs {
-                client_root_store
-                    .add(cert)
-                    .map_err(|e| TlsError::InvalidCaBundle(e.to_string()))?;
-            }
-            requires_client_auth = true;
-        }
-
-        let alpn_protocols: Vec<Vec<u8>> =
-            self.alpn.iter().map(|a| a.as_bytes().to_vec()).collect();
-        let protocol_versions = crate::tls::version::resolve_protocol_versions(&self.versions)?;
 
         let builder =
             ServerConfig::builder_with_provider(crate::tls::version::hardware_crypto_provider())

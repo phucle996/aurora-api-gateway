@@ -11,7 +11,7 @@
 //! ```
 
 use aurora_engine::bitfield::*;
-use aurora_engine::buffer::header::HeaderKey;
+use aurora_engine::HeaderKey;
 use aurora_engine::lut::HttpMethod;
 use aurora_engine::lut::user_agent::{UA_FAMILY_NAMES, UaFamily};
 

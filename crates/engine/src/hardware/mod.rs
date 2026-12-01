@@ -6,28 +6,16 @@
 //! ├──────────────┬──────────────────────────────────────────────────────────────────────────┤
 //! │ cpu          │ Logical cores + cgroup v1/v2 quota -> worker threads & sharding          │
 //! │ memory       │ Physical RAM + cgroup limits       -> HardwareSizing buffers & caches    │
-//! │ kernel       │ uname(2) + sysctl                  -> KernelProfile & capability queries │
-//! │ nic / rdma   │ sysfs RX queues + ETHTOOL_GRSSH    -> HardwareRss vs Software, RNICs     │
-//! │ overload     │ /proc/self/statm + hysteresis      -> Normal -> Shedding -> Critical     │
 //! └──────────────┴──────────────────────────────────────────────────────────────────────────┘
 //! ```
 
 pub mod cpu;
-pub mod kernel;
 pub mod memory;
-pub mod nic;
-pub mod overload;
-pub mod rdma;
 
 use std::sync::OnceLock;
 
-pub use crate::worker::CorePartition;
 pub use cpu::{CpuProfile, copy_bulk_payload, probe_cpu};
-pub use kernel::{KernelProfile, KernelVersion, probe_kernel};
 pub use memory::{MemoryProfile, probe_memory};
-pub use nic::{IngressHashAuthority, NicProfile, ingress_steering_cpu, probe_nic};
-pub use overload::{OverloadConfig, OverloadLevel, OverloadTracker, probe_memory_usage};
-pub use rdma::{RdmaProfile, RdmaTransportType, RdmaVendor, probe_rdma};
 
 /// Hardware topology profile probed once and cached in RAM.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,12 +24,6 @@ pub struct HardwareTopology {
     pub cpu: CpuProfile,
     /// Fine-grained memory topology and RAM capacity profile.
     pub memory: MemoryProfile,
-    /// Kernel release and hardware I/O acceleration capabilities.
-    pub kernel: KernelProfile,
-    /// NIC ingress distribution profile (hardware RSS vs kernel software hash).
-    pub nic: NicProfile,
-    /// Host RDMA hardware and subsystem profile (InfiniBand, RoCE v2, iWARP, EFA).
-    pub rdma: RdmaProfile,
     /// Number of logical CPU cores available to the process (respects container cgroups limits).
     pub available_cores: usize,
     /// Number of worker threads allocated for traffic processing.
@@ -126,18 +108,12 @@ impl HardwareTopology {
     pub fn probe() -> Self {
         let cpu = probe_cpu();
         let memory = probe_memory();
-        let kernel = probe_kernel();
-        let nic = probe_nic();
-        let rdma = rdma::probe_rdma();
         let (optimal_max_idle_per_key, concurrency_shards) =
             compute_optimal_pool_concurrency(cpu.available_cores, memory.total_bytes);
 
         Self {
             cpu,
             memory,
-            kernel,
-            nic,
-            rdma,
             available_cores: cpu.available_cores,
             worker_threads: cpu.available_cores,
             memory_bytes: memory.total_bytes,
@@ -149,42 +125,17 @@ impl HardwareTopology {
     /// Creates a hardware topology profile from explicit CPU and Memory profiles.
     #[inline]
     pub fn new(cpu: CpuProfile, memory: MemoryProfile) -> Self {
-        let kernel = probe_kernel();
         let (optimal_max_idle_per_key, concurrency_shards) =
             compute_optimal_pool_concurrency(cpu.available_cores, memory.total_bytes);
         Self {
             cpu,
             memory,
-            kernel,
-            nic: NicProfile::software("explicit topology: RSS not probed"),
-            rdma: RdmaProfile::none("explicit topology: RDMA not probed"),
             available_cores: cpu.available_cores,
             worker_threads: cpu.available_cores,
             memory_bytes: memory.total_bytes,
             optimal_max_idle_per_key,
             concurrency_shards,
         }
-    }
-
-    /// Attaches an explicit [`KernelProfile`] to this hardware topology (useful for testing acceleration tiers).
-    #[inline]
-    pub fn with_kernel(mut self, kernel: KernelProfile) -> Self {
-        self.kernel = kernel;
-        self
-    }
-
-    /// Attaches an explicit [`NicProfile`] (useful for testing).
-    #[inline]
-    pub fn with_nic(mut self, nic: NicProfile) -> Self {
-        self.nic = nic;
-        self
-    }
-
-    /// Attaches an explicit [`RdmaProfile`] (useful for testing).
-    #[inline]
-    pub fn with_rdma(mut self, rdma: RdmaProfile) -> Self {
-        self.rdma = rdma;
-        self
     }
 
     /// Creates a hardware topology profile with an explicit worker thread count and default 1GB memory.
@@ -301,7 +252,6 @@ mod tests {
         assert!(topo.memory_bytes() >= 1024 * 1024);
         assert!(topo.concurrency_shards() >= 8);
         assert!(topo.optimal_max_idle_per_key() >= 128);
-        assert!(!topo.rdma.display_summary().is_empty());
     }
 
     #[test]

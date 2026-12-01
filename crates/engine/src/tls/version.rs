@@ -30,12 +30,32 @@ static HARDWARE_CRYPTO_PROVIDER: LazyLock<Arc<CryptoProvider>> = LazyLock::new(|
     let has_hw_aes = false;
 
     if !has_hw_aes {
-        // Promote ChaCha20-Poly1305 suites (which execute in pure ARX vector/scalar registers)
-        // ahead of AES-GCM when hardware AES instructions are absent.
-        provider.cipher_suites.sort_by_key(|suite| {
-            let name = format!("{:?}", suite.suite());
-            if name.contains("CHACHA20") { 0 } else { 1 }
-        });
+        // Partition ChaCha20-Poly1305 suites ahead of AES-GCM without format!() + driftsort.
+        use rustls::CipherSuite;
+        let mut ordered = Vec::with_capacity(provider.cipher_suites.len());
+        let is_chacha = |s: CipherSuite| {
+            matches!(
+                s,
+                CipherSuite::TLS13_CHACHA20_POLY1305_SHA256
+                    | CipherSuite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256
+                    | CipherSuite::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256
+            )
+        };
+        ordered.extend(
+            provider
+                .cipher_suites
+                .iter()
+                .copied()
+                .filter(|s| is_chacha(s.suite())),
+        );
+        ordered.extend(
+            provider
+                .cipher_suites
+                .iter()
+                .copied()
+                .filter(|s| !is_chacha(s.suite())),
+        );
+        provider.cipher_suites = ordered;
     }
 
     Arc::new(provider)

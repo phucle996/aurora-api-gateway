@@ -9,8 +9,7 @@
 //! 2. **Shadow Worker Execution**: Operates strictly on Shadow Worker runtimes under `SCHED_IDLE`,
 //!    never touching frontline traffic worker pins or causing cacheline invalidations.
 //! 3. **Non-blocking Telemetry**: Extracts point-in-time atomics via lock-free [`MetricsStore::snapshot`].
-//! 4. **Socket Safety Invariant**: Strictly uses [`aurora_engine::socket::global_socket_manager`] via
-//!    `acquire_shadow_tcp` and `release_shadow_tcp`.
+//! 4. **Listener Isolation**: Binds directly to a dedicated management `TcpListener` on the Shadow runtime.
 
 use std::pin::Pin;
 use std::sync::Arc;
@@ -267,18 +266,8 @@ impl PrometheusExporter {
                     self.config.listen
                 ))
             })?;
-        let socket_key = format!("metrics_exporter_pull_{}", self.config.listen);
-        let (ip, port_be) = aurora_engine::sock::socket_addr_to_raw(addr);
-        let std_listener = aurora_engine::sock::socket::global_socket_manager()
-            .acquire_shadow_tcp(ip, port_be, &socket_key)
-            .map_err(|e| PluginError::Config(format!("Failed to acquire shadow socket: {e}")))?;
-        std_listener.set_nonblocking(true).map_err(|e| {
-            PluginError::Config(format!(
-                "Failed to set nonblocking on background socket: {e}"
-            ))
-        })?;
-        let listener = TcpListener::from_std(std_listener).map_err(|e| {
-            PluginError::Config(format!("Failed to convert to tokio TcpListener: {e}"))
+        let listener = TcpListener::bind(addr).await.map_err(|e| {
+            PluginError::Config(format!("Failed to bind metrics exporter listener '{addr}': {e}"))
         })?;
 
         tracing::info!(
@@ -336,7 +325,6 @@ impl PrometheusExporter {
             }
         }
 
-        aurora_engine::sock::socket::global_socket_manager().release_shadow_tcp(&socket_key);
         Ok(())
     }
 

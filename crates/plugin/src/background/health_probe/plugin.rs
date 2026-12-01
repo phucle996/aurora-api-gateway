@@ -161,17 +161,6 @@ impl ProbeInflightTracker {
     }
 }
 
-/// RAII guard releasing the reserved management TCP socket even if the task is aborted on reload.
-struct ManagementTcpGuard {
-    bg_id: String,
-}
-
-impl Drop for ManagementTcpGuard {
-    fn drop(&mut self) {
-        aurora_engine::sock::socket::global_socket_manager().release_management_tcp(&self.bg_id);
-    }
-}
-
 /// Declarative configuration for [`HealthProbePlugin`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HealthProbeConfig {
@@ -405,22 +394,11 @@ impl HealthProbePlugin {
         self: Arc<Self>,
         mut shutdown: watch::Receiver<bool>,
     ) -> Result<(), PluginError> {
-        let bg_id = format!("health_probe:{}", self.id);
-        let (ip, port_be) = aurora_engine::sock::socket_addr_to_raw(self.config.listen_addr);
-        let std_listener = aurora_engine::sock::socket::global_socket_manager()
-            .acquire_management_tcp(ip, port_be, &bg_id)
-            .map_err(|e| {
-                PluginError::Config(format!(
-                    "Failed to acquire health probe management socket for {}: {e}",
-                    self.config.listen_addr
-                ))
-            })?;
-        let _socket_guard = ManagementTcpGuard { bg_id };
-        std_listener.set_nonblocking(true).map_err(|e| {
-            PluginError::Config(format!("Failed to set nonblocking on socket: {e}"))
-        })?;
-        let listener = TcpListener::from_std(std_listener).map_err(|e| {
-            PluginError::Config(format!("Failed to convert to tokio TcpListener: {e}"))
+        let listener = TcpListener::bind(self.config.listen_addr).await.map_err(|e| {
+            PluginError::Config(format!(
+                "Failed to bind health probe management socket for {}: {e}",
+                self.config.listen_addr
+            ))
         })?;
 
         tracing::info!(

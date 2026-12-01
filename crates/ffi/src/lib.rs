@@ -13,9 +13,8 @@ pub use ingress::{
     aurora_sha256_update,
 };
 pub use lifecycle::{
-    aurora_abi_version, aurora_policy_generation, aurora_policy_sync, aurora_probe_kernel,
-    aurora_process_exit, aurora_process_init, aurora_release_cache_pin, aurora_release_conn_token,
-    aurora_shm_publish_bundle,
+    aurora_abi_version, aurora_policy_generation, aurora_policy_sync, aurora_process_exit,
+    aurora_process_init, aurora_shm_publish_bundle,
 };
 pub use log::{
     aurora_in_flight_count, aurora_in_flight_enter, aurora_in_flight_leave, aurora_phase_log,
@@ -139,7 +138,7 @@ mod tests {
             alloc_ctx: (&raw mut arena).cast(),
             in_headers: ptr::null(),
             in_headers_count: 0,
-            _pad0: 0,
+            in_flags: 0,
             client_ip: b"10.0.0.1".as_ptr(),
             client_ip_len: 8,
             host: b"api.test".as_ptr(),
@@ -154,9 +153,6 @@ mod tests {
             header_length: 120,
             is_https: 1,
             is_websocket: 0,
-            is_subrequest: 0,
-            random_seed: 1,
-            now_ms: 1000,
             req_body: ptr::null(),
             req_body_len: 0,
             req_body_sha256: ptr::null(),
@@ -312,17 +308,10 @@ mod tests {
             content_length: body.len(),
             accept_encoding: b"gzip".as_ptr(),
             accept_encoding_len: 4,
-            cache_control: ptr::null(),
-            cache_control_len: 0,
-            etag: ptr::null(),
-            etag_len: 0,
-            req_origin: ptr::null(),
-            req_origin_len: 0,
             body: ptr::null(),
             body_len: 0,
-            is_last_chunk: 0,
             compression_algo: 0,
-            now_ms: 1000,
+            _pad3: 0,
             alloc_ctx: (&raw mut arena).cast(),
             alloc_fn: Some(test_alloc),
         };
@@ -342,7 +331,6 @@ mod tests {
         ein_body.stage = AURORA_EGRESS_STAGE_BODY;
         ein_body.body = body.as_ptr();
         ein_body.body_len = body.len();
-        ein_body.is_last_chunk = 1;
         ein_body.compression_algo = eout.compression_algo;
         assert_eq!(unsafe { aurora_phase_egress(&ein_body, &raw mut eout) }, 0);
         assert!(eout.out_body_len > 0 && eout.out_body_len < body.len());
@@ -356,7 +344,7 @@ mod tests {
             generation: 42,
             plan_id: 0,
             status: 200,
-            _pad0: 0,
+            flags: 0,
             duration_us: 1200,
             bytes_in: 128,
             bytes_out: eout.out_body_len as u64,
@@ -370,8 +358,67 @@ mod tests {
             client_ip_len: 8,
             request_id: req_id_saved,
             ingress_time_nanos: ingress_ns_saved,
+            upstream_duration_us: 900,
+            gateway_duration_us: 300,
         };
         assert_eq!(unsafe { aurora_phase_log(&lin) }, 0);
+
+        // Proof Bug #4: Raw NGINX URI bytes rejected by `http::Uri` (e.g. `q=a"b`)
+        // must reject 400 Bad Request cleanly without emitting bogus `out.rewrite_uri = "/"`.
+        let mut raw_uri_out = unsafe { std::mem::zeroed::<AuroraIngressOutcome>() };
+        let q_bad = b"q=a\"b";
+        let raw_uri_in = AuroraIngressInput {
+            path: b"/allow".as_ptr(),
+            path_len: 6,
+            query: q_bad.as_ptr(),
+            query_len: q_bad.len(),
+            ..input
+        };
+        assert_eq!(
+            unsafe { aurora_phase_ingress(&raw_uri_in, &raw mut raw_uri_out) },
+            0
+        );
+        assert_eq!(raw_uri_out.action, AURORA_INGRESS_RESPOND);
+        assert_eq!(raw_uri_out.respond_status, 400);
+        assert_eq!(raw_uri_out.rewrite_uri_len, 0);
+
+        // Proof FFI Bug B: OOM during STAGE_BODY body allocation must fail open (never emit Content-Encoding with raw body).
+        unsafe extern "C" fn oom_alloc(_ctx: *mut libc::c_void, _len: usize) -> *mut u8 {
+            ptr::null_mut()
+        }
+        let mut oom_out = unsafe { std::mem::zeroed::<AuroraEgressOutcome>() };
+        let ein_oom_body = AuroraEgressInput {
+            alloc_ctx: ptr::null_mut(),
+            alloc_fn: Some(oom_alloc),
+            ..ein_body
+        };
+        let _ = unsafe { aurora_phase_egress(&ein_oom_body, &raw mut oom_out) };
+        assert_eq!(oom_out.action, AURORA_EGRESS_PASSTHROUGH);
+        assert_eq!(oom_out.headers_count, 0);
+        assert!(oom_out.out_body.is_null());
+
+        // Proof FFI Bug A: HTTP HEAD on a compressible 200 route must never delay headers for body_filter.
+        let mut head_out = unsafe { std::mem::zeroed::<AuroraEgressOutcome>() };
+        let ein_head_method = AuroraEgressInput {
+            stage: AURORA_EGRESS_STAGE_HEAD,
+            body: ptr::null(),
+            body_len: 0,
+            compression_algo: 0,
+            method: b"HEAD".as_ptr(),
+            method_len: 4,
+            content_length: 2048,
+            alloc_ctx: (&raw mut arena).cast(),
+            alloc_fn: Some(test_alloc),
+            ..ein_oom_body
+        };
+        assert_eq!(
+            unsafe { aurora_phase_egress(&ein_head_method, &raw mut head_out) },
+            0
+        );
+        assert_eq!(
+            head_out.need_body_filter, 0,
+            "HEAD requests have no response body in NGINX and must not delay headers"
+        );
 
         aurora_process_exit();
         let _ = std::fs::remove_file(&shm_path);

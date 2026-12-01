@@ -10,12 +10,12 @@
  *    |--> aurora_in_flight_enter()
  *    |--> aurora_phase_ingress(&in, &out)
  *           |
- *           +--[RESPOND]--> release(conn_token) --> send_header
- *           |                                         |-- header_only/err --> finalize_request -> NGX_DONE
- *           |                                         |-- body_len == 0   --> send_special(LAST) -> finalize -> DONE
- *           |                                         '-- body_len > 0    --> output_filter(chain) -> finalize -> DONE
+ *           +--[RESPOND]--> send_header
+ *           |                 |-- header_only/err --> finalize_request -> NGX_DONE
+ *           |                 |-- body_len == 0   --> send_special(LAST) -> finalize -> DONE
+ *           |                 '-- body_len > 0    --> output_filter(chain) -> finalize -> DONE
  *           |
- *           '--[ALLOW]----> upstream_target, limit_rate, rewrite(r->uri, r->args), dirty headers
+ *           '--[ALLOW]----> upstream_target, rewrite(r->uri, r->args), dirty headers
  *                             --> NGX_DECLINED (next NGINX phase)
  */
 
@@ -27,7 +27,6 @@ static ngx_int_t send_ingress_response(ngx_http_request_t *r,
   ngx_int_t status = (ngx_int_t)(out->respond_status ? out->respond_status : NGX_HTTP_FORBIDDEN);
   /* Mark responded before filtering so Phase 2 skips egress transforms on gateway-generated replies. */
   ctx->ingress_responded = 1;
-  ctx->cache_pin_ptr     = out->cache_pin_ptr;
 
   r->headers_out.status = (ngx_uint_t)status;
   ngx_http_gateway_apply_header_mutations(
@@ -138,7 +137,7 @@ ngx_int_t ngx_http_gateway_request_body_filter(ngx_http_request_t *r, ngx_chain_
       continue;
     }
 
-    if (ctx->capture_body_prefix && ctx->body_prefix_len < AURORA_INGRESS_MAX_BODY_BYTES) {
+    if (ctx->capture_body_prefix) {
       if (ctx->body_prefix == NULL) {
         size_t cap = AURORA_INGRESS_MAX_BODY_BYTES;
         if (!r->headers_in.chunked && r->headers_in.content_length_n > 0
@@ -159,8 +158,9 @@ ngx_int_t ngx_http_gateway_request_body_filter(ngx_http_request_t *r, ngx_chain_
           ngx_memcpy(ctx->body_prefix + ctx->body_prefix_len, cl->buf->pos, take);
           ctx->body_prefix_len += take;
         }
-        if (ctx->body_prefix_len >= ctx->body_prefix_cap) {
-          ctx->capture_body_prefix = 0;
+        if (take < chunk_len) {
+          ctx->body_prefix_truncated = 1;
+          ctx->capture_body_prefix   = 0;
         }
       }
     }
@@ -206,8 +206,9 @@ static AURORA_NOINLINE ngx_int_t execute_ingress_phase(ngx_http_request_t *r,
         && (r->headers_in.chunked || (uint64_t)r->headers_in.content_length_n <= max_sha256_bytes);
 
     if (need_prefix || need_sha256) {
-      ctx->capture_body_prefix = need_prefix;
-      ctx->capture_body_sha256 = need_sha256;
+      ctx->capture_body_prefix   = need_prefix;
+      ctx->body_prefix_truncated = 0;
+      ctx->capture_body_sha256   = need_sha256;
       ctx->max_sha256_bytes    = max_sha256_bytes;
       ctx->sha256_bytes_seen   = 0;
       ctx->sha256_aborted      = 0;
@@ -217,7 +218,7 @@ static AURORA_NOINLINE ngx_int_t execute_ingress_phase(ngx_http_request_t *r,
       ctx->body_wait_pending = 1;
 
       ngx_int_t brc = ngx_http_read_client_request_body(r, aurora_ingress_body_handler);
-      if (brc >= NGX_HTTP_SPECIAL_RESPONSE) {
+      if (brc == NGX_ERROR || brc >= NGX_HTTP_SPECIAL_RESPONSE) {
         ctx->capture_body_prefix = 0;
         ctx->capture_body_sha256 = 0;
         ctx->body_wait_pending   = 0;
@@ -228,9 +229,11 @@ static AURORA_NOINLINE ngx_int_t execute_ingress_phase(ngx_http_request_t *r,
     }
   }
 
-  AuroraHeader in_hdrs[AURORA_MAX_HEADERS];
-  uint32_t     in_hdrs_count = 0;
-  ngx_http_gateway_collect_headers(&r->headers_in.headers, in_hdrs, &in_hdrs_count);
+  AuroraHeader        in_hdrs_stack[AURORA_MAX_HEADERS];
+  const AuroraHeader *in_hdrs       = in_hdrs_stack;
+  uint32_t            in_hdrs_count = 0;
+  ngx_http_gateway_collect_headers(
+      r->pool, &r->headers_in.headers, in_hdrs_stack, AURORA_MAX_HEADERS, &in_hdrs, &in_hdrs_count);
 
   ngx_str_t client_ip = r->connection->addr_text;
 
@@ -240,6 +243,9 @@ static AURORA_NOINLINE ngx_int_t execute_ingress_phase(ngx_http_request_t *r,
   in.alloc_ctx        = r->pool;
   in.in_headers       = in_hdrs;
   in.in_headers_count = in_hdrs_count;
+  if (ctx->body_prefix_truncated || ctx->sha256_aborted) {
+    in.in_flags |= AURORA_INGRESS_IN_BODY_TRUNCATED;
+  }
   in.client_ip        = client_ip.data;
   in.client_ip_len    = client_ip.len;
   in.host             = host.data;
@@ -257,10 +263,6 @@ static AURORA_NOINLINE ngx_int_t execute_ingress_phase(ngx_http_request_t *r,
   in.is_https         = (r->connection->ssl != NULL) ? 1 : 0;
 #endif
   in.is_websocket     = (r->headers_in.upgrade != NULL) ? 1 : 0;
-  in.is_subrequest    = (r != r->main) ? 1 : 0;
-  /* Entropy is generated lock-free inside Rust SplitMix64; skip glibc mutex-locked random(). */
-  in.random_seed      = 0;
-  in.now_ms           = (uint64_t)ngx_current_msec;
   in.req_body         = ctx->body_prefix;
   in.req_body_len     = ctx->body_prefix_len;
   in.req_body_sha256  = ctx->has_body_sha256 ? ctx->body_sha256 : NULL;
@@ -275,25 +277,16 @@ static AURORA_NOINLINE ngx_int_t execute_ingress_phase(ngx_http_request_t *r,
   ctx->ingress_done       = 1;
   ctx->plan_id            = out.plan_id;
   ctx->generation         = out.generation;
-  ctx->conn_token         = out.conn_token;
   ctx->request_id         = out.request_id;
   ctx->ingress_time_nanos = out.ingress_time_nanos;
 
   if (out.action == AURORA_INGRESS_RESPOND) {
-    /* Return any acquired concurrency lease before flushing a local error/redirect body. */
-    if (ctx->conn_token != 0) {
-      aurora_release_conn_token(ctx->conn_token);
-      ctx->conn_token = 0;
-    }
     return send_ingress_response(r, ctx, &out);
   }
 
   if (out.target_upstream != NULL && out.target_upstream_len > 0) {
     ctx->upstream_target.data = (u_char *)out.target_upstream;
     ctx->upstream_target.len  = out.target_upstream_len;
-  }
-  if (out.rate_limit_bytes_per_sec > 0) {
-    r->limit_rate = (size_t)out.rate_limit_bytes_per_sec;
   }
   if (out.rewrite_uri != NULL && out.rewrite_uri_len > 0) {
     const u_char *qmark = ngx_strlchr((u_char *)out.rewrite_uri,

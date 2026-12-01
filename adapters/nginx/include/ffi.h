@@ -31,7 +31,9 @@
 
 #define AURORA_INGRESS_FLAG_BODY (1U << 0)
 #define AURORA_INGRESS_FLAG_BODY_SHA256 (1U << 1)
+#define AURORA_INGRESS_IN_BODY_TRUNCATED (1U << 0)
 #define AURORA_INGRESS_MAX_BODY_BYTES (32U * 1024U)
+#define AURORA_LOG_FLAG_GATEWAY_RESPONSE (1U << 0)
 
 typedef struct {
   uint64_t words[32];
@@ -56,7 +58,7 @@ typedef struct {
   void               *alloc_ctx;
   const AuroraHeader *in_headers;
   uint32_t            in_headers_count;
-  uint32_t            _pad0;
+  uint32_t            in_flags;
 
   const uint8_t      *client_ip;
   size_t              client_ip_len;
@@ -72,9 +74,6 @@ typedef struct {
   uint64_t            header_length;
   uint32_t            is_https;
   uint32_t            is_websocket;
-  uint32_t            is_subrequest;
-  uint32_t            random_seed;
-  uint64_t            now_ms;
   const uint8_t      *req_body;
   size_t              req_body_len;
   const uint8_t      *req_body_sha256;
@@ -92,8 +91,6 @@ typedef struct {
   size_t         target_upstream_len;
   const uint8_t *rewrite_uri;
   size_t         rewrite_uri_len;
-  uint64_t       rate_limit_bytes_per_sec;
-  uint64_t       conn_token;
   uint64_t       request_id;
   uint64_t       ingress_time_nanos;
 
@@ -105,7 +102,6 @@ typedef struct {
   size_t         respond_body_len;
   const uint8_t *location;
   size_t         location_len;
-  void          *cache_pin_ptr;
 
   uint32_t       headers_count;
   uint32_t       _pad1;
@@ -142,18 +138,11 @@ typedef struct {
   size_t              content_length;
   const uint8_t      *accept_encoding;
   size_t              accept_encoding_len;
-  const uint8_t      *cache_control;
-  size_t              cache_control_len;
-  const uint8_t      *etag;
-  size_t              etag_len;
-  const uint8_t      *req_origin;
-  size_t              req_origin_len;
 
   const uint8_t      *body;
   size_t              body_len;
-  uint32_t            is_last_chunk;
   uint32_t            compression_algo;
-  uint64_t            now_ms;
+  uint32_t            _pad3;
   void               *alloc_ctx;
   aurora_alloc_fn     alloc_fn;
 } AuroraEgressInput;
@@ -162,12 +151,10 @@ typedef struct {
   uint32_t       action;
   uint32_t       compression_algo;
   uint32_t       need_body_filter;
-  uint32_t       should_cache_body;
   uint32_t       max_compress_body_bytes;
   uint32_t       headers_count;
+  uint32_t       _pad0;
   AuroraHeader   headers[AURORA_MAX_HEADERS];
-  const uint8_t *content_encoding;
-  size_t         content_encoding_len;
   uint8_t       *out_body;
   size_t         out_body_len;
 } AuroraEgressOutcome;
@@ -176,7 +163,7 @@ typedef struct {
   uint64_t       generation;
   uint32_t       plan_id;
   uint16_t       status;
-  uint16_t       _pad0;
+  uint16_t       flags;
   uint64_t       duration_us;
   uint64_t       bytes_in;
   uint64_t       bytes_out;
@@ -190,6 +177,8 @@ typedef struct {
   size_t         client_ip_len;
   uint64_t       request_id;
   uint64_t       ingress_time_nanos;
+  uint64_t       upstream_duration_us;
+  uint64_t       gateway_duration_us;
 } AuroraLogInput;
 
 uint32_t aurora_abi_version(void);
@@ -197,11 +186,8 @@ uint32_t aurora_process_init(uint32_t worker_id);
 void     aurora_process_exit(void);
 void     aurora_policy_sync(void);
 uint64_t aurora_policy_generation(void);
-uint32_t aurora_probe_kernel(void);
 
 uint32_t aurora_shm_publish_bundle(uint64_t generation, const uint8_t *data, size_t len);
-void     aurora_release_conn_token(uint64_t token);
-void     aurora_release_cache_pin(void *cache_pin_ptr);
 
 uint32_t aurora_ingress_body_policy(const uint8_t *host,
                                     size_t         host_len,

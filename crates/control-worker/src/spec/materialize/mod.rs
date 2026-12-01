@@ -16,6 +16,7 @@ use super::schema::Spec;
 use aurora_engine::BundleShmWriter;
 use aurora_etp::shm::compile_etps_to_shm_with_dns;
 use aurora_plugin::{compile_bundle_from_shm, pack_compiled_bundle_shm};
+use sha2::{Digest, Sha256};
 use std::path::Path;
 use tracing::info;
 
@@ -24,12 +25,113 @@ pub struct MaterializeResult {
     pub shm_seq: u64,
 }
 
-/// Precompiles ETPs (TLS DER + pins + seed DNS IPs) into a `#[repr(C)]` SHM ETP image,
-/// packs the zero-JSON binary bundle, validates it, and publishes into A/B SHM.
-pub async fn publish_bundle_to_shm(
+/// Validates that an identifier or address rendered into NGINX config contains no control/delimiter injection.
+pub(crate) fn validate_nginx_token(field: &str, val: &str) -> Result<(), String> {
+    if val.is_empty() {
+        return Err(format!("{field} must not be empty"));
+    }
+    if val.chars().any(|c| {
+        c.is_control()
+            || c.is_whitespace()
+            || matches!(c, ';' | '{' | '}' | '"' | '\'' | '\\' | '$')
+    }) {
+        return Err(format!("{field} contains forbidden NGINX token characters"));
+    }
+    Ok(())
+}
+
+/// Validates an NGINX location path pattern against directive breaks and braces.
+pub(crate) fn validate_nginx_path(field: &str, val: &str) -> Result<(), String> {
+    if val.trim().is_empty() {
+        return Err(format!("{field} must not be empty"));
+    }
+    if val
+        .chars()
+        .any(|c| c.is_control() || matches!(c, ';' | '{' | '}'))
+    {
+        return Err(format!("{field} contains forbidden NGINX directive characters"));
+    }
+    Ok(())
+}
+
+/// Validates a file stem (`cert.id`, `location.upstream`) against path traversal and injection.
+pub(crate) fn validate_path_component(field: &str, val: &str) -> Result<(), String> {
+    validate_nginx_token(field, val)?;
+    if val == "." || val == ".." || val.contains('/') || val.contains("..") {
+        return Err(format!("{field} contains forbidden path traversal characters"));
+    }
+    Ok(())
+}
+
+/// Returns a collision-free content-addressed origin-TLS CA filename for `(upstream, ca_pem)`.
+pub(crate) fn origin_tls_ca_filename(upstream: &str, ca_pem: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(ca_pem.as_bytes());
+    let digest = hex::encode(h.finalize());
+    format!("{upstream}_{}_ca.crt", &digest[..12])
+}
+
+/// Returns collision-free `(client.crt, client.key)` filenames for `(upstream, cert_pem, key_pem)`.
+pub(crate) fn origin_tls_client_filenames(
+    upstream: &str,
+    client_cert: &str,
+    client_key: &str,
+) -> (String, String) {
+    let mut h = Sha256::new();
+    h.update(client_cert.as_bytes());
+    h.update(b"\0");
+    h.update(client_key.as_bytes());
+    let digest = hex::encode(h.finalize());
+    let tag = &digest[..12];
+    (
+        format!("{upstream}_{tag}_client.crt"),
+        format!("{upstream}_{tag}_client.key"),
+    )
+}
+
+/// Validates every spec string interpolated into NGINX config or file paths before disk writes.
+pub fn validate_spec_nginx_safety(spec: &Spec) -> Result<(), String> {
+    for up in &spec.upstreams {
+        validate_path_component("upstream.name", up.name.trim())?;
+        for s in &up.servers {
+            validate_nginx_token("upstream.server.addr", s.addr.trim())?;
+        }
+    }
+    for cert in &spec.certificates {
+        validate_path_component("certificate.id", cert.id.trim())?;
+        if cert.mtls_enabled && cert.client_ca_pem.trim().is_empty() {
+            return Err(format!(
+                "certificate '{}' has mtls_enabled=true with empty client_ca_pem",
+                cert.id
+            ));
+        }
+    }
+    for domain in &spec.routing.domains {
+        let host = domain.host.trim();
+        if !host.is_empty() {
+            validate_nginx_token("domain.host", host)?;
+        }
+        for loc in &domain.locations {
+            validate_nginx_path("location.path", &loc.path)?;
+            let upstream = loc.upstream.trim();
+            if !upstream.is_empty() {
+                validate_path_component("location.upstream", upstream)?;
+            }
+            if let Some(tls) = &loc.origin_tls
+                && tls.enabled
+                && !tls.sni_host.trim().is_empty()
+            {
+                validate_nginx_token("location.origin_tls.sni_host", tls.sni_host.trim())?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Compiles ETPs + plugin configs and validates the resulting binary SHM payload in memory.
+pub async fn compile_validated_bundle_bytes(
     spec: &Spec,
-    shm_path: &Path,
-) -> Result<u64, Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<(u64, Vec<u8>), Box<dyn std::error::Error + Send + Sync>> {
     let snapshot = spec
         .to_compiled_snapshot()
         .map_err(|e| format!("bundle validation failed: {e}"))?;
@@ -38,10 +140,17 @@ pub async fn publish_bundle_to_shm(
         .map_err(|e| format!("bundle validation failed: ETP SHM precompile failed: {e}"))?;
     let payload = pack_compiled_bundle_shm(&etp_shm, &snapshot)
         .map_err(|e| format!("bundle validation failed: SHM pack failed: {e}"))?;
-    // Validate full ETP SHM + plugin configs + inline cacheline limits BEFORE writing to SHM.
     compile_bundle_from_shm(&payload, None)
         .map_err(|e| format!("bundle validation failed: {e}"))?;
+    Ok((snapshot.generation, payload))
+}
 
+/// Publishes a previously validated binary bundle payload into A/B SHM.
+pub fn publish_compiled_payload(
+    shm_path: &Path,
+    generation: u64,
+    payload: &[u8],
+) -> Result<u64, Box<dyn std::error::Error + Send + Sync>> {
     if let Some(parent) = shm_path.parent()
         && !parent.as_os_str().is_empty()
         && !parent.exists()
@@ -52,9 +161,19 @@ pub async fn publish_bundle_to_shm(
     let path_str = shm_path
         .to_str()
         .ok_or("shm_path contains non-UTF-8 characters")?;
-    let seq = BundleShmWriter::publish(path_str, snapshot.generation, &payload)
+    let seq = BundleShmWriter::publish(path_str, generation, payload)
         .map_err(|e| format!("SHM A/B publish failed at {path_str}: {e:?}"))?;
     Ok(seq)
+}
+
+/// Precompiles ETPs (TLS DER + pins + seed DNS IPs) into a `#[repr(C)]` SHM ETP image,
+/// packs the zero-JSON binary bundle, validates it, and publishes into A/B SHM.
+pub async fn publish_bundle_to_shm(
+    spec: &Spec,
+    shm_path: &Path,
+) -> Result<u64, Box<dyn std::error::Error + Send + Sync>> {
+    let (generation, payload) = compile_validated_bundle_bytes(spec).await?;
+    publish_compiled_payload(shm_path, generation, &payload)
 }
 
 /// Atomically writes bytes to `dest` via a temporary file only if content changed.
@@ -85,6 +204,9 @@ pub async fn materialize_nginx_configs(
     policy_dir: &Path,
     routing_dir: &Path,
 ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+    validate_spec_nginx_safety(spec)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+
     let mut changed = false;
 
     if upstream::materialize_upstreams(spec, policy_dir).await? {

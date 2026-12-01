@@ -22,7 +22,7 @@ use std::time::Duration;
 use http::header::HeaderValue;
 use http::{Method, StatusCode};
 use aurora_engine::L7Response;
-use aurora_engine::buffer::header::HeaderKey;
+use aurora_engine::HeaderKey;
 use aurora_engine::lut::HttpMethod;
 
 use crate::capability::{AccessLevel, PluginCapability, SupportedProtocols};

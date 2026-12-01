@@ -160,7 +160,7 @@ pub async fn materialize_origin_tls(
             has_origin_tls = true;
 
             if tls.verify_cert && !tls.ca_cert.trim().is_empty() {
-                let filename = format!("{}_ca.crt", location.upstream);
+                let filename = super::origin_tls_ca_filename(&location.upstream, &tls.ca_cert);
                 expected_files.insert(filename.clone());
                 let ca_file = origin_tls_dir.join(&filename);
                 if atomic_write_if_changed(&ca_file, tls.ca_cert.as_bytes()).await? {
@@ -170,8 +170,12 @@ pub async fn materialize_origin_tls(
             }
 
             if tls.mtls {
+                let (cert_name, key_name) = super::origin_tls_client_filenames(
+                    &location.upstream,
+                    &tls.client_cert,
+                    &tls.client_key,
+                );
                 if !tls.client_cert.trim().is_empty() {
-                    let cert_name = format!("{}_client.crt", location.upstream);
                     expected_files.insert(cert_name.clone());
                     let cert_file = origin_tls_dir.join(&cert_name);
                     if atomic_write_if_changed(&cert_file, tls.client_cert.as_bytes()).await? {
@@ -184,7 +188,6 @@ pub async fn materialize_origin_tls(
                 }
 
                 if !tls.client_key.trim().is_empty() {
-                    let key_name = format!("{}_client.key", location.upstream);
                     expected_files.insert(key_name.clone());
                     let key_file = origin_tls_dir.join(&key_name);
                     if atomic_write_if_changed(&key_file, tls.client_key.as_bytes()).await? {

@@ -1,14 +1,103 @@
 use crate::config::{Config, WorkerMode};
 use crate::gateway_process::GatewayProcessManager;
 use crate::grpc::GrpcClient;
-use crate::spec::materialize::{materialize_nginx_configs, publish_bundle_to_shm};
+use crate::spec::materialize::{
+    compile_validated_bundle_bytes, materialize_nginx_configs, publish_compiled_payload,
+};
 use crate::spec::schema::{Spec, compute_sha256};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
+
+struct DirBackupSnapshot {
+    dir: PathBuf,
+    entries: Vec<(String, Vec<u8>)>,
+}
+
+struct CompiledBundleBackup {
+    generation: u64,
+    payload: Vec<u8>,
+}
+
+/// Snapshot of NGINX config + TLS files on disk before mutation so failed activations rollback cleanly.
+struct DiskConfigBackup {
+    files: Vec<(PathBuf, Option<Vec<u8>>)>,
+    managed_dirs: Vec<DirBackupSnapshot>,
+}
+
+impl DiskConfigBackup {
+    async fn capture(policy_dir: &Path, routing_dir: &Path) -> std::io::Result<Self> {
+        let targets = [
+            policy_dir.join("active-upstreams.conf"),
+            routing_dir.join("active-domain-routing.conf"),
+            routing_dir.join("active-l4-streams.conf"),
+        ];
+        let mut files = Vec::with_capacity(targets.len());
+        for path in targets {
+            let content = if path.exists() {
+                Some(tokio::fs::read(&path).await?)
+            } else {
+                None
+            };
+            files.push((path, content));
+        }
+
+        let dir_targets = [routing_dir.join("certs"), routing_dir.join("origin-tls")];
+        let mut managed_dirs = Vec::with_capacity(dir_targets.len());
+        for dir in dir_targets {
+            let mut entries = Vec::new();
+            if dir.exists() {
+                let mut rd = tokio::fs::read_dir(&dir).await?;
+                while let Some(entry) = rd.next_entry().await? {
+                    if entry.file_type().await?.is_file() {
+                        let name = entry.file_name().to_string_lossy().to_string();
+                        let bytes = tokio::fs::read(entry.path()).await?;
+                        entries.push((name, bytes));
+                    }
+                }
+            }
+            managed_dirs.push(DirBackupSnapshot { dir, entries });
+        }
+        Ok(Self {
+            files,
+            managed_dirs,
+        })
+    }
+
+    async fn restore(self) -> std::io::Result<()> {
+        for (path, content) in self.files {
+            match content {
+                Some(bytes) => tokio::fs::write(&path, bytes).await?,
+                None => {
+                    if path.exists() {
+                        let _ = tokio::fs::remove_file(&path).await;
+                    }
+                }
+            }
+        }
+        for snapshot in self.managed_dirs {
+            if snapshot.dir.exists() {
+                let mut rd = tokio::fs::read_dir(&snapshot.dir).await?;
+                while let Some(entry) = rd.next_entry().await? {
+                    if entry.file_type().await?.is_file() {
+                        let _ = tokio::fs::remove_file(entry.path()).await;
+                    }
+                }
+            }
+            if !snapshot.entries.is_empty() {
+                tokio::fs::create_dir_all(&snapshot.dir).await?;
+                for (name, bytes) in snapshot.entries {
+                    let target = snapshot.dir.join(name);
+                    tokio::fs::write(&target, bytes).await?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
 
 pub struct SpecSyncRunner {
     cfg: Config,
@@ -17,6 +106,7 @@ pub struct SpecSyncRunner {
     spec_path: PathBuf,
     shm_path: PathBuf,
     current_hash: Arc<Mutex<String>>,
+    last_good_bundle: Arc<Mutex<Option<CompiledBundleBackup>>>,
 }
 
 impl SpecSyncRunner {
@@ -33,6 +123,7 @@ impl SpecSyncRunner {
             spec_path,
             shm_path: PathBuf::from(aurora_engine::BUNDLE_SHM_PATH),
             current_hash: Arc::new(Mutex::new(String::new())),
+            last_good_bundle: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -51,6 +142,7 @@ impl SpecSyncRunner {
             spec_path,
             shm_path,
             current_hash: Arc::new(Mutex::new(String::new())),
+            last_good_bundle: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -63,37 +155,61 @@ impl SpecSyncRunner {
         }
 
         let spec = Spec::parse_json(body).map_err(|e| format!("JSON parse error: {e}"))?;
-        let generation = spec.effective_generation();
 
-        // 1. Materialize NGINX config files first.
-        let nginx_changed =
-            materialize_nginx_configs(&spec, &self.cfg.policy_dir, &self.cfg.routing_dir)
-                .await
-                .map_err(|e| format!("failed to materialize NGINX configs: {e}"))?;
+        // 1. Validate plugins, ETP SHM, and packed binary bundle BEFORE touching disk NGINX configs.
+        let (generation, payload) = compile_validated_bundle_bytes(&spec)
+            .await
+            .map_err(|e| format!("failed to compile v5 bundle: {e}"))?;
+
+        // 2. Capture rollback snapshot before overwriting NGINX configs or cleaning stale certs.
+        let backup = DiskConfigBackup::capture(&self.cfg.policy_dir, &self.cfg.routing_dir)
+            .await
+            .map_err(|e| format!("failed to capture NGINX config backup: {e}"))?;
+
+        let nginx_changed = match materialize_nginx_configs(
+            &spec,
+            &self.cfg.policy_dir,
+            &self.cfg.routing_dir,
+        )
+        .await
+        {
+            Ok(changed) => changed,
+            Err(e) => {
+                let _ = backup.restore().await;
+                return Err(format!("failed to materialize NGINX configs: {e}"));
+            }
+        };
 
         let has_nginx_bin = !self.cfg.gateway_bin.as_os_str().is_empty();
-        if nginx_changed && has_nginx_bin {
-            self.gateway
-                .test_config(&self.cfg.gateway_conf)
-                .await
-                .map_err(|e| format!("NGINX config test failed after spec update: {e}"))?;
+        if nginx_changed && has_nginx_bin
+            && let Err(e) = self.gateway.test_config(&self.cfg.gateway_conf).await
+        {
+            let _ = backup.restore().await;
+            return Err(format!("NGINX config test failed after spec update: {e}"));
         }
 
-        // 2. Validate & publish zero-JSON binary v5 bundle into A/B SHM before reload/commit.
-        publish_bundle_to_shm(&spec, &self.shm_path)
-            .await
+        // 3. Publish validated v5 bundle to A/B SHM so newly forked NGINX workers boot on it.
+        publish_compiled_payload(&self.shm_path, generation, &payload)
             .map_err(|e| format!("failed to publish v5 bundle to SHM: {e}"))?;
 
-        // 3. Reload NGINX only if NGINX .conf changed and gateway_bin is configured.
+        // 4. Reload NGINX; roll back BOTH disk configs and SHM on reload failure.
+        if nginx_changed && has_nginx_bin
+            && let Err(e) = self.gateway.reload().await
+        {
+            let _ = backup.restore().await;
+            let prev_guard = self.last_good_bundle.lock().await;
+            if let Some(prev) = prev_guard.as_ref() {
+                let _ = publish_compiled_payload(&self.shm_path, prev.generation, &prev.payload);
+            } else {
+                let _ = tokio::fs::remove_file(&self.shm_path).await;
+            }
+            return Err(format!("failed to reload NGINX after spec update: {e}"));
+        }
         if nginx_changed && has_nginx_bin {
-            self.gateway
-                .reload()
-                .await
-                .map_err(|e| format!("failed to reload NGINX after spec update: {e}"))?;
             info!("NGINX reloaded successfully with updated config");
         }
 
-        // 4. Persist node-spec.json in control-plane mode for warm restart recovery.
+        // 5. Persist node-spec.json in control-plane mode for warm restart recovery.
         if self.cfg.mode == WorkerMode::ControlPlane {
             let baseline_path = self.cfg.policy_dir.join("node-spec.json");
             let tmp = baseline_path.with_extension(format!("tmp.{}", std::process::id()));
@@ -105,6 +221,10 @@ impl SpecSyncRunner {
                 .map_err(|e| format!("Failed to commit node-spec.json: {e}"))?;
         }
 
+        *self.last_good_bundle.lock().await = Some(CompiledBundleBackup {
+            generation,
+            payload,
+        });
         *self.current_hash.lock().await = calculated_hash;
         Ok(generation)
     }
@@ -337,6 +457,81 @@ mod tests {
             reader.try_read_into(&mut raw),
             ShmReadStatus::Updated { generation: 10, .. }
         ));
+
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[tokio::test]
+    async fn proof_cw_bug_failed_reload_must_rollback_disk_and_shm() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("aurora-cw-rollback-{unique}"));
+        let policy_dir = base.join("policy");
+        let routing_dir = base.join("routing");
+        let shm_path = base.join("bundle.shm");
+        let marker = base.join("fail_reload");
+        fs::create_dir_all(&policy_dir).unwrap();
+        fs::create_dir_all(&routing_dir).unwrap();
+
+        // Mock nginx binary: `-t` always exits 0; `-s reload` fails when marker file exists.
+        let nginx_bin = base.join("mock-nginx");
+        fs::write(
+            &nginx_bin,
+            format!(
+                "#!/bin/sh\ncase \" $* \" in\n  *\" -s reload \"*) if [ -f \"{}\" ]; then exit 1; fi ;;\nesac\nexit 0\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        let mut perms = fs::metadata(&nginx_bin).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&nginx_bin, perms).unwrap();
+
+        let cfg = Config {
+            mode: WorkerMode::Local,
+            hostname: "rollback-node".into(),
+            gateway_bin: nginx_bin.clone(),
+            gateway_conf: base.join("nginx.conf"),
+            policy_dir: policy_dir.clone(),
+            routing_dir: routing_dir.clone(),
+            ..Default::default()
+        };
+        let gateway = GatewayProcessManager::new(nginx_bin, cfg.gateway_conf.clone());
+        let runner = SpecSyncRunner::new_with_shm_path(cfg, gateway, None, shm_path.clone());
+
+        let spec1 = r#"{
+            "version": 5,
+            "generation": 1,
+            "upstreams": [{"name":"pool_v1","servers":[{"addr":"127.0.0.1:9001","weight":1}]}]
+        }"#;
+        runner.apply_spec_content(spec1, "").await.unwrap();
+
+        // Enable reload failure for spec2.
+        fs::write(&marker, b"1").unwrap();
+        let spec2 = r#"{
+            "version": 5,
+            "generation": 2,
+            "upstreams": [{"name":"pool_v2","servers":[{"addr":"127.0.0.1:9002","weight":1}]}]
+        }"#;
+        let err = runner.apply_spec_content(spec2, "").await.unwrap_err();
+        assert!(err.contains("reload"));
+
+        // Both disk upstream config AND SHM active generation must be rolled back to generation 1 / pool_v1.
+        let up_disk = fs::read_to_string(policy_dir.join("active-upstreams.conf")).unwrap();
+        assert!(
+            up_disk.contains("pool_v1") && !up_disk.contains("pool_v2"),
+            "failed reload must rollback disk configs back to pool_v1: {up_disk}"
+        );
+        let mut reader = BundleShmReader::new(shm_path.to_str().unwrap()).unwrap();
+        let mut raw = Vec::new();
+        match reader.try_read_into(&mut raw) {
+            ShmReadStatus::Updated { generation, .. } => {
+                assert_eq!(generation, 1, "failed reload must rollback SHM generation to 1");
+            }
+            other => panic!("unexpected shm read status after rollback: {other:?}"),
+        }
 
         let _ = fs::remove_dir_all(base);
     }

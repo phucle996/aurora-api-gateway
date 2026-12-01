@@ -32,8 +32,12 @@
 /* Keep heavy multi-kilobyte FFI stack frames out of pass-through fast paths. */
 #if defined(__GNUC__) || defined(__clang__)
 #define AURORA_NOINLINE __attribute__((noinline))
+#define AURORA_LIKELY(x) __builtin_expect(!!(x), 1)
+#define AURORA_UNLIKELY(x) __builtin_expect(!!(x), 0)
 #else
 #define AURORA_NOINLINE
+#define AURORA_LIKELY(x) (x)
+#define AURORA_UNLIKELY(x) (x)
 #endif
 
 typedef struct {
@@ -53,6 +57,7 @@ typedef struct {
   ngx_flag_t  headers_delayed;
   ngx_flag_t  body_done;
   ngx_flag_t  capture_body_prefix;
+  ngx_flag_t  body_prefix_truncated;
   ngx_flag_t  capture_body_sha256;
   ngx_flag_t  has_body_sha256;
   ngx_flag_t  sha256_aborted;
@@ -66,8 +71,6 @@ typedef struct {
 
   uint32_t    compression_algo;
   uint32_t    max_compress_body_bytes;
-  uint64_t    conn_token;
-  void       *cache_pin_ptr;
 
   uint8_t    *body_prefix;
   size_t      body_prefix_len;
@@ -94,8 +97,11 @@ extern ngx_http_request_body_filter_pt  ngx_http_next_request_body_filter;
 void                   *ngx_http_gateway_pool_alloc(void *alloc_ctx, size_t len);
 ngx_http_gateway_ctx_t *ngx_http_gateway_ensure_ctx(ngx_http_request_t *r);
 ngx_str_t               ngx_http_gateway_extract_host(const ngx_http_request_t *r);
-void                    ngx_http_gateway_collect_headers(const ngx_list_t *list,
-                                                         AuroraHeader *out,
+void                    ngx_http_gateway_collect_headers(ngx_pool_t *pool,
+                                                         const ngx_list_t *list,
+                                                         AuroraHeader *stack_out,
+                                                         uint32_t stack_cap,
+                                                         const AuroraHeader **out_ptr,
                                                          uint32_t *out_count);
 void                    ngx_http_gateway_apply_header_mutations(ngx_pool_t *pool,
                                                                  ngx_list_t *list,

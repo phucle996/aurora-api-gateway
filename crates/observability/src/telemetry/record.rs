@@ -216,20 +216,19 @@ impl TelemetryRecord {
         }
     }
 
-    /// Sets the request URL, copying up to 184 bytes without allocation.
+    /// Sets the request URL, copying up to 184 bytes on a valid UTF-8 boundary without allocation.
     #[inline(always)]
     pub fn set_url(&mut self, url: &str) {
-        let b = url.as_bytes();
-        let len = b.len().min(184);
+        let len = url.floor_char_boundary(184);
         self.url_len = len as u16;
-        self.url_bytes[..len].copy_from_slice(&b[..len]);
+        self.url_bytes[..len].copy_from_slice(&url.as_bytes()[..len]);
         if len < 184 {
             self.url_bytes[len..].fill(0);
         }
     }
 
     /// Formats a complete URL (scheme + host + path_and_query) directly into the 184-byte buffer
-    /// with zero heap allocations using bounded block copies.
+    /// on a valid UTF-8 char boundary with zero heap allocations using bounded block copies.
     #[inline(always)]
     pub fn encode_url(is_tls: bool, host: Option<&str>, path_and_query: &str) -> (u16, [u8; 184]) {
         let mut bytes = [0u8; 184];
@@ -244,13 +243,12 @@ impl TelemetryRecord {
             }
             len = copy_s;
 
-            let h_bytes = h.as_bytes();
-            let copy_h = h_bytes.len().min(184 - len);
+            let copy_h = h.floor_char_boundary(184 - len);
             if copy_h > 0 {
                 // SAFETY: `len + copy_h <= 184` and source/destination do not overlap.
                 unsafe {
                     std::ptr::copy_nonoverlapping(
-                        h_bytes.as_ptr(),
+                        h.as_bytes().as_ptr(),
                         bytes.as_mut_ptr().add(len),
                         copy_h,
                     );
@@ -259,13 +257,12 @@ impl TelemetryRecord {
             }
         }
 
-        let pq_bytes = path_and_query.as_bytes();
-        let copy_pq = pq_bytes.len().min(184 - len);
+        let copy_pq = path_and_query.floor_char_boundary(184 - len);
         if copy_pq > 0 {
             // SAFETY: `len + copy_pq <= 184` and source/destination do not overlap.
             unsafe {
                 std::ptr::copy_nonoverlapping(
-                    pq_bytes.as_ptr(),
+                    path_and_query.as_bytes().as_ptr(),
                     bytes.as_mut_ptr().add(len),
                     copy_pq,
                 );
@@ -345,5 +342,22 @@ mod tests {
         rec.set_url("/api/v1/checkout?user=123");
         assert_eq!(rec.url(), "/api/v1/checkout?user=123");
         assert_eq!(rec.url_len, 25);
+    }
+
+    #[test]
+    fn proof_observability_bug_utf8_url_truncation() {
+        let mut rec = TelemetryRecord::zeroed();
+        let mut s = "a".repeat(183);
+        s.push('é'); // 2 bytes -> total 185 bytes, byte 184 splits 'é' in half
+        rec.set_url(&s);
+        assert_eq!(rec.url(), "a".repeat(183));
+
+        let prefix = format!("/{}", "b".repeat(164)); // https://example.com/ (20 bytes) + 164 = 184? exact test:
+        let path = format!("{prefix}é");
+        let (len, bytes) = TelemetryRecord::encode_url(true, Some("example.com"), &path);
+        assert!(
+            std::str::from_utf8(&bytes[..len as usize]).is_ok(),
+            "encode_url must never split a multi-byte UTF-8 character across the 184-byte cap"
+        );
     }
 }

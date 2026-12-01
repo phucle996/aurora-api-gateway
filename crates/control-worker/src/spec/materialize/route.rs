@@ -2,8 +2,7 @@ use super::atomic_write_if_changed;
 use super::tls::CertificateSpec;
 use crate::spec::schema::Spec;
 use serde::{Deserialize, Serialize};
-use std::cmp::Reverse;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::path::Path;
 use tracing::info;
 
@@ -79,8 +78,11 @@ pub fn find_matching_certificate<'a>(
     certs: &'a [CertificateSpec],
     host: &str,
 ) -> Option<&'a CertificateSpec> {
+    let valid_certs = certs
+        .iter()
+        .filter(|cert| !cert.cert_pem.trim().is_empty() && !cert.key_pem.trim().is_empty());
     // 1. Exact SAN match
-    for cert in certs {
+    for cert in valid_certs.clone() {
         if cert
             .sans()
             .iter()
@@ -90,8 +92,8 @@ pub fn find_matching_certificate<'a>(
         }
     }
     // 2. Wildcard SAN match
-    certs
-        .iter()
+    valid_certs
+        .into_iter()
         .find(|cert| cert.sans().iter().any(|s| matches_sni(s, host)))
 }
 
@@ -122,8 +124,8 @@ pub fn generate_domain_routing_conf(spec: &Spec, routing_dir: &Path) -> String {
 
     let mut is_first_quic = true;
     for (host, locations) in host_map {
-        // Deduplicate identical paths within the same host, preserving highest priority
-        let mut path_map: HashMap<String, LocationRoutingSpec> = HashMap::new();
+        // Deduplicate identical paths deterministically within the same host, preserving highest priority.
+        let mut path_map: BTreeMap<String, LocationRoutingSpec> = BTreeMap::new();
         for loc in locations {
             let p = loc.path.trim().to_string();
             if let Some(existing) = path_map.get_mut(&p) {
@@ -135,8 +137,13 @@ pub fn generate_domain_routing_conf(spec: &Spec, routing_dir: &Path) -> String {
             }
         }
         let mut deduped: Vec<LocationRoutingSpec> = path_map.into_values().collect();
-        // Sort locations by longest prefix path first (length DESC)
-        deduped.sort_by_key(|location| Reverse(location.path.len()));
+        // Deterministic longest-prefix order with lexicographical tie-breaker.
+        deduped.sort_by(|a, b| {
+            b.path
+                .len()
+                .cmp(&a.path.len())
+                .then_with(|| a.path.cmp(&b.path))
+        });
 
         let matched_cert = find_matching_certificate(&spec.certificates, &host);
         let s_name = if host == "*" { "_" } else { host.as_str() };
@@ -202,8 +209,11 @@ pub fn render_locations_into(
             continue;
         }
 
+        buf.push_str("        proxy_http_version 1.1;\n");
         if loc.websocket {
-            buf.push_str("        proxy_http_version 1.1;\n        proxy_set_header Upgrade $http_upgrade;\n        proxy_set_header Connection \"upgrade\";\n");
+            buf.push_str("        proxy_set_header Upgrade $http_upgrade;\n        proxy_set_header Connection \"upgrade\";\n");
+        } else {
+            buf.push_str("        proxy_set_header Connection \"\";\n");
         }
 
         if loc.strip_path && loc.path.trim() != "/" {
@@ -214,7 +224,7 @@ pub fn render_locations_into(
             ));
         }
 
-        buf.push_str("        proxy_http_version 1.1;\n        proxy_set_header Connection \"\";\n        proxy_set_header Host $host;\n        proxy_set_header X-Real-IP $remote_addr;\n        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n        proxy_set_header X-Forwarded-Proto $scheme;\n        proxy_connect_timeout 5s;\n");
+        buf.push_str("        proxy_set_header Host $host;\n        proxy_set_header X-Real-IP $remote_addr;\n        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n        proxy_set_header X-Forwarded-Proto $scheme;\n        proxy_connect_timeout 5s;\n");
 
         let mut scheme = "http";
         if let Some(tls) = loc.origin_tls.as_ref().filter(|tls| tls.enabled) {
@@ -231,11 +241,12 @@ pub fn render_locations_into(
                         "        proxy_ssl_trusted_certificate /etc/ssl/certs/ca-certificates.crt;\n",
                     );
                 } else {
+                    let ca_name = super::origin_tls_ca_filename(&loc.upstream, &tls.ca_cert);
                     buf.push_str(&format!(
                         "        proxy_ssl_trusted_certificate {};\n",
                         routing_dir
                             .join("origin-tls")
-                            .join(format!("{}_ca.crt", loc.upstream))
+                            .join(ca_name)
                             .display()
                     ));
                 }
@@ -244,14 +255,15 @@ pub fn render_locations_into(
             }
             if tls.mtls {
                 let origin_tls_dir = routing_dir.join("origin-tls");
+                let (cert_name, key_name) = super::origin_tls_client_filenames(
+                    &loc.upstream,
+                    &tls.client_cert,
+                    &tls.client_key,
+                );
                 buf.push_str(&format!(
                     "        proxy_ssl_certificate {};\n        proxy_ssl_certificate_key {};\n",
-                    origin_tls_dir
-                        .join(format!("{}_client.crt", loc.upstream))
-                        .display(),
-                    origin_tls_dir
-                        .join(format!("{}_client.key", loc.upstream))
-                        .display()
+                    origin_tls_dir.join(cert_name).display(),
+                    origin_tls_dir.join(key_name).display()
                 ));
             }
         }
@@ -416,6 +428,30 @@ mod tests {
         assert!(
             conf.contains("include /etc/nginx/gateway-pipeline.conf;"),
             "server blocks must include gateway-pipeline.conf"
+        );
+    }
+
+    #[test]
+    fn proof_cw_bug_websocket_must_preserve_connection_upgrade() {
+        let spec = Spec {
+            routing: RoutingSpec {
+                domains: vec![DomainRoutingSpec {
+                    host: "ws.aurora.local".to_string(),
+                    locations: vec![LocationRoutingSpec {
+                        path: "/ws".to_string(),
+                        upstream: "ws_pool".to_string(),
+                        websocket: true,
+                        ..Default::default()
+                    }],
+                }],
+            },
+            ..Default::default()
+        };
+        let conf = generate_domain_routing_conf(&spec, Path::new("/tmp/routing"));
+        assert!(conf.contains("proxy_set_header Connection \"upgrade\";"));
+        assert!(
+            !conf.contains("proxy_set_header Connection \"\";"),
+            "websocket location must not overwrite Connection \"upgrade\" with Connection \"\""
         );
     }
 }

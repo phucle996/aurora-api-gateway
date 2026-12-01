@@ -22,9 +22,9 @@
 
 use std::cell::UnsafeCell;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
-use aurora_engine::buffer::slab::{ArenaBackingKind, ContiguousArena};
+use super::arena::{ArenaBackingKind, ContiguousArena};
 use aurora_engine::lut::InternalStatus;
 
 use super::record::{BATCH_FLAG_HAS_ERRORS, TelemetryBatchSummary, TelemetryRecord};
@@ -46,6 +46,8 @@ struct ProducerLine {
     head: AtomicUsize,
     cached_tail: AtomicUsize,
     dropped: AtomicU64,
+    /// Serializes multiple threads only when core count < thread count (shard aliasing).
+    active: AtomicBool,
 }
 
 /// Consumer-owned cache line (`128..192` B): written exclusively by the Shadow Logistics worker.
@@ -53,6 +55,46 @@ struct ProducerLine {
 struct ConsumerLine {
     tail: AtomicUsize,
     cached_head: AtomicUsize,
+    /// Serializes concurrent `flush_lane` / `discard_all` calls targeting the same shard.
+    active: AtomicBool,
+}
+
+struct LineSpinGuard<'a>(&'a AtomicBool);
+
+impl<'a> LineSpinGuard<'a> {
+    #[inline(always)]
+    fn acquire(flag: &'a AtomicBool) -> Self {
+        if flag
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            Self::acquire_slow(flag);
+        }
+        Self(flag)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn acquire_slow(flag: &AtomicBool) {
+        loop {
+            while flag.load(Ordering::Relaxed) {
+                std::hint::spin_loop();
+            }
+            if flag
+                .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_ok()
+            {
+                break;
+            }
+        }
+    }
+}
+
+impl Drop for LineSpinGuard<'_> {
+    #[inline(always)]
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 /// Cold OS arena ownership (`192..256` B): touched only on init, diagnostics, and Drop.
@@ -99,10 +141,12 @@ impl SpscTelemetryRing {
                 head: AtomicUsize::new(0),
                 cached_tail: AtomicUsize::new(0),
                 dropped: AtomicU64::new(0),
+                active: AtomicBool::new(false),
             },
             consumer: ConsumerLine {
                 tail: AtomicUsize::new(0),
                 cached_head: AtomicUsize::new(0),
+                active: AtomicBool::new(false),
             },
             arena: ArenaSlot(arena),
         }
@@ -130,6 +174,7 @@ impl SpscTelemetryRing {
     /// (`VMOVNTDQ` / `MOVNTDQ` + `_mm_sfence()`) to bypass L1d cache allocation ("L1 is gold").
     #[inline(always)]
     pub fn push(&self, record: &TelemetryRecord) -> bool {
+        let _guard = LineSpinGuard::acquire(&self.producer.active);
         let head = self.producer.head.load(Ordering::Relaxed);
         let tail = self.producer.cached_tail.load(Ordering::Relaxed);
 
@@ -194,6 +239,7 @@ impl SpscTelemetryRing {
     /// Discards all queued records in $\mathcal{O}(1)$ when no exporter plugins are active.
     #[inline]
     pub fn discard_all(&self) -> usize {
+        let _guard = LineSpinGuard::acquire(&self.consumer.active);
         let tail = self.consumer.tail.load(Ordering::Relaxed);
         let head = self.producer.head.load(Ordering::Acquire);
         let count = head.wrapping_sub(tail);
@@ -238,6 +284,7 @@ impl SpscTelemetryRing {
         target: &mut Vec<TelemetryRecord>,
         max_records: usize,
     ) -> (usize, TelemetryBatchSummary) {
+        let _guard = LineSpinGuard::acquire(&self.consumer.active);
         let tail = self.consumer.tail.load(Ordering::Relaxed);
         let mut head = self.consumer.cached_head.load(Ordering::Relaxed);
 

@@ -49,9 +49,6 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libpcre2-dev protobuf-compiler
 
       # ── Rust binaries ──────────────────────────────────────────────────────
-      - name: Build aurora-compile (Rust compiler binary)
-        run: cargo build --locked --release -p aurora-engine --bin aurora-compile
-
       - name: Build aurora-control-worker (Rust control worker)
         run: cargo build --locked --release -p aurora-control-worker
 
@@ -129,7 +126,6 @@ jobs:
 
           # Binaries
           cp build/aurora-controller             "dist/${DIST}/bin/"
-          cp target/release/aurora-compile       "dist/${DIST}/bin/"
           cp target/release/aurora-control-worker "dist/${DIST}/bin/"
 
           # NGINX 1.30.4 runtime and Gateway dynamic module

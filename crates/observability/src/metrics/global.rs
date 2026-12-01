@@ -1,42 +1,37 @@
-//! Global L4 Ingress & System Metrics Slot.
+//! Global Gateway Process Metrics (`aurora_observability::metrics::global`).
 //!
-//! Provides thread-safe, atomic telemetry counters for connection lifecycle,
-//! TLS handshakes, protocol-level anomalies (e.g. HTTP/2 Rapid Reset), and configuration reload events.
+//! ```text
+//!   GlobalMetrics (#[repr(C, align(64))], 128 B = 2 cache lines)
+//!     |-- Line 0 (0..64)  : requests_in_flight (AtomicU64) + _pad_l7 [u8; 56]
+//!     '-- Line 1 (64..128): ingress_rejected_total | cache_hits_total
+//!                           config_reloads_total   | config_reload_errors
+//!                           active_generation      | _pad_meta [u8; 24]
+//! ```
 
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Cacheline-aligned global metrics structure for L4 connection and transport events.
-#[repr(align(64))]
+/// Cacheline-isolated global metrics structure for process-wide L7 lifecycle and control-plane counters.
+#[repr(C, align(64))]
 pub struct GlobalMetrics {
-    /// Total number of client TCP/TLS/QUIC connections established since gateway start.
-    pub connections_total: AtomicU64,
-    /// Instantaneous number of active client L4 connections.
-    pub connections_active: AtomicI64,
-    /// Connections rejected early due to limits, shedder, or backlog overflow.
-    pub connections_rejected: AtomicU64,
+    /// Instantaneous number of HTTP requests between Phase 1 ingress and Phase 3 log.
+    pub requests_in_flight: AtomicU64,
+    _pad_l7: [u8; 56],
 
-    /// Successful TLS handshakes negotiated.
-    pub tls_handshakes_total: AtomicU64,
-    /// Failed TLS handshakes (unsupported cipher, certificate error, timeout).
-    pub tls_handshake_errors: AtomicU64,
-
-    /// Number of HTTP/2 RST_STREAM frames received/sent (Rapid Reset detection).
-    pub h2_rst_stream_total: AtomicU64,
-
+    /// Requests terminated by Phase 1 ingress plugins (non-`Allow` action).
+    pub ingress_rejected_total: AtomicU64,
+    /// Phase 1 responses served from the HTTP cache.
+    pub cache_hits_total: AtomicU64,
     /// Total configuration reload events applied.
     pub config_reloads_total: AtomicU64,
     /// Failed configuration reload attempts.
     pub config_reload_errors: AtomicU64,
-
-    /// Instantaneous number of HTTP requests between Phase 1 ingress and Phase 3 log.
-    pub requests_in_flight: AtomicU64,
-    /// Requests terminated by Phase 1 ingress plugins (non-`Continue` action).
-    pub ingress_rejected_total: AtomicU64,
-    /// Phase 1 responses served from the HTTP cache.
-    pub cache_hits_total: AtomicU64,
     /// Generation of the currently installed compiled gateway space.
     pub active_generation: AtomicU64,
+    _pad_meta: [u8; 24],
 }
+
+const _: () = assert!(std::mem::size_of::<GlobalMetrics>() == 128);
+const _: () = assert!(std::mem::align_of::<GlobalMetrics>() == 64);
 
 impl Default for GlobalMetrics {
     fn default() -> Self {
@@ -48,64 +43,14 @@ impl GlobalMetrics {
     /// Creates a zeroed global metrics instance.
     pub const fn new() -> Self {
         Self {
-            connections_total: AtomicU64::new(0),
-            connections_active: AtomicI64::new(0),
-            connections_rejected: AtomicU64::new(0),
-            tls_handshakes_total: AtomicU64::new(0),
-            tls_handshake_errors: AtomicU64::new(0),
-            h2_rst_stream_total: AtomicU64::new(0),
-            config_reloads_total: AtomicU64::new(0),
-            config_reload_errors: AtomicU64::new(0),
             requests_in_flight: AtomicU64::new(0),
+            _pad_l7: [0; 56],
             ingress_rejected_total: AtomicU64::new(0),
             cache_hits_total: AtomicU64::new(0),
+            config_reloads_total: AtomicU64::new(0),
+            config_reload_errors: AtomicU64::new(0),
             active_generation: AtomicU64::new(0),
-        }
-    }
-
-    /// Records a newly accepted downstream client connection.
-    #[inline(always)]
-    pub fn connection_opened(&self) {
-        self.connections_total.fetch_add(1, Ordering::Relaxed);
-        self.connections_active.fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// Records the closing of an accepted downstream client connection.
-    #[inline(always)]
-    pub fn connection_closed(&self) {
-        self.connections_active.fetch_sub(1, Ordering::Relaxed);
-    }
-
-    /// Records a rejected connection at L4 ingress.
-    #[inline(always)]
-    pub fn connection_rejected(&self) {
-        self.connections_rejected.fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// Records a successful TLS handshake.
-    #[inline(always)]
-    pub fn tls_handshake_success(&self) {
-        self.tls_handshakes_total.fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// Records a failed TLS handshake.
-    #[inline(always)]
-    pub fn tls_handshake_error(&self) {
-        self.tls_handshake_errors.fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// Records an HTTP/2 RST_STREAM frame.
-    #[inline(always)]
-    pub fn h2_rst_stream(&self) {
-        self.h2_rst_stream_total.fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// Records a runtime configuration reload outcome.
-    #[inline(always)]
-    pub fn record_config_reload(&self, success: bool) {
-        self.config_reloads_total.fetch_add(1, Ordering::Relaxed);
-        if !success {
-            self.config_reload_errors.fetch_add(1, Ordering::Relaxed);
+            _pad_meta: [0; 24],
         }
     }
 
@@ -120,7 +65,9 @@ impl GlobalMetrics {
     pub fn request_leave(&self) {
         let _ = self
             .requests_in_flight
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some(v.saturating_sub(1)));
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+                Some(v.saturating_sub(1))
+            });
     }
 
     /// Records a request terminated by an ingress plugin.
@@ -133,6 +80,18 @@ impl GlobalMetrics {
     #[inline(always)]
     pub fn cache_hit(&self) {
         self.cache_hits_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Records a successful configuration reload event.
+    #[inline(always)]
+    pub fn config_reload(&self) {
+        self.config_reloads_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Records a failed configuration reload attempt.
+    #[inline(always)]
+    pub fn config_reload_error(&self) {
+        self.config_reload_errors.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Publishes the active compiled-space generation.

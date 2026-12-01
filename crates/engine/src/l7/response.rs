@@ -94,6 +94,31 @@ impl<'a> L7Response<'a> {
         }
     }
 
+    /// Initializes an `L7Response` directly in caller storage so its `HeaderView` is never moved by value.
+    ///
+    /// # Safety
+    /// `dst` must point to valid writable storage aligned for `L7Response<'a>`.
+    #[inline]
+    pub unsafe fn init_at(
+        dst: *mut Self,
+        status: StatusCode,
+        version: Version,
+        base_headers: &'a [crate::header::RawHeader<'a>],
+        ingress_time_nanos: u64,
+        body: Body,
+    ) {
+        unsafe {
+            std::ptr::addr_of_mut!((*dst).status).write(status);
+            std::ptr::addr_of_mut!((*dst).version).write(version);
+            HeaderView::init_at(
+                std::ptr::addr_of_mut!((*dst).headers),
+                base_headers,
+                ingress_time_nanos,
+            );
+            std::ptr::addr_of_mut!((*dst).body).write(body);
+        }
+    }
+
     #[inline]
     pub fn with_headers(mut self, headers: impl Into<HeaderView<'a>>) -> Self {
         self.headers = headers.into();

@@ -183,15 +183,24 @@ pub struct RequestIdPool {
 
 impl RequestIdPool {
     /// Creates a new `RequestIdPool` bound to a specific worker thread.
+    #[cold]
+    #[inline(never)]
     pub fn new(worker_id: u16) -> Self {
-        let mut pool = Self {
+        let tokens = std::array::from_fn(|idx| {
+            let entropy = mix_entropy(worker_id, idx as u64);
+            let mut suffix_hex = [0u8; 16];
+            format_hex_16(entropy, &mut suffix_hex);
+            EntropyToken {
+                entropy,
+                suffix_hex,
+            }
+        });
+        Self {
             worker_id,
-            sequence: 0,
-            count: 0,
-            tokens: [EntropyToken::ZERO; ID_POOL_CAPACITY],
-        };
-        pool.refill();
-        pool
+            sequence: ID_POOL_CAPACITY as u64,
+            count: ID_POOL_CAPACITY,
+            tokens,
+        }
     }
 
     /// Batch refills pre-computed entropy tokens up to [`ID_POOL_CAPACITY`].

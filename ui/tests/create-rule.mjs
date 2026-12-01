@@ -23,7 +23,7 @@ let controller, exited, stderr = '';
 async function startController() {
   controller = spawn(path.join(root, 'build/aurora-controller'), [], {
     cwd: directory,
-    env: { ...process.env, AURORA_HTTP_ADDR: `127.0.0.1:${port}`, AURORA_SQLITE_PATH: path.join(directory, 'state.db'), AURORA_ADMIN_TOKEN_FILE: path.join(directory, 'token'), AURORA_COMPILER_PATH: path.join(root, 'target/release/aurora-compile') },
+    env: { ...process.env, AURORA_HTTP_ADDR: `127.0.0.1:${port}`, AURORA_SQLITE_PATH: path.join(directory, 'state.db'), AURORA_ADMIN_TOKEN_FILE: path.join(directory, 'token') },
     stdio: ['ignore', 'ignore', 'pipe'],
   });
   controller.stderr.on('data', chunk => { stderr += chunk; });

@@ -8,20 +8,22 @@
 
 _Static_assert(sizeof(AuroraHeader) == 40, "AuroraHeader ABI mismatch");
 _Static_assert(sizeof(AuroraSha256Ctx) == 256, "AuroraSha256Ctx ABI mismatch");
-_Static_assert(sizeof(AuroraIngressInput) == 176, "AuroraIngressInput ABI mismatch");
-_Static_assert(sizeof(AuroraIngressOutcome) == 2720, "AuroraIngressOutcome ABI mismatch");
-_Static_assert(sizeof(AuroraEgressInput) == 264, "AuroraEgressInput ABI mismatch");
-_Static_assert(sizeof(AuroraEgressOutcome) == 2616, "AuroraEgressOutcome ABI mismatch");
-_Static_assert(sizeof(AuroraLogInput) == 120, "AuroraLogInput ABI mismatch");
-_Static_assert(offsetof(AuroraIngressInput, req_body) == 152, "ingress req_body offset mismatch");
-_Static_assert(offsetof(AuroraIngressInput, req_body_sha256) == 168, "ingress req_body_sha256 offset mismatch");
-_Static_assert(offsetof(AuroraIngressOutcome, request_id) == 72, "request_id offset mismatch");
-_Static_assert(offsetof(AuroraIngressOutcome, ingress_time_nanos) == 80, "ingress_time_nanos offset mismatch");
-_Static_assert(offsetof(AuroraIngressOutcome, headers) == 160, "ingress headers offset mismatch");
-_Static_assert(offsetof(AuroraEgressInput, body) == 216, "egress body offset mismatch");
+_Static_assert(sizeof(AuroraIngressInput) == 160, "AuroraIngressInput ABI mismatch");
+_Static_assert(sizeof(AuroraIngressOutcome) == 2696, "AuroraIngressOutcome ABI mismatch");
+_Static_assert(sizeof(AuroraEgressInput) == 208, "AuroraEgressInput ABI mismatch");
+_Static_assert(sizeof(AuroraEgressOutcome) == 2600, "AuroraEgressOutcome ABI mismatch");
+_Static_assert(sizeof(AuroraLogInput) == 136, "AuroraLogInput ABI mismatch");
+_Static_assert(offsetof(AuroraIngressInput, req_body) == 136, "ingress req_body offset mismatch");
+_Static_assert(offsetof(AuroraIngressInput, req_body_sha256) == 152, "ingress req_body_sha256 offset mismatch");
+_Static_assert(offsetof(AuroraIngressOutcome, request_id) == 56, "request_id offset mismatch");
+_Static_assert(offsetof(AuroraIngressOutcome, ingress_time_nanos) == 64, "ingress_time_nanos offset mismatch");
+_Static_assert(offsetof(AuroraIngressOutcome, headers) == 136, "ingress headers offset mismatch");
+_Static_assert(offsetof(AuroraEgressInput, body) == 168, "egress body offset mismatch");
 _Static_assert(offsetof(AuroraEgressOutcome, headers) == 24, "egress headers offset mismatch");
 _Static_assert(offsetof(AuroraLogInput, request_id) == 104, "log request_id offset mismatch");
 _Static_assert(offsetof(AuroraLogInput, ingress_time_nanos) == 112, "log ingress_time_nanos offset mismatch");
+_Static_assert(offsetof(AuroraLogInput, upstream_duration_us) == 120, "log upstream_duration_us offset mismatch");
+_Static_assert(offsetof(AuroraLogInput, gateway_duration_us) == 128, "log gateway_duration_us offset mismatch");
 
 static void *smoke_alloc(void *ctx, size_t len) {
   (void)ctx;
@@ -72,7 +74,6 @@ int main(void) {
   in.method        = (const uint8_t *)"GET";
   in.method_len    = 3;
   in.is_https      = 1;
-  in.now_ms        = 1700000000000ULL;
 
   assert(aurora_phase_ingress(&in, &out) == 0);
   assert(out.action == AURORA_INGRESS_ALLOW);
@@ -128,7 +129,6 @@ int main(void) {
   ein.stage            = AURORA_EGRESS_STAGE_BODY;
   ein.body             = (const uint8_t *)raw_body;
   ein.body_len         = strlen(raw_body);
-  ein.is_last_chunk    = 1;
   ein.compression_algo = eout.compression_algo;
   assert(aurora_phase_egress(&ein, &eout) == 0);
   assert(eout.action == AURORA_EGRESS_MUTATED);
@@ -142,22 +142,25 @@ int main(void) {
 
   AuroraLogInput lin;
   memset(&lin, 0, sizeof(lin));
-  lin.generation    = 99;
-  lin.plan_id       = 0;
-  lin.status        = 200;
-  lin.duration_us   = 500;
-  lin.bytes_in      = 100;
-  lin.bytes_out     = eout.out_body_len;
-  lin.method        = (const uint8_t *)"GET";
-  lin.method_len    = 3;
-  lin.host          = (const uint8_t *)"demo.local";
-  lin.host_len      = 10;
-  lin.path          = (const uint8_t *)"/ok";
-  lin.path_len      = 3;
-  lin.client_ip          = (const uint8_t *)"127.0.0.1";
-  lin.client_ip_len      = 9;
-  lin.request_id         = saved_req_id;
-  lin.ingress_time_nanos = saved_ingress_ns;
+  lin.generation           = 99;
+  lin.plan_id              = 0;
+  lin.status               = 200;
+  lin.flags                = 0;
+  lin.duration_us          = 500;
+  lin.upstream_duration_us = 350;
+  lin.gateway_duration_us  = 150;
+  lin.bytes_in             = 100;
+  lin.bytes_out            = eout.out_body_len;
+  lin.method               = (const uint8_t *)"GET";
+  lin.method_len           = 3;
+  lin.host                 = (const uint8_t *)"demo.local";
+  lin.host_len             = 10;
+  lin.path                 = (const uint8_t *)"/ok";
+  lin.path_len             = 3;
+  lin.client_ip            = (const uint8_t *)"127.0.0.1";
+  lin.client_ip_len        = 9;
+  lin.request_id           = saved_req_id;
+  lin.ingress_time_nanos   = saved_ingress_ns;
   assert(aurora_phase_log(&lin) == 0);
 
   aurora_process_exit();

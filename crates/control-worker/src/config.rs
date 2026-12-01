@@ -168,17 +168,7 @@ impl Config {
         {
             url.trim().to_string()
         } else {
-            let base = self.controller_url.trim().trim_end_matches('/');
-            if let Some(idx) = base.rfind(':') {
-                let suffix = &base[idx + 1..];
-                if suffix.chars().all(|c| c.is_ascii_digit()) {
-                    format!("{}:9090", &base[..idx])
-                } else {
-                    format!("{}:9090", base)
-                }
-            } else {
-                format!("{}:9090", base)
-            }
+            replace_controller_port(self.controller_url.trim().trim_end_matches('/'), 9090)
         };
 
         if self.grpc_tls_mode != GrpcTlsMode::Plaintext {
@@ -236,6 +226,35 @@ impl Config {
                 assert!(key.exists(), "FATAL: GRPC_CLIENT_KEY does not exist");
             }
         }
+    }
+}
+
+fn replace_controller_port(base: &str, port: u16) -> String {
+    let (scheme, authority) = match base.split_once("://") {
+        Some((s, rest)) => (Some(s), rest),
+        None => (None, base),
+    };
+    let host_without_port = if authority.starts_with('[') {
+        if let Some(close) = authority.find(']') {
+            &authority[..=close]
+        } else {
+            authority
+        }
+    } else if authority.parse::<std::net::Ipv6Addr>().is_ok() {
+        return match scheme {
+            Some(s) => format!("{s}://[{authority}]:{port}"),
+            None => format!("[{authority}]:{port}"),
+        };
+    } else if let Some(colon) = authority.rfind(':')
+        && authority[colon + 1..].chars().all(|c| c.is_ascii_digit())
+    {
+        &authority[..colon]
+    } else {
+        authority
+    };
+    match scheme {
+        Some(s) => format!("{s}://{host_without_port}:{port}"),
+        None => format!("{host_without_port}:{port}"),
     }
 }
 

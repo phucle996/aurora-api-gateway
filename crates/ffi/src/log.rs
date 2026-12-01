@@ -1,10 +1,18 @@
 //! Phase 3 Hook: `aurora_phase_log` & In-Flight Counter (`ffi::log`).
+//!
+//! ```text
+//!   NGX_HTTP_LOG_PHASE -> aurora_phase_log(&AuroraLogInput)
+//!     |-- flags & GATEWAY_RESPONSE -> ResponseSource::Gateway | Upstream
+//!     |-- duration/gateway/upstream_us * 1000 -> RequestMetricsSample -> global_metrics_ref().record_request()
+//!     '-- TelemetryRecord -> global_telemetry_store().emit()
+//! ```
 
-use crate::abi::{AuroraLogInput, c_slice};
-use aurora_engine::current_unix_nano;
-use aurora_engine::lut::{HttpMethod, InternalStatus, PipeKind};
+use crate::abi::{AURORA_LOG_FLAG_GATEWAY_RESPONSE, AuroraLogInput, c_slice};
+use aurora_engine::clock::now_unix_nanos;
+use aurora_engine::lut::{HttpMethod, InternalStatus};
 use aurora_observability::{
-    StreamCompletion, TelemetryRecord, global_metrics_ref, global_telemetry_store,
+    RequestMetricsSample, ResponseSource, TelemetryRecord, global_metrics_ref,
+    global_telemetry_store,
 };
 
 #[unsafe(no_mangle)]
@@ -40,7 +48,7 @@ pub unsafe extern "C" fn aurora_phase_log(in_ptr: *const AuroraLogInput) -> u32 
         let ingress_ns = if input.ingress_time_nanos != 0 {
             input.ingress_time_nanos
         } else {
-            current_unix_nano()
+            now_unix_nanos()
         };
         let method_b = c_slice(input.method, input.method_len);
         let client_b = c_slice(input.client_ip, input.client_ip_len);
@@ -59,17 +67,27 @@ pub unsafe extern "C" fn aurora_phase_log(in_ptr: *const AuroraLogInput) -> u32 
             InternalStatus::UpstreamError
         };
 
+        let source = if (input.flags & AURORA_LOG_FLAG_GATEWAY_RESPONSE) != 0 {
+            ResponseSource::Gateway
+        } else {
+            ResponseSource::Upstream
+        };
+
         let duration_ns = input.duration_us.saturating_mul(1000);
-        global_metrics_ref().record_early_completion(
-            PipeKind::BufferedH1H1,
-            StreamCompletion::new(
-                internal_st,
-                input.bytes_in,
-                input.bytes_out,
-                duration_ns,
-                duration_ns,
-            ),
-        );
+        let gateway_duration_ns = input.gateway_duration_us.saturating_mul(1000);
+        let upstream_duration_ns = input.upstream_duration_us.saturating_mul(1000);
+
+        let sample = RequestMetricsSample {
+            internal_status: internal_st,
+            http_status: input.status,
+            source,
+            bytes_in: input.bytes_in,
+            bytes_out: input.bytes_out,
+            request_duration_ns: duration_ns,
+            gateway_duration_ns,
+            upstream_duration_ns,
+        };
+        global_metrics_ref().record_request(&sample);
 
         let mut tr = TelemetryRecord::zeroed();
         tr.request_id = input.request_id;

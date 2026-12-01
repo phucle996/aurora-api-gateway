@@ -293,6 +293,20 @@ impl CoreCacheLane {
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    fn alloc_hot_buckets(&self, buckets: &mut LaneBuckets) {
+        let n = self.hot_groups_per_core as usize;
+        let mut vec = Vec::with_capacity(n);
+        for _ in 0..n {
+            vec.push(BucketGroup::new());
+        }
+        let boxed = vec.into_boxed_slice();
+        self.hot_base
+            .store(boxed.as_ptr() as *mut BucketGroup, Ordering::Release);
+        buckets.hot = Some(boxed);
+    }
+
     #[inline(always)]
     fn acquire_and_init_hot(&self) -> LaneGuard<'_> {
         while self
@@ -305,15 +319,7 @@ impl CoreCacheLane {
         // Safety: `lock == 1` grants exclusive access to `self.buckets`.
         let buckets = unsafe { &mut *self.buckets.get() };
         if buckets.hot.is_none() {
-            let n = self.hot_groups_per_core as usize;
-            let mut vec = Vec::with_capacity(n);
-            for _ in 0..n {
-                vec.push(BucketGroup::new());
-            }
-            let boxed = vec.into_boxed_slice();
-            self.hot_base
-                .store(boxed.as_ptr() as *mut BucketGroup, Ordering::Release);
-            buckets.hot = Some(boxed);
+            self.alloc_hot_buckets(buckets);
         }
         LaneGuard {
             lock: &self.lock,

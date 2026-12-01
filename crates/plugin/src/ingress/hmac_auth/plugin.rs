@@ -229,7 +229,10 @@ impl HmacAuthPlugin {
                     .is_some_and(|len| len > 0)
                 || req.headers.contains_prehashed(&KEY_TRANSFER_ENCODING);
 
-            if has_unbuffered_or_large_payload && let Some(val) = header_val {
+            if has_unbuffered_or_large_payload {
+                let Some(val) = header_val else {
+                    return None;
+                };
                 let client_hash = val.trim_ascii();
                 if client_hash.len() == 64 {
                     for (i, &b) in client_hash.iter().enumerate() {
@@ -237,6 +240,7 @@ impl HmacAuthPlugin {
                     }
                     return Some(stack_buf.as_slice());
                 }
+                return None;
             }
 
             if !verify_content_sha256(header_val, EMPTY_SHA256_HEX) {
@@ -726,5 +730,33 @@ mod tests {
             plugin.on_upstream_request(&mut req_prehashed, &mut target),
             Action::Status(InternalStatus::Unauthorized)
         ));
+    }
+
+    #[test]
+    fn proof_bug_6_large_body_without_content_sha256_accepts_empty_hash() {
+        // Policy with max_payload_hash = 4096.
+        // Client sends a 5000B body (body_truncated = true) WITHOUT x-content-sha256,
+        // signing EMPTY_SHA256_HEX (SHA-256 of "") instead of a real payload hash or unsigned fallback.
+        let plugin = make_test_plugin(true, false);
+        let signed_headers = ["host", "x-timestamp", "x-nonce"];
+        let large_body: &'static [u8] = &[b'a'; 5000];
+        let mut req = make_signed_req(
+            Method::POST,
+            "/v1/upload",
+            Version::HTTP_11,
+            b"",
+            "nonce-empty-hash-bypass",
+            &signed_headers,
+        );
+        req.body = Body::Bytes(bytes::Bytes::from_static(large_body));
+        req.body_truncated = true;
+        assert!(req.headers.get("x-content-sha256").is_none());
+
+        let mut target = 1;
+        let act = plugin.on_upstream_request(&mut req, &mut target);
+        assert!(
+            matches!(act, Action::Status(InternalStatus::Unauthorized)),
+            "oversized payload without content_sha256_header must be rejected 401 rather than hashed as EMPTY_SHA256_HEX, got {act:?}"
+        );
     }
 }

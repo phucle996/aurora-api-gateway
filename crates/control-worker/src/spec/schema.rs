@@ -129,8 +129,15 @@ impl Spec {
     /// Compiles string plugin IDs into dense sequential `u16` indices (`0..N-1`) and
     /// produces a `CompiledBundleSnapshot` ready for SHM publication.
     pub fn to_compiled_snapshot(&self) -> Result<CompiledBundleSnapshot, String> {
+        if self.version != BUNDLE_SCHEMA_VERSION {
+            return Err(format!(
+                "Unsupported NodeSpec version {} (expected {BUNDLE_SCHEMA_VERSION})",
+                self.version
+            ));
+        }
         let ingress_idx = index_plugin_ids("ingress", &self.ingress_plugins)?;
         let egress_idx = index_plugin_ids("egress", &self.egress_plugins)?;
+        let _bg_idx = index_plugin_ids("background", &self.background_plugins)?;
 
         let compiled_routes = if !self.routes.is_empty() {
             let mut out = Vec::with_capacity(self.routes.len());
@@ -171,48 +178,71 @@ impl Spec {
             }
             out
         } else {
-            let mut derived = Vec::new();
+            // Deduplicate (host, path) by highest priority so Dataplane agrees with NGINX materialization.
+            let mut winners: std::collections::BTreeMap<
+                (String, String),
+                (i32, &super::materialize::route::LocationRoutingSpec),
+            > = std::collections::BTreeMap::new();
             for domain in &self.routing.domains {
-                for loc in &domain.locations {
-                    let upstreams = if loc.upstream.trim().is_empty() {
-                        Vec::new()
-                    } else {
-                        vec![loc.upstream.clone()]
-                    };
-                    let ingress_ids = resolve_route_ids(
-                        "ingress",
-                        &domain.host,
-                        &loc.path,
-                        &loc.ingress,
-                        &ingress_idx,
-                    )?;
-                    let egress_ids = resolve_route_ids(
-                        "egress",
-                        &domain.host,
-                        &loc.path,
-                        &loc.egress,
-                        &egress_idx,
-                    )?;
-                    let total = ingress_ids.len() + egress_ids.len();
-                    if total > MAX_INLINE_PLUGINS_PER_ROUTE {
-                        return Err(format!(
-                            "Route '{}{}' attaches {} plugins (max {} inline per cache line)",
-                            domain.host, loc.path, total, MAX_INLINE_PLUGINS_PER_ROUTE
-                        ));
-                    }
-                    derived.push(RoutePlanConfig {
-                        host: domain.host.clone(),
-                        path_prefix: loc.path.clone(),
-                        ingress_ids,
-                        egress_ids,
-                        upstreams,
-                        max_compress_body_bytes: if loc.max_compress_body_bytes == 0 {
-                            DEFAULT_MAX_COMPRESS_BODY_BYTES
-                        } else {
-                            loc.max_compress_body_bytes
-                        },
-                    });
+                let host = domain.host.trim().to_ascii_lowercase();
+                if host.is_empty() {
+                    continue;
                 }
+                for loc in &domain.locations {
+                    let path = loc.path.trim().to_string();
+                    match winners.entry((host.clone(), path)) {
+                        std::collections::btree_map::Entry::Vacant(e) => {
+                            e.insert((loc.priority, loc));
+                        }
+                        std::collections::btree_map::Entry::Occupied(mut e) => {
+                            if loc.priority > e.get().0 {
+                                e.insert((loc.priority, loc));
+                            }
+                        }
+                    }
+                }
+            }
+
+            let mut derived = Vec::with_capacity(winners.len());
+            for ((host, path), (_, loc)) in winners {
+                let upstreams = if loc.upstream.trim().is_empty() {
+                    Vec::new()
+                } else {
+                    vec![loc.upstream.clone()]
+                };
+                let ingress_ids = resolve_route_ids(
+                    "ingress",
+                    &host,
+                    &path,
+                    &loc.ingress,
+                    &ingress_idx,
+                )?;
+                let egress_ids = resolve_route_ids(
+                    "egress",
+                    &host,
+                    &path,
+                    &loc.egress,
+                    &egress_idx,
+                )?;
+                let total = ingress_ids.len() + egress_ids.len();
+                if total > MAX_INLINE_PLUGINS_PER_ROUTE {
+                    return Err(format!(
+                        "Route '{host}{path}' attaches {} plugins (max {} inline per cache line)",
+                        total, MAX_INLINE_PLUGINS_PER_ROUTE
+                    ));
+                }
+                derived.push(RoutePlanConfig {
+                    host,
+                    path_prefix: path,
+                    ingress_ids,
+                    egress_ids,
+                    upstreams,
+                    max_compress_body_bytes: if loc.max_compress_body_bytes == 0 {
+                        DEFAULT_MAX_COMPRESS_BODY_BYTES
+                    } else {
+                        loc.max_compress_body_bytes
+                    },
+                });
             }
             derived
         };
@@ -270,5 +300,36 @@ mod tests {
             .expect("compiled snapshot validates cleanly");
         assert_eq!(space.ingress[1].id(), "qwe");
         assert_eq!(space.plans[0].ingress_slice(), &[1, 0]);
+    }
+
+    #[test]
+    fn proof_cw_bug_schema_vs_nginx_priority_must_agree() {
+        let raw = r#"{
+            "version": 5,
+            "release_id": 43,
+            "ingress_plugins": [
+                {"id": "auth", "kind": "header_mutation", "config": {"set_headers": {"x-auth": "1"}}}
+            ],
+            "routing": {
+                "domains": [
+                    {
+                        "host": "api.local",
+                        "locations": [
+                            {"path": "/v1", "upstream": "pool_high", "priority": 100, "ingress": ["auth"]},
+                            {"path": "/v1", "upstream": "pool_low", "priority": 1, "ingress": []}
+                        ]
+                    }
+                ]
+            }
+        }"#;
+
+        let spec = Spec::parse_json(raw).unwrap();
+        let snap = spec.to_compiled_snapshot().unwrap();
+        assert_eq!(snap.routes.len(), 1);
+        assert_eq!(
+            snap.routes[0].ingress_ids,
+            vec![0],
+            "dataplane snapshot must select highest priority route just like NGINX, not last slice element"
+        );
     }
 }

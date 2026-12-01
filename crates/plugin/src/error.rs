@@ -28,16 +28,6 @@ pub enum PluginError {
     #[error("Plugin '{0}' referenced by route was not found in active plugins configuration")]
     NotFound(String),
 
-    #[error(
-        "Protocol mismatch for plugin '{plugin_id}' on route '{route_id}': route uses {route_protocol:?}, but plugin only supports {supported:?}"
-    )]
-    ProtocolMismatch {
-        plugin_id: String,
-        route_id: String,
-        route_protocol: aurora_engine::ProtocolFamily,
-        supported: crate::capability::SupportedProtocols,
-    },
-
     #[error("Phase mismatch for plugin '{plugin_id}': expected {expected}, but found {actual}")]
     PhaseMismatch {
         plugin_id: String,

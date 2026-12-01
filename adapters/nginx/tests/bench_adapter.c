@@ -132,10 +132,7 @@ uint32_t aurora_process_init(uint32_t worker_id) { (void)worker_id; return 0; }
 void     aurora_process_exit(void) {}
 void     aurora_policy_sync(void) {}
 uint64_t aurora_policy_generation(void) { return 77; }
-uint32_t aurora_probe_kernel(void) { return 0; }
 uint32_t aurora_shm_publish_bundle(uint64_t g, const uint8_t *d, size_t l) { (void)g; (void)d; (void)l; return 0; }
-void     aurora_release_conn_token(uint64_t t) { (void)t; }
-void     aurora_release_cache_pin(void *p) { (void)p; }
 uint32_t aurora_phase_ingress(const AuroraIngressInput *in, AuroraIngressOutcome *out) {
   (void)in;
   out->action     = AURORA_INGRESS_ALLOW;

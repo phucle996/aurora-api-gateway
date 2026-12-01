@@ -13,7 +13,6 @@
 //!      [`Direction`] and required payload access against the route's streaming axes.
 
 use bitflags::bitflags;
-use aurora_engine::ProtocolFamily;
 
 /// Access permission level for a specific data plane partition (Header or Payload).
 ///
@@ -88,18 +87,6 @@ bitflags! {
 
         /// All Raw Layer 4 transport protocols (TCP + UDP).
         const ALL_L4   = Self::RAW_TCP.bits() | Self::RAW_UDP.bits();
-    }
-}
-
-impl SupportedProtocols {
-    /// Checks whether this protocol set supports the canonical [`ProtocolFamily`].
-    #[inline]
-    pub fn supports_family(&self, family: ProtocolFamily) -> bool {
-        match family {
-            ProtocolFamily::Http => self.intersects(Self::ALL_HTTP),
-            ProtocolFamily::Grpc => self.contains(Self::GRPC),
-            ProtocolFamily::Raw => self.intersects(Self::ALL_L4),
-        }
     }
 }
 
@@ -196,29 +183,6 @@ mod tests {
             AccessLevel::Write.union(AccessLevel::Read),
             AccessLevel::Write
         );
-    }
-
-    #[test]
-    fn test_supported_protocols_matching() {
-        let http_only = SupportedProtocols::ALL_HTTP;
-        assert!(http_only.supports_family(ProtocolFamily::Http));
-        assert!(!http_only.supports_family(ProtocolFamily::Grpc));
-        assert!(!http_only.supports_family(ProtocolFamily::Raw));
-
-        let grpc_only = SupportedProtocols::GRPC;
-        assert!(!grpc_only.supports_family(ProtocolFamily::Http));
-        assert!(grpc_only.supports_family(ProtocolFamily::Grpc));
-        assert!(!grpc_only.supports_family(ProtocolFamily::Raw));
-
-        let l7_all = SupportedProtocols::ALL_L7;
-        assert!(l7_all.supports_family(ProtocolFamily::Http));
-        assert!(l7_all.supports_family(ProtocolFamily::Grpc));
-        assert!(!l7_all.supports_family(ProtocolFamily::Raw));
-
-        let raw_all = SupportedProtocols::ALL_L4;
-        assert!(!raw_all.supports_family(ProtocolFamily::Http));
-        assert!(!raw_all.supports_family(ProtocolFamily::Grpc));
-        assert!(raw_all.supports_family(ProtocolFamily::Raw));
     }
 
     #[test]

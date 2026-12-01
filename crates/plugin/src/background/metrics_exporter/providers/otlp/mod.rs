@@ -1,4 +1,13 @@
 //! OpenTelemetry OTLP Metrics Push Provider (`metrics_exporter::providers::otlp`).
+//!
+//! ```text
+//!   OtlpMetricsProvider::push_tick(&store)
+//!     |-- OtlpTemporality::Delta      -> snapshot.delta_since(&prev) -> encode_snapshot()
+//!     '-- OtlpTemporality::Cumulative -> snapshot                     -> encode_snapshot()
+//!                                                                           |
+//!                                                                           v
+//!                                                            wire::push_metrics() -> prev = snapshot
+//! ```
 
 pub mod json;
 pub mod proto;
@@ -20,7 +29,7 @@ use self::wire::OtlpMetricsWireTemplate;
 
 enum OtlpMetricsEncoder {
     Json(OtlpJsonTemplate),
-    Proto(OtlpProtoTemplate),
+    Proto(Box<OtlpProtoTemplate>),
 }
 
 pub struct OtlpMetricsProvider {
@@ -39,11 +48,14 @@ pub struct OtlpMetricsProvider {
 impl OtlpMetricsProvider {
     pub fn new(etp: Arc<EtpInstance>, cfg: &OtlpMetricsPushConfig) -> Result<Self, PluginError> {
         let etp_cfg = etp.otlp_config()?;
-        let wire_template = wire::bake_wire_template(&etp_cfg)?;
+        let wire_template = wire::bake_wire_template(etp_cfg)?;
         let encoder = if matches!(etp_cfg.protocol, OtlpProtocol::HttpJson) {
             OtlpMetricsEncoder::Json(OtlpJsonTemplate::new(&cfg.service_name, cfg.temporality))
         } else {
-            OtlpMetricsEncoder::Proto(OtlpProtoTemplate::new(&cfg.service_name, cfg.temporality))
+            OtlpMetricsEncoder::Proto(Box::new(OtlpProtoTemplate::new(
+                &cfg.service_name,
+                cfg.temporality,
+            )))
         };
         Ok(Self {
             etp,

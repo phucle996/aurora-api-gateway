@@ -1,4 +1,4 @@
-.PHONY: all build ui controller control-worker gateway module compiler install uninstall clean
+.PHONY: all build ui controller control-worker gateway module install uninstall clean
 
 all: build
 
@@ -21,7 +21,6 @@ control-worker:
 	mkdir -p build/bin
 	cargo build --workspace --release
 	cp target/release/aurora-control-worker build/bin/
-	cp target/release/aurora-compile build/bin/
 
 # 4. Build static aurora-gateway (NGINX 1.30.4 + in-tree module + Rust FFI Engine)
 gateway:
@@ -31,11 +30,7 @@ gateway:
 module:
 	bash scripts/build-nginx-module.sh
 
-# 6. Build compiler binary
-compiler:
-	cargo build --locked -p aurora-engine --bin aurora-compile --release
-
-# 5. Install systemd services and binaries from A to Z
+# 6. Install systemd services and binaries from A to Z
 install: build
 	@echo "==> Installing Aurora API Gateway systemd services (A-Z)..."
 	@if [ "$$(id -u)" -ne 0 ]; then echo "Error: 'make install' must be run as root (e.g. sudo make install)" >&2; exit 1; fi
@@ -48,7 +43,6 @@ install: build
 	install -d -m 755 -o root -g root /etc/nginx
 	install -d -m 755 -o root -g root /var/log/nginx
 	install -m 755 build/bin/aurora-controller /usr/local/bin/aurora-controller
-	install -m 755 build/bin/aurora-compile    /usr/local/bin/aurora-compile
 	install -m 755 build/bin/aurora-control-worker /usr/local/bin/aurora-control-worker
 	install -m 755 build/bin/aurora-gateway    /usr/local/bin/aurora-gateway
 	if [ ! -f /etc/aurora/admin.token ]; then \
@@ -89,7 +83,7 @@ uninstall:
 	-systemctl stop aurora-control-worker aurora-gateway aurora-controller 2>/dev/null || true
 	-systemctl disable aurora-control-worker aurora-gateway aurora-controller 2>/dev/null || true
 	rm -f /etc/systemd/system/aurora-controller.service /etc/systemd/system/aurora-gateway.service /etc/systemd/system/aurora-control-worker.service
-	rm -f /usr/local/bin/aurora-controller /usr/local/bin/aurora-compile /usr/local/bin/aurora-control-worker /usr/local/bin/aurora-gateway
+	rm -f /usr/local/bin/aurora-controller /usr/local/bin/aurora-control-worker /usr/local/bin/aurora-gateway
 	-systemctl daemon-reload 2>/dev/null || true
 	@echo "==> Aurora API Gateway services and binaries uninstalled."
 

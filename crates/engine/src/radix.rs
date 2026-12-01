@@ -280,7 +280,10 @@ fn normalize_request_host<'a>(raw: &[u8], buf: &'a mut [u8; 256]) -> &'a [u8] {
         None => without_port,
     };
 
-    let n = without_dot.len().min(buf.len());
+    let n = without_dot.len();
+    if n > buf.len() {
+        return &[];
+    }
     for i in 0..n {
         buf[i] = without_dot[i].to_ascii_lowercase();
     }
@@ -363,11 +366,12 @@ fn insert_or_replace_route(routes: &mut Vec<(Vec<u8>, u32)>, path: Vec<u8>, plan
 }
 
 fn push_host_entry(host_bytes: &mut Vec<u8>, host: &str, match_kind: u8, radix_root: u32) -> HostEntry {
-    let off = host_bytes.len() as u32;
+    let off = u32::try_from(host_bytes.len()).expect("host table exceeds u32 offset");
+    let host_len = u16::try_from(host.len()).expect("host pattern exceeds u16 length");
     host_bytes.extend_from_slice(host.as_bytes());
     HostEntry {
         host_off: off,
-        host_len: host.len() as u16,
+        host_len,
         match_kind,
         _pad: 0,
         radix_root,
@@ -459,8 +463,8 @@ fn flatten_temp_node(
         prefix_off,
         children_off: 0,
         plan_id: node.plan_id,
-        prefix_len: node.prefix.len() as u16,
-        children_len: node.children.len() as u16,
+        prefix_len: u16::try_from(node.prefix.len()).expect("radix prefix exceeds u16 length"),
+        children_len: u16::try_from(node.children.len()).expect("radix children exceed u16 length"),
     });
 
     if !node.children.is_empty() {
@@ -513,5 +517,17 @@ mod tests {
         assert_eq!(router.lookup(b"other.org", b"/api/v2/items"), Some(2));
         // Boundary guard: `/apiv2` must NOT match `/api`, only `/`.
         assert_eq!(router.lookup(b"other.org", b"/apiv2"), Some(0));
+    }
+
+    #[test]
+    fn proof_engine_bug_overlong_host_must_not_truncate_match() {
+        let exact_256 = "a".repeat(256);
+        let overlong_host = format!("{exact_256}.attacker.example");
+        let router = FlatHostRouter::compile(&[(exact_256.as_str(), "/", 99)]);
+        assert_eq!(
+            router.lookup(overlong_host.as_bytes(), b"/"),
+            None,
+            "host > 256 bytes must not truncate to match a 256-byte exact host"
+        );
     }
 }

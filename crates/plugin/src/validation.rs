@@ -43,7 +43,6 @@ use crate::error::PluginError;
 /// Returns `true` if `kind` is compiled into one of Aurora's plugin stage modules.
 pub fn is_known_plugin_kind(kind: &str) -> bool {
     crate::ingress::owns_kind(kind)
-        || crate::ingress::owns_kind(kind)
         || crate::egress::owns_kind(kind)
         || crate::background::owns_kind(kind)
 }
