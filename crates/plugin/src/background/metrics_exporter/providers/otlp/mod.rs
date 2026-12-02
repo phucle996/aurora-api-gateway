@@ -37,6 +37,7 @@ pub struct OtlpMetricsProvider {
     pub interval: Duration,
     pub request_timeout: Duration,
     pub temporality: OtlpTemporality,
+    started_at_nanos: u64,
     wire_template: OtlpMetricsWireTemplate,
     encoder: OtlpMetricsEncoder,
     head_buf: Vec<u8>,
@@ -57,17 +58,21 @@ impl OtlpMetricsProvider {
                 cfg.temporality,
             )))
         };
+        let started_at_nanos = aurora_engine::clock::now_unix_nanos();
+        let mut prev_snapshot = MetricsSnapshot::zero();
+        prev_snapshot.captured_at_nanos = started_at_nanos;
         Ok(Self {
             etp,
             interval: Duration::from_secs(cfg.interval_secs),
             request_timeout: Duration::from_millis(cfg.request_timeout_ms),
             temporality: cfg.temporality,
+            started_at_nanos,
             wire_template,
             encoder,
             head_buf: Vec::with_capacity(512),
             payload_buf: Vec::with_capacity(32 * 1024),
             resp_buf: Vec::with_capacity(1024),
-            prev_snapshot: MetricsSnapshot::zero(),
+            prev_snapshot,
         })
     }
 
@@ -76,10 +81,15 @@ impl OtlpMetricsProvider {
         match self.temporality {
             OtlpTemporality::Delta => {
                 let delta = snapshot.delta_since(&self.prev_snapshot);
-                self.encode_snapshot(&delta);
+                let start_ns = if self.prev_snapshot.captured_at_nanos > 0 {
+                    self.prev_snapshot.captured_at_nanos
+                } else {
+                    self.started_at_nanos
+                };
+                self.encode_snapshot(&delta, start_ns);
             }
             OtlpTemporality::Cumulative => {
-                self.encode_snapshot(&snapshot);
+                self.encode_snapshot(&snapshot, self.started_at_nanos);
             }
         }
 
@@ -97,11 +107,13 @@ impl OtlpMetricsProvider {
         Ok(())
     }
 
-    fn encode_snapshot(&mut self, snapshot: &MetricsSnapshot) {
+    fn encode_snapshot(&mut self, snapshot: &MetricsSnapshot, start_time_nanos: u64) {
         match &mut self.encoder {
-            OtlpMetricsEncoder::Json(t) => t.format_into(snapshot, &mut self.payload_buf),
+            OtlpMetricsEncoder::Json(t) => {
+                t.format_into(snapshot, start_time_nanos, &mut self.payload_buf)
+            }
             OtlpMetricsEncoder::Proto(t) => {
-                format_otlp_metrics_proto_into(t, snapshot, &mut self.payload_buf)
+                format_otlp_metrics_proto_into(t, snapshot, start_time_nanos, &mut self.payload_buf)
             }
         }
     }

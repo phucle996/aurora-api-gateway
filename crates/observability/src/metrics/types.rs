@@ -7,10 +7,11 @@
 //!                                                |
 //!                                                v
 //!                                     RequestMetricsSample
-//!                                       |-- http_status:  u16 (100..=599 -> 0..500, else 500 "other")
-//!                                       |-- source:       ResponseSource (1 B)
-//!                                       |-- bytes_in/out: u64
-//!                                       '-- 3-layer ns:   request / gateway / upstream
+//!                                       |-- http_status:      u16 (100..=599 -> 0..500, else 500 "other")
+//!                                       |-- source:           ResponseSource (1 B)
+//!                                       |-- upstream_retries: u8
+//!                                       |-- bytes_in/out:     u64
+//!                                       '-- 3-layer ns:       request / gateway / upstream
 //! ```
 
 /// Minimum valid HTTP status code tracked individually in per-code counters.
@@ -79,6 +80,8 @@ pub struct RequestMetricsSample {
     pub http_status: u16,
     /// Whether the final response was produced by an upstream peer or locally by the gateway.
     pub source: ResponseSource,
+    /// Number of upstream retry attempts executed after the initial peer attempt (`attempts - 1`, capped at 255).
+    pub upstream_retries: u8,
     /// Total request bytes received from the downstream client.
     pub bytes_in: u64,
     /// Total response bytes transmitted to the downstream client.

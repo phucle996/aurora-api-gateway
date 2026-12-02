@@ -6,7 +6,7 @@
 //!     [ 2..9  ] request_dur  7 buckets (<=1ms .. >1000ms)
 //!     [ 9..16 ] gateway_dur  7 buckets (<=100us .. >50ms)
 //!     [16..23 ] upstream_dur 7 buckets (<=1ms .. >1000ms)
-//!     [  23   ] alignment pad (0)
+//!     [  23   ] compression_bytes_saved_total
 //!
 //!   Sparse Status Bitmask Scan (`mask: [u64; 8]`, TZCNT + BLSR):
 //!     for word in 0..8: while m != 0 { idx = word*64 + m.trailing_zeros(); dst[idx] += src[idx]; }

@@ -296,10 +296,20 @@ pub unsafe fn format_u128_simd(n: u128, out: *mut u8) -> usize {
     }
 }
 
-/// Formats a 128-bit integer into a stack buffer without heap allocation.
+/// Formats an unsigned 128-bit integer into a stack buffer without heap allocation.
 #[inline(always)]
 pub fn fast_format_u128_into(buf: &mut [u8; 40], n: u128) -> usize {
     unsafe { format_u128_simd(n, buf.as_mut_ptr()) }
+}
+
+/// Formats an unsigned 128-bit integer into decimal ASCII bytes appending directly to `buf`.
+#[inline(always)]
+pub fn fast_write_u128(buf: &mut Vec<u8>, n: u128) {
+    let mut temp = [0u8; 40];
+    let len = fast_format_u128_into(&mut temp, n);
+    if let Some(digits) = temp.get(..len) {
+        buf.extend_from_slice(digits);
+    }
 }
 
 /// Formats a 19-digit nanosecond timestamp into an exact 19-byte ASCII slice using SIMD vector instructions.

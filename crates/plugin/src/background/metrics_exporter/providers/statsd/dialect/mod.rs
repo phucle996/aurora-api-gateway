@@ -15,7 +15,8 @@ pub use standard::StandardTemplate;
 use aurora_observability::MetricsSnapshot;
 
 use aurora_engine::lut::decimal::{
-    fast_write_i64, fast_write_i64_slice, fast_write_u64, fast_write_u64_slice,
+    fast_format_u128_into, fast_write_i64, fast_write_i64_slice, fast_write_u64,
+    fast_write_u64_slice, fast_write_u128,
 };
 
 /// Supported StatsD wire line dialect.
@@ -118,6 +119,33 @@ impl<'a, F: FnMut(&[u8])> StatsdBatchWriter<'a, F> {
         } else {
             let mut num_buf = [0u8; 24];
             let num_len = fast_write_i64_slice(&mut num_buf, val);
+            let line_len = head.len() + num_len + tail.len();
+            if self.packet_buffer.len() + line_len > self.max_packet_size
+                && !self.packet_buffer.is_empty()
+            {
+                (self.on_packet)(self.packet_buffer);
+                self.packet_buffer.clear();
+                self.packets_emitted += 1;
+            }
+            self.packet_buffer.extend_from_slice(head);
+            self.packet_buffer.extend_from_slice(&num_buf[..num_len]);
+            self.packet_buffer.extend_from_slice(tail);
+            self.metrics_emitted += 1;
+        }
+    }
+
+    /// Appends an unsigned 128-bit integer metric line directly into the packet buffer (Direct-to-Packet Single Pass).
+    #[inline(always)]
+    pub fn append_metric_u128(&mut self, head: &[u8], val: u128, tail: &[u8]) {
+        // Fast path: conservative 40 digits for u128 fits inside current MTU packet with zero copies.
+        if self.packet_buffer.len() + head.len() + 40 + tail.len() <= self.max_packet_size {
+            self.packet_buffer.extend_from_slice(head);
+            fast_write_u128(self.packet_buffer, val);
+            self.packet_buffer.extend_from_slice(tail);
+            self.metrics_emitted += 1;
+        } else {
+            let mut num_buf = [0u8; 40];
+            let num_len = fast_format_u128_into(&mut num_buf, val);
             let line_len = head.len() + num_len + tail.len();
             if self.packet_buffer.len() + line_len > self.max_packet_size
                 && !self.packet_buffer.is_empty()

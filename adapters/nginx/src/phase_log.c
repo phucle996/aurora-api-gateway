@@ -3,7 +3,7 @@
  *    NGX_HTTP_LOG_PHASE --> log_handler(r)
  *                             |-- clock_gettime(MONOTONIC) - start_ns -> duration_ns
  *                             |-- gateway_ns (ingress + egress active FFI/filter slices)
- *                             |-- r->upstream_states                  -> from_upstream
+ *                             |-- r->upstream_states                  -> from_upstream, retries -> flags[15:8]
  *                             |-- duration_ns - gateway_ns            -> upstream_ns (or 0)
  *                             '-- ingress_responded || !from_upstream -> AURORA_LOG_FLAG_GATEWAY_RESPONSE
  *                                   |
@@ -49,15 +49,19 @@ ngx_int_t ngx_http_gateway_log_handler(ngx_http_request_t *r) {
     }
   }
 
-  ngx_uint_t from_upstream = 0;
+  ngx_uint_t upstream_attempts = 0;
   if (r->upstream_states != NULL && r->upstream_states->nelts > 0) {
     ngx_http_upstream_state_t *states = r->upstream_states->elts;
     for (ngx_uint_t i = 0; i < r->upstream_states->nelts; i++) {
       if (states[i].peer != NULL) {
-        from_upstream = 1;
-        break;
+        upstream_attempts++;
       }
     }
+  }
+  ngx_uint_t from_upstream = (upstream_attempts > 0) ? 1 : 0;
+  ngx_uint_t retries       = (upstream_attempts > 1) ? (upstream_attempts - 1) : 0;
+  if (retries > AURORA_LOG_FLAGS_RETRY_MAX) {
+    retries = AURORA_LOG_FLAGS_RETRY_MAX;
   }
 
   ngx_uint_t is_gw = ((ctx != NULL && ctx->ingress_responded) || !from_upstream) ? 1 : 0;
@@ -82,7 +86,8 @@ ngx_int_t ngx_http_gateway_log_handler(ngx_http_request_t *r) {
                                 ? ctx->ingress_time_nanos
                                 : ((unix_now >= duration_ns) ? (unix_now - duration_ns) : unix_now);
   in.status               = (uint16_t)r->headers_out.status;
-  in.flags                = (uint16_t)(is_gw ? AURORA_LOG_FLAG_GATEWAY_RESPONSE : 0U);
+  in.flags                = (uint16_t)((is_gw ? AURORA_LOG_FLAG_GATEWAY_RESPONSE : 0U)
+                                       | ((uint16_t)retries << AURORA_LOG_FLAGS_RETRY_SHIFT));
   in.duration_ns          = duration_ns;
   in.upstream_duration_ns = upstream_ns;
   in.gateway_duration_ns  = gateway_ns;

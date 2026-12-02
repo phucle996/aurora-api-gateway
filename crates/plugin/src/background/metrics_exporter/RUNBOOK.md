@@ -44,30 +44,31 @@ Registered in `spec.json` (`background_plugins`) with `"kind": "metrics_exporter
 ### 2.1 Prometheus Pull (`GET /metrics`)
 
 - `aurora_http_requests_total{source="gateway|upstream",code="100..599|other"}` (`counter`) — Exact status counts partitioned by response origin; only non-zero active codes from the bitmask appear.
-- `aurora_bytes_in_total` (`counter`), `aurora_bytes_out_total` (`counter`) — Total client request and wire response bytes.
-- `aurora_request_duration_seconds_{bucket,count}` (`histogram`) — Cumulative buckets `le` $\in \{0.001, 0.005, 0.01, 0.05, 0.25, 1.0, +\text{Inf}\}$.
-- `aurora_gateway_duration_seconds_{bucket,count}` (`histogram`) — Cumulative buckets `le` $\in \{0.0001, 0.0005, 0.001, 0.005, 0.01, 0.05, +\text{Inf}\}$.
-- `aurora_upstream_duration_seconds_{bucket,count}` (`histogram`) — Cumulative buckets `le` $\in \{0.001, 0.005, 0.01, 0.05, 0.25, 1.0, +\text{Inf}\}$; increments only when `source == Upstream`.
-- Global gauges/counters: `aurora_requests_in_flight` (`gauge`), `aurora_ingress_rejected_total` (`counter`), `aurora_cache_hits_total` (`counter`), `aurora_config_reloads_total` (`counter`), `aurora_config_reload_errors_total` (`counter`), `aurora_active_generation` (`gauge`).
+- `aurora_bytes_in_total` (`counter`), `aurora_bytes_out_total` (`counter`), `aurora_compression_bytes_saved_total` (`counter`), `aurora_upstream_retries_total` (`counter`) — Total client request bytes, wire response bytes, egress compression savings, and upstream retry attempts.
+- `aurora_request_duration_nanoseconds_{bucket,sum,count}` (`histogram`) — Cumulative buckets `le` $\in \{1000000, 5000000, 10000000, 50000000, 250000000, 1000000000, +\text{Inf}\}$ (`1 ms..1000 ms` in `ns`).
+- `aurora_gateway_duration_nanoseconds_{bucket,sum,count}` (`histogram`) — Cumulative buckets `le` $\in \{100000, 500000, 1000000, 5000000, 10000000, 50000000, +\text{Inf}\}$ (`100 us..50 ms` in `ns`).
+- `aurora_upstream_duration_nanoseconds_{bucket,sum,count}` (`histogram`) — Cumulative buckets `le` $\in \{1000000, 5000000, 10000000, 50000000, 250000000, 1000000000, +\text{Inf}\}$; increments only when `source == Upstream`.
+- Global gauges/counters: `aurora_requests_in_flight` (`gauge`), `aurora_ingress_rejected_total` (`counter`), `aurora_cache_hits_total` (`counter`), `aurora_ffi_errors_total` (`counter`), `aurora_config_reloads_total` (`counter`), `aurora_config_reload_errors_total` (`counter`), `aurora_active_generation` (`gauge`).
 
 ### 2.2 OTLP (`application/x-protobuf`, `application/json`, `application/grpc`)
 
-- Sparse HTTP requests Sum (`unit: "1"`): `aurora_http_requests_total` with attributes `source` (`"gateway"` | `"upstream"`) and `http.response.status_code` (`"200"`, ..., `"other"`).
-- Scalar Metrics (`unit: "By"` / `"1"`): `aurora.bytes_in_total`, `aurora.bytes_out_total`, `aurora.requests_in_flight` (Gauge), `aurora.ingress_rejected_total`, `aurora.cache_hits_total`, `aurora.config_reloads_total`, `aurora.config_reload_errors_total`, `aurora.active_generation` (Gauge).
-- Disjoint Histograms (`unit: "s"`): `aurora.request_duration_seconds`, `aurora.upstream_duration_seconds` (`explicitBounds: [0.001, 0.005, 0.01, 0.05, 0.25, 1.0]`), `aurora.gateway_duration_seconds` (`explicitBounds: [0.0001, 0.0005, 0.001, 0.005, 0.01, 0.05]`). OTLP histograms omit OpenMetrics `_bucket`/`+Inf` names and emit 7 disjoint `bucket_counts` directly.
+- Sparse HTTP requests Sum (`unit: "1"`): `aurora.http_requests_total` with attributes `source` (`"gateway"` | `"upstream"`), `http.response.status_code` (`"200"`, ..., `"other"`), and `start_time_unix_nano` / `time_unix_nano`.
+- Scalar Metrics (`unit: "By"` / `"1"`): `aurora.bytes_in_total`, `aurora.bytes_out_total`, `aurora.compression_bytes_saved_total`, `aurora.upstream_retries_total`, `aurora.requests_in_flight` (Gauge), `aurora.ingress_rejected_total`, `aurora.cache_hits_total`, `aurora.ffi_errors_total`, `aurora.config_reloads_total`, `aurora.config_reload_errors_total`, `aurora.active_generation` (Gauge).
+- Disjoint Histograms (`unit: "ns"`): `aurora.request_duration_nanoseconds`, `aurora.upstream_duration_nanoseconds` (`explicitBounds: [1000000, 5000000, 10000000, 50000000, 250000000, 1000000000]`), `aurora.gateway_duration_nanoseconds` (`explicitBounds: [100000, 500000, 1000000, 5000000, 10000000, 50000000]`). Each data point includes `start_time_unix_nano`, `time_unix_nano`, `count`, `sum` (in nanoseconds), and 7 disjoint `bucket_counts`.
 
 ### 2.3 StatsD / DogStatsD (`prefix = "aurora"` default)
 
 | Metric Family | DogStatsD Wire Format | Standard StatsD Wire Format |
 | :--- | :--- | :--- |
 | HTTP Requests | `{pfx}.http.requests:{n}\|c\|#source:{s},code:{c}` | `{pfx}.http.requests.{s}.{c}:{n}\|c` |
-| Bytes In / Out | `{pfx}.bytes.in:{n}\|c`, `{pfx}.bytes.out:{n}\|c` | `{pfx}.bytes.in:{n}\|c`, `{pfx}.bytes.out:{n}\|c` |
-| Request Duration | `{pfx}.request_duration_ms.bucket:{n}\|c\|#le:{b}` | `{pfx}.request_duration_ms.{b}:{n}\|c` |
-| Gateway Duration | `{pfx}.gateway_duration_us.bucket:{n}\|c\|#le:{b}` | `{pfx}.gateway_duration_us.{b}:{n}\|c` |
-| Upstream Duration | `{pfx}.upstream_duration_ms.bucket:{n}\|c\|#le:{b}` | `{pfx}.upstream_duration_ms.{b}:{n}\|c` |
-| Globals | `{pfx}.requests.in_flight\|g`, `{pfx}.ingress.rejected\|c`, `{pfx}.cache.hits\|c`, `{pfx}.config.reloads.total\|c`, `{pfx}.config.reloads.errors\|c`, `{pfx}.config.active_generation\|g` | Same dot names and `\|g` / `\|c` types |
+| Bytes In / Out / Saved | `{pfx}.bytes.in:{n}\|c`, `{pfx}.bytes.out:{n}\|c`, `{pfx}.compression.bytes_saved:{n}\|c` | `{pfx}.bytes.in:{n}\|c`, `{pfx}.bytes.out:{n}\|c`, `{pfx}.compression.bytes_saved:{n}\|c` |
+| Upstream Retries | `{pfx}.upstream.retries:{n}\|c` | `{pfx}.upstream.retries:{n}\|c` |
+| Request Duration (`ns`) | `{pfx}.request_duration_ns.bucket:{n}\|c\|#le:{b}`<br>`{pfx}.request_duration_ns.sum:{sum_ns}\|c` | `{pfx}.request_duration_ns.{b}:{n}\|c`<br>`{pfx}.request_duration_ns.sum:{sum_ns}\|c` |
+| Gateway Duration (`ns`) | `{pfx}.gateway_duration_ns.bucket:{n}\|c\|#le:{b}`<br>`{pfx}.gateway_duration_ns.sum:{sum_ns}\|c` | `{pfx}.gateway_duration_ns.{b}:{n}\|c`<br>`{pfx}.gateway_duration_ns.sum:{sum_ns}\|c` |
+| Upstream Duration (`ns`) | `{pfx}.upstream_duration_ns.bucket:{n}\|c\|#le:{b}`<br>`{pfx}.upstream_duration_ns.sum:{sum_ns}\|c` | `{pfx}.upstream_duration_ns.{b}:{n}\|c`<br>`{pfx}.upstream_duration_ns.sum:{sum_ns}\|c` |
+| Globals | `{pfx}.requests.in_flight\|g`, `{pfx}.ingress.rejected\|c`, `{pfx}.cache.hits\|c`, `{pfx}.ffi.errors\|c`, `{pfx}.config.reloads.total\|c`, `{pfx}.config.reloads.errors\|c`, `{pfx}.config.active_generation\|g` | Same dot names and `\|g` / `\|c` types |
 
-Histogram bucket suffixes `{b}` are `1, 5, 10, 50, 250, 1000, inf` for `request_duration_ms` / `upstream_duration_ms`, and `100, 500, 1000, 5000, 10000, 50000, inf` for `gateway_duration_us`. Both StatsD dialects always emit **deltas per `interval_secs`** (`curr.delta_since(&prev)`).
+Histogram bucket suffixes `{b}` are `1000000, 5000000, 10000000, 50000000, 250000000, 1000000000, inf` for `request_duration_ns` / `upstream_duration_ns`, and `100000, 500000, 1000000, 5000000, 10000000, 50000000, inf` for `gateway_duration_ns`. Both StatsD dialects always emit **deltas per `interval_secs`** (`curr.delta_since(&prev)`).
 
 ---
 
@@ -178,4 +179,4 @@ Histogram bucket suffixes `{b}` are `1, 5, 10, 50, 250, 1000, inf` for `request_
 | Scrape returns `500` during high status-cardinality traffic | Many distinct HTTP codes caused OpenMetrics payload to exceed `scrape.max_buffer_size_kb * 1024`. | With all `501 × 2` codes populated, output is ~`55 KB`; ensure `max_buffer_size_kb` >= `128` (`<= 4096`). |
 | Pull listener logs `Address already in use` | Another host daemon holds the port, OR NGINX master was not initialized via `aurora_master_init`. | Verify NGINX loaded the current `ngx_http_gateway_module.so` calling `aurora_master_init(worker_count)` and check `ss -tulpn`. |
 | OTLP collector missing metrics | Check warning `"Failed to push OTLP metrics payload"` or `"in 30s cool-down"`; verify ETP endpoint, protocol (`http_protobuf` vs `http_json` vs `grpc`), and `metrics_path` (`/v1/metrics`). | Test endpoint directly and inspect `spec.json` ETP definition. |
-| `aurora_gateway_duration_seconds` stuck in wrong bucket | Verify nanosecond adapter build is deployed (`AuroraLogInput.duration_ns`, `aurora_monotonic_ns()`). | Inspect JSONL `log_exporter` records (`duration_ns == gateway_duration_ns + upstream_duration_ns`). |
+| `aurora_gateway_duration_nanoseconds` stuck in wrong bucket | Verify nanosecond adapter build is deployed (`AuroraLogInput.duration_ns`, `aurora_monotonic_ns()`). | Inspect JSONL `log_exporter` records (`duration_ns == gateway_duration_ns + upstream_duration_ns`). |

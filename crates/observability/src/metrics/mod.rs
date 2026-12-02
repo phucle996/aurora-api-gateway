@@ -19,8 +19,8 @@ pub use counter::{GATEWAY_COUNTERS_LEN, add_gateway_counters, add_http_status_co
 pub use global::GlobalMetrics;
 pub use shm::{METRICS_SHM_MAGIC, METRICS_SHM_VERSION, SharedMetricsArena};
 pub use slot::{
-    GatewaySlot, IDX_BYTES_IN, IDX_BYTES_OUT, IDX_GW_DUR_BASE, IDX_PAD, IDX_REQ_DUR_BASE,
-    IDX_UP_DUR_BASE,
+    GatewaySlot, IDX_BYTES_IN, IDX_BYTES_OUT, IDX_COMPRESSION_BYTES_SAVED, IDX_GW_DUR_BASE,
+    IDX_REQ_DUR_BASE, IDX_UP_DUR_BASE,
 };
 pub use snapshot::{
     GatewaySnapshot, GlobalSnapshot, LatencyHistogramSnapshot, MetricsSnapshot,
@@ -49,6 +49,7 @@ mod tests {
             &RequestMetricsSample {
                 http_status: 200,
                 source: ResponseSource::Upstream,
+                upstream_retries: 0,
                 bytes_in: 120,
                 bytes_out: 480,
                 request_duration_ns: 12_000_000,
@@ -63,6 +64,7 @@ mod tests {
             &RequestMetricsSample {
                 http_status: 429,
                 source: ResponseSource::Gateway,
+                upstream_retries: 0,
                 bytes_in: 80,
                 bytes_out: 64,
                 request_duration_ns: 250_000,
@@ -85,6 +87,7 @@ mod tests {
         assert_eq!(snap.gateway.request_duration.le_b2, 1);
         assert_eq!(snap.gateway.request_duration.le_b3, 2);
         assert_eq!(snap.gateway.request_duration.total(), 2);
+        assert_eq!(snap.gateway.request_duration.sum_ns, 12_250_000);
 
         // gateway_duration: 1 in (100us..=500us], 1 in (1ms..=5ms]
         assert_eq!(snap.gateway.gateway_duration.le_b0, 0);
@@ -92,6 +95,7 @@ mod tests {
         assert_eq!(snap.gateway.gateway_duration.le_b2, 1);
         assert_eq!(snap.gateway.gateway_duration.le_b3, 2);
         assert_eq!(snap.gateway.gateway_duration.total(), 2);
+        assert_eq!(snap.gateway.gateway_duration.sum_ns, 2_250_000);
 
         // upstream_duration: ONLY the Upstream request (10ms -> b2) is recorded
         assert_eq!(snap.gateway.upstream_duration.le_b0, 0);
@@ -100,6 +104,11 @@ mod tests {
         assert_eq!(snap.gateway.upstream_duration.le_b5, 1);
         assert_eq!(snap.gateway.upstream_duration.gt_b5, 0);
         assert_eq!(snap.gateway.upstream_duration.total(), 1);
+        assert_eq!(snap.gateway.upstream_duration.sum_ns, 10_000_000);
+        let zero_delta = snap.delta_since(&snap);
+        assert_eq!(zero_delta.gateway.request_duration.sum_ns, 0);
+        assert_eq!(zero_delta.gateway.gateway_duration.sum_ns, 0);
+        assert_eq!(zero_delta.gateway.upstream_duration.sum_ns, 0);
     }
 
     #[test]
@@ -124,6 +133,7 @@ mod tests {
                 &RequestMetricsSample {
                     http_status,
                     source,
+                    upstream_retries: 0,
                     bytes_in: 10,
                     bytes_out: 20,
                     request_duration_ns: 2_000_000_000,
@@ -178,6 +188,7 @@ mod tests {
             &RequestMetricsSample {
                 http_status: 200,
                 source: ResponseSource::Upstream,
+                upstream_retries: 0,
                 bytes_in: 100,
                 bytes_out: 250,
                 request_duration_ns: 2_000_000,
@@ -218,6 +229,7 @@ mod tests {
             &RequestMetricsSample {
                 http_status: 403,
                 source: ResponseSource::Gateway,
+                upstream_retries: 0,
                 bytes_in: 50,
                 bytes_out: 75,
                 request_duration_ns: 500_000,
@@ -271,6 +283,7 @@ mod tests {
             store.record_request(&RequestMetricsSample {
                 http_status: code,
                 source,
+                upstream_retries: 0,
                 bytes_in: 10,
                 bytes_out: 20,
                 request_duration_ns: req_ns,
@@ -332,6 +345,7 @@ mod tests {
         stores[0].record_request(&RequestMetricsSample {
             http_status: 200,
             source: ResponseSource::Upstream,
+            upstream_retries: 0,
             bytes_in: 100,
             bytes_out: 400,
             request_duration_ns: 2_000_000,   // <= 5ms
@@ -346,6 +360,7 @@ mod tests {
         stores[1].record_request(&RequestMetricsSample {
             http_status: 403,
             source: ResponseSource::Gateway,
+            upstream_retries: 0,
             bytes_in: 60,
             bytes_out: 80,
             request_duration_ns: 500_000,    // <= 1ms
@@ -360,6 +375,7 @@ mod tests {
         stores[2].record_request(&RequestMetricsSample {
             http_status: 418,
             source: ResponseSource::Gateway,
+            upstream_retries: 0,
             bytes_in: 40,
             bytes_out: 20,
             request_duration_ns: 8_000_000,  // <= 10ms
@@ -380,6 +396,7 @@ mod tests {
         stores[3].record_request(&RequestMetricsSample {
             http_status: 502,
             source: ResponseSource::Upstream,
+            upstream_retries: 0,
             bytes_in: 200,
             bytes_out: 300,
             request_duration_ns: 40_000_000,  // <= 50ms
@@ -433,6 +450,7 @@ mod tests {
             store.record_request(&RequestMetricsSample {
                 http_status: 200 + idx as u16,
                 source: ResponseSource::Upstream,
+                upstream_retries: 0,
                 bytes_in: 10,
                 bytes_out: 20,
                 request_duration_ns: 500_000,
@@ -482,6 +500,7 @@ mod tests {
             child_store.record_request(&RequestMetricsSample {
                 http_status: 503,
                 source: ResponseSource::Gateway,
+                upstream_retries: 0,
                 bytes_in: 128,
                 bytes_out: 256,
                 request_duration_ns: 3_000_000,
@@ -502,6 +521,7 @@ mod tests {
         parent_store.record_request(&RequestMetricsSample {
             http_status: 200,
             source: ResponseSource::Upstream,
+            upstream_retries: 0,
             bytes_in: 64,
             bytes_out: 128,
             request_duration_ns: 1_000_000,
@@ -518,5 +538,120 @@ mod tests {
         assert_eq!(snap.global.requests_in_flight, 1);
         assert_eq!(snap.global.ingress_rejected_total, 1);
         assert_eq!(snap.global.cache_hits_total, 1);
+    }
+
+    #[test]
+    fn test_multi_worker_sum_ns_widens_to_u128_without_clamping() {
+        let store = MetricsStore::with_cores(2);
+        store.record_request_on_core(
+            0,
+            &RequestMetricsSample {
+                http_status: 200,
+                source: ResponseSource::Upstream,
+                upstream_retries: 0,
+                bytes_in: 0,
+                bytes_out: 0,
+                request_duration_ns: u64::MAX - 1_000,
+                gateway_duration_ns: 100_000,
+                upstream_duration_ns: u64::MAX - 101_000,
+            },
+        );
+        store.record_request_on_core(
+            1,
+            &RequestMetricsSample {
+                http_status: 200,
+                source: ResponseSource::Upstream,
+                upstream_retries: 0,
+                bytes_in: 0,
+                bytes_out: 0,
+                request_duration_ns: 20_000,
+                gateway_duration_ns: 5_000,
+                upstream_duration_ns: 15_000,
+            },
+        );
+
+        let snap = store.snapshot();
+        let expected_req = u128::from(u64::MAX - 1_000) + 20_000;
+        let expected_up = u128::from(u64::MAX - 101_000) + 15_000;
+        assert!(expected_req > u128::from(u64::MAX));
+        assert_eq!(snap.gateway.request_duration.sum_ns, expected_req);
+        assert_eq!(snap.gateway.gateway_duration.sum_ns, 105_000);
+        assert_eq!(snap.gateway.upstream_duration.sum_ns, expected_up);
+    }
+
+    #[test]
+    fn test_zero_padding_metrics_retries_ffi_errors_and_compression_saved() {
+        // Exercise pre-Phase-3 visibility (!has_gw && !has_up branch in MetricsStore::snapshot)
+        let pre_store = MetricsStore::single_worker();
+        pre_store.ffi_error();
+        pre_store.compression_bytes_saved(512);
+        pre_store.compression_bytes_saved(0);
+
+        let pre_snap = pre_store.snapshot();
+        assert_eq!(pre_snap.global.ffi_errors_total, 1);
+        assert_eq!(pre_snap.gateway.compression_bytes_saved, 512);
+        assert_eq!(pre_snap.gateway.upstream_retries, 0);
+
+        // Multi-core accumulation + no double-counting after record_request (has_gw || has_up branch)
+        let store = MetricsStore::with_cores(2);
+        store.slot_on_core(0).ffi_error();
+        store.slot_on_core(1).ffi_error();
+        store.slot_on_core(1).ffi_error();
+        store.slot_on_core(0).compression_bytes_saved(1_024);
+        store.slot_on_core(1).compression_bytes_saved(2_048);
+
+        store.record_request_on_core(
+            0,
+            &RequestMetricsSample {
+                http_status: 200,
+                source: ResponseSource::Upstream,
+                upstream_retries: 0,
+                bytes_in: 10,
+                bytes_out: 20,
+                request_duration_ns: 1_000,
+                gateway_duration_ns: 100,
+                upstream_duration_ns: 900,
+            },
+        );
+        store.record_request_on_core(
+            1,
+            &RequestMetricsSample {
+                http_status: 502,
+                source: ResponseSource::Upstream,
+                upstream_retries: 3,
+                bytes_in: 10,
+                bytes_out: 20,
+                request_duration_ns: 5_000,
+                gateway_duration_ns: 500,
+                upstream_duration_ns: 4_500,
+            },
+        );
+
+        let snap1 = store.snapshot();
+        assert_eq!(snap1.gateway.upstream_retries, 3);
+        assert_eq!(snap1.gateway.compression_bytes_saved, 3_072);
+        assert_eq!(snap1.global.ffi_errors_total, 3);
+
+        store.slot_on_core(0).ffi_error();
+        store.slot_on_core(1).compression_bytes_saved(256);
+        store.record_request_on_core(
+            0,
+            &RequestMetricsSample {
+                http_status: 200,
+                source: ResponseSource::Upstream,
+                upstream_retries: 2,
+                bytes_in: 10,
+                bytes_out: 20,
+                request_duration_ns: 2_000,
+                gateway_duration_ns: 200,
+                upstream_duration_ns: 1_800,
+            },
+        );
+
+        let snap2 = store.snapshot();
+        let delta = snap2.delta_since(&snap1);
+        assert_eq!(delta.gateway.upstream_retries, 2);
+        assert_eq!(delta.gateway.compression_bytes_saved, 256);
+        assert_eq!(delta.global.ffi_errors_total, 1);
     }
 }

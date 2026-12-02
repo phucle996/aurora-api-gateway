@@ -9,7 +9,7 @@
                 '-- GatewaySlot[w] (8,576 B, 134 CLs):
                       |-- gateway/upstream_status_mask ([AtomicU64; 8], load-before-store)
                       |-- gateway/upstream_status_counts (100..=599 + other)
-                      '-- counters[24] (bytes_in/out + 3x 7-bucket ns latency histograms)
+                      '-- counters[24] (bytes_in/out, compression_bytes_saved + 3x 7-bucket ns histograms) + CL 5 sums/retries/ffi_errors
 
   NodeSingleton Owner (1 worker selected by Greedy LPT, task_weight = 40, SCHED_IDLE):
     '-- MetricsExporterPlugin::execute(shutdown) --> JoinSet per TargetSlot:
@@ -27,7 +27,7 @@
 
 - **Cross-Process Single-Node Singleton (`BackgroundScope::NodeSingleton`)**: In multi-worker NGINX deployments (`worker_processes > 1`), `reconcile_plugin_tasks_for_worker` assigns `metrics_exporter` (`task_weight = 40`) to a single worker shadow thread via deterministic Greedy LPT bin-packing, preventing `EADDRINUSE` port conflicts on pull listeners and duplicate pushes on remote sinks while still aggregating every worker's `GatewaySlot` via the inherited `MAP_SHARED | MAP_ANON` [`SharedMetricsArena`](../../../observability/src/metrics/shm.rs).
 - **Exact HTTP Status Sparse Scanning**: Tracks exact HTTP codes `100..=599` (plus `other` catch-all slot `500`) partitioned by `ResponseSource` (`gateway` vs `upstream`), using an 8-word bitmask (`TZCNT` / `BLSR`) so wire serializers only emit status codes that actually received traffic.
-- **True Nanosecond 3-Layer Latency Histograms**: Records end-to-end `aurora_request_duration_seconds`, gateway-only `aurora_gateway_duration_seconds` (`100 us..50 ms` sub-millisecond scale), and `aurora_upstream_duration_seconds` directly from `clock_gettime(CLOCK_MONOTONIC)` nanoseconds in `aurora_phase_log`.
+- **True Nanosecond 3-Layer Latency Histograms**: Records end-to-end `aurora_request_duration_nanoseconds`, gateway-only `aurora_gateway_duration_nanoseconds` (`100_000..50_000_000 ns` sub-millisecond scale), and `aurora_upstream_duration_nanoseconds` (including exact `_sum` / `sum` / `.sum` accumulators) directly from `clock_gettime(CLOCK_MONOTONIC)` nanoseconds in `aurora_phase_log`.
 - **Pre-Baked Wire Serialization**: Uses pre-baked OpenMetrics headers + pooled buffers (`BufferPool`), OTLP protobuf `PrebakedDpFragment` binary skeletons, SIMD-formatted OTLP JSON timestamps, and MTU-packed StatsD datagrams batched up to `64` packets per `libc::sendmmsg` syscall on Linux.
 
 ---

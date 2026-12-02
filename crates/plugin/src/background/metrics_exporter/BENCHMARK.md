@@ -23,8 +23,8 @@ Verified in [`slot.rs`](../../../observability/src/metrics/slot.rs), [`shm.rs`](
 - **`GatewaySlot` (`#[repr(C, align(64))]`, `8,576 B` = `0x2180` = `134` cache lines)**:
   - `0x0000..0x0040`: `gateway_status_mask` (`[AtomicU64; 8]`, `64 B = 1 CL`, `512` bits covering `100..=599` + `"other"` at bit `500`)
   - `0x0040..0x0080`: `upstream_status_mask` (`[AtomicU64; 8]`, `64 B = 1 CL`)
-  - `0x0080..0x0140`: `counters` (`[AtomicU64; 24]`, `192 B = 3 CL`: `bytes_in`, `bytes_out`, `request_dur[7]`, `gateway_dur[7]`, `upstream_dur[7]`, `pad`)
-  - `0x0140..0x0180`: `lifecycle` (`64 B = 1 CL`: `requests_in_flight`, `ingress_rejected_total`, `cache_hits_total`)
+  - `0x0080..0x0140`: `counters` (`[AtomicU64; 24]`, `192 B = 3 CL`: `bytes_in`, `bytes_out`, `request_dur[7]`, `gateway_dur[7]`, `upstream_dur[7]`, `compression_bytes_saved_total`)
+  - `0x0140..0x0180`: `lifecycle` & duration sums (`64 B = 1 CL`, `0 B` pad: `requests_in_flight`, `ingress_rejected_total`, `cache_hits_total`, `request_duration_sum_ns`, `gateway_duration_sum_ns`, `upstream_duration_sum_ns`, `upstream_retries_total`, `ffi_errors_total`)
   - `0x0180..0x1180`: `gateway_status_counts` (`[AtomicU64; 512]`, `4 KiB = 64 CL`)
   - `0x1180..0x2180`: `upstream_status_counts` (`[AtomicU64; 512]`, `4 KiB = 64 CL`)
 - **SWMR Wait-Free Recording + Load-Before-Or**: Each NGINX worker updates only its own `GatewaySlot` via `record_request_single_writer` (zero `lock` prefixes) and checks `(masks[word].load(Relaxed) & bit) == 0` before writing the status bitmask, keeping steady-state bitmask probes read-only.
@@ -84,17 +84,18 @@ xychart-beta
     bar [42165, 40164, 40049, 42511, 35813, 25442, 20258, 14494]
 ```
 
-### 3.2 Three-Iteration `8s` Steady-State Repeatability (`Aurora Raw` vs `Pull` vs `Full`)
+### 3.2 Three-Iteration `8s` Steady-State Repeatability (`e88ec2f` vs `1a2ed45` Baseline)
 
-Across `3` consecutive `8s` runs (`wrk -t4 -c512` `GET /api/v1/orders`) + `10s` `perf stat`:
+Post-C-first vDSO clock + `egress_flags == 0` bypass (`e88ec2f`) across `3` consecutive `8s` runs (`wrk -t4 -c512` `GET /api/v1/orders`) + `10s` `perf stat`:
 
-| Candidate | Median Pass 1 RPS (`3 × 8s` Runs) | P50 / P99 / Max (`ms`) | RSS (`MB`) | Pass 2 `insns / req` | `schedstat` (`front_ms` / `shadow_ms`) |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| **`Aurora Raw (4w)`** | **38,922.48** (`39,185.58 / 38,922.48 / 38,822.69`) | 12.70 / 21.25 / 31.81 | 59.86 | 101,016.2 | `77,750.21 ms` / `99.91 ms` |
-| **`Aurora Pull (Prom)`** | **38,037.21** (`39,465.24 / 38,037.21 / 37,120.52`) | 12.93 / 23.29 / 47.85 | 65.48 | 100,877.2 | `77,123.68 ms` / `112.73 ms` |
-| **`Aurora Full (6 Targets)`** | **38,587.99** (`39,066.50 / 38,587.99 / 38,394.84`) | 12.80 / 21.96 / 41.40 | 69.52 | 101,484.1 | `77,877.68 ms` / `124.90 ms` |
+| Candidate | `e88ec2f` Median RPS (`3 × 8s`) | `1a2ed45` Baseline RPS | P50 / P99 / Max (`ms`) | RSS (`MB`) | `insns / req` (`e88ec2f` vs `1a2ed45`) | `schedstat` (`front` / `shadow`) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`Aurora Raw (4w)`** | **42,970.14** (`42,796.71 / 42,970.14 / 43,098.97`) | 38,922.48 | 11.56 / 19.33 / 29.18 | 59.84 | `100,928.3` vs `101,016.2` | `74,355.61 ms` / `92.23 ms` |
+| **`Aurora Pull (Prom)`** | **42,539.75** (`42,396.42 / 42,539.75 / 42,573.31`) | 38,037.21 | 11.67 / 19.47 / 35.86 | 65.27 | **`100,279.2`** vs `100,877.2` | `74,494.59 ms` / `109.03 ms` |
+| **`Aurora Full (6 Targets)`** | **41,417.61** (`41,961.07 / 41,417.61 / 40,759.78`) | 38,587.99 | 11.96 / 19.96 / 33.87 | 69.44 | `101,299.0` vs `101,484.1` | `75,184.42 ms` / **`106.19 ms`** *(vs `124.90 ms`)* |
 
-- `Aurora Full (6 Targets)` stayed within **`-0.86%`** median RPS and **`+0.46%` (`+467.9`)** instructions/req of `Aurora Raw`, while delivering `860` OTLP HTTP points + `461` OTLP gRPC points (`0` refused) and `979` DogStatsD + `979` Standard StatsD counter events over active `tc netem`.
+- `Aurora Pull` dropped `insns/req` by `598` instructions/request and improved steady-state RPS by `+11.8%`; `Aurora Full (6 Targets)` reduced shadow thread CPU over `10s` from `124.90 ms` to **`106.19 ms`** (`-15.0%`), delivering `862` OTLP HTTP + `460` OTLP gRPC points (`0` refused) and `1,007` DogStatsD + `1,007` Standard StatsD counter events over `tc netem`.
+- **`/block` Non-204 Short-Circuit Verification (`e88ec2f`, `wrk -t4 -c128 -d5s`)**: `104,952` HTTP `418` (`"teapot"`, `Content-Length: 6`) requests completed at `20,917.78 req/s` with **`0` socket errors** and `105,005 / 105,075` (`99.93%`) in `gateway_duration <= 100 us`.
 
 ---
 
@@ -168,4 +169,4 @@ Emitted directly from `HEAD` `1a2ed45`:
 
 - **Zero Hot-Path Heap Allocation or Locks on NGINX Workers**: In `aurora_phase_log`, `single_writer` (`cmpb $0, 88(%r14)`) routes worker traffic onto the lock-free `own_slot` fast path with branchless `http_status_to_slot` (`cmovbl`), branchless `cmpq` + `setae` histogram bucket offsets, `shlxq` mask bits, and `emit_telemetry_record` outlined behind `telemetry.has_subscribers()`.
 - **Pre-Baked Formatters**: `OtlpProtoTemplate::update_and_encode`, `OtlpJsonTemplate::format_into`, and `PrometheusTemplate::format_snapshot_into` emit `0` `__rust_alloc` calls, `0` `core::fmt` calls, `0` indirect jump tables (`jmpq *%reg`), `0` `lock` instructions, and `0` inline `syscall` instructions; only cold `RawVec::reserve` / `grow_one` capacity guards remain for initial scratch buffer expansion, plus one-time TLS template initialization in `format_statsd_snapshot` closures.
-- **Post-Nanosecond ABI Note**: Removing `.saturating_mul(1000)` in `aurora_phase_log` (native `AuroraLogInput.*_ns` fields from `aurora_monotonic_ns()`) reduced `aurora_phase_log` in `aurora_ffi.s` from `377` to **`360` instructions** (`0` heap allocs, `0` locks on the SWMR worker fast path); KVM throughput tables above remain anchored to `1a2ed45`.
+- **Post-Standardization 6-Provider 21-Bucket Overflow Audit**: All `6` isolated providers (`prometheus_pull`, `otlp_http_proto`, `otlp_http_json`, `otlp_grpc`, `statsd_dogstatsd`, `statsd_standard`) hit **`21/21` non-zero buckets** in native nanoseconds (`<= 100_000..+Inf` gateway via compressed `16k..512k` + `brotli`/`gzip`, `<= 1_000_000..+Inf` request/upstream via `/api/v1/delay/*`), `507/507` requests (`390` upstream + `10` gateway `418`), `42,523 B` rx / `973,490 B` tx, `0` OTLP refused points, real `startTimeUnixNano > 0`, and exact `request_sum_ns == gateway_sum_ns + upstream_sum_ns` conservation (`8,154,336,655 == 550,567,182 + 7,603,769,473` ns on Prometheus Pull).

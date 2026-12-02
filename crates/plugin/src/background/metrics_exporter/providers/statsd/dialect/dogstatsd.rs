@@ -3,7 +3,7 @@
 //! ```text
 //!   [Initialization: DogStatsdTemplate::new(prefix)]
 //!     '-- Pre-bakes metric heads + #tag:val tails for exact HTTP status codes (100..=599 + other)
-//!         per ResponseSource, bytes, 3 latency histograms, and 6 global metrics.
+//!         per ResponseSource, bytes, compression savings, upstream retries, 3 latency histograms, and 7 globals.
 //!
 //!   [Runtime: format_with_writer(snapshot, writer)]
 //!     '-- Single-pass direct-to-MTU-packet write via StatsdBatchWriter (0 heap allocs)
@@ -36,6 +36,7 @@ fn build_http_tails(source: ResponseSource) -> Box<[Box<[u8]>]> {
 #[inline]
 fn write_histogram_buckets<F: FnMut(&[u8])>(
     head: &[u8],
+    sum_head: &[u8],
     tails: &[Box<[u8]>; 7],
     hist: &LatencyHistogramSnapshot,
     writer: &mut StatsdBatchWriter<'_, F>,
@@ -44,6 +45,7 @@ fn write_histogram_buckets<F: FnMut(&[u8])>(
     for (tail, &count) in tails.iter().zip(disjoint.iter()) {
         writer.append_metric_u64(head, count, tail);
     }
+    writer.append_metric_u128(sum_head, hist.sum_ns, b"|c\n");
 }
 
 /// Pre-baked DogStatsD Template for high-performance direct-to-packet serialization.
@@ -53,6 +55,7 @@ pub struct DogStatsdTemplate {
     pub requests_in_flight_head: Box<[u8]>,
     pub ingress_rejected_head: Box<[u8]>,
     pub cache_hits_head: Box<[u8]>,
+    pub ffi_errors_head: Box<[u8]>,
     pub config_reloads_total_head: Box<[u8]>,
     pub config_reload_errors_head: Box<[u8]>,
     pub active_generation_head: Box<[u8]>,
@@ -62,14 +65,19 @@ pub struct DogStatsdTemplate {
     pub gw_http_tails: Box<[Box<[u8]>]>,
     pub up_http_tails: Box<[Box<[u8]>]>,
 
-    // 3. Bandwidth
+    // 3. Bandwidth, compression savings & upstream retries
     pub bytes_in_head: Box<[u8]>,
     pub bytes_out_head: Box<[u8]>,
+    pub compression_bytes_saved_head: Box<[u8]>,
+    pub upstream_retries_head: Box<[u8]>,
 
-    // 5. 3-Layer Latency Histograms
+    // 5. 3-Layer Latency Histograms (nanoseconds)
     pub req_dur_head: Box<[u8]>,
     pub gw_dur_head: Box<[u8]>,
     pub up_dur_head: Box<[u8]>,
+    pub req_dur_sum_head: Box<[u8]>,
+    pub gw_dur_sum_head: Box<[u8]>,
+    pub up_dur_sum_head: Box<[u8]>,
     pub ms_bucket_tails: [Box<[u8]>; 7],
     pub us_bucket_tails: [Box<[u8]>; 7],
 }
@@ -82,14 +90,30 @@ impl DogStatsdTemplate {
         let gw_http_tails = build_http_tails(ResponseSource::Gateway);
         let up_http_tails = build_http_tails(ResponseSource::Upstream);
 
-        let ms_suffixes = ["1", "5", "10", "50", "250", "1000", "inf"];
-        let us_suffixes = ["100", "500", "1000", "5000", "10000", "50000", "inf"];
-        let ms_bucket_tails = ms_suffixes.map(|b| {
+        let ns_ms_suffixes = [
+            "1000000",
+            "5000000",
+            "10000000",
+            "50000000",
+            "250000000",
+            "1000000000",
+            "inf",
+        ];
+        let ns_gw_suffixes = [
+            "100000",
+            "500000",
+            "1000000",
+            "5000000",
+            "10000000",
+            "50000000",
+            "inf",
+        ];
+        let ms_bucket_tails = ns_ms_suffixes.map(|b| {
             format!("|c|#le:{b}\n")
                 .into_bytes()
                 .into_boxed_slice()
         });
-        let us_bucket_tails = us_suffixes.map(|b| {
+        let us_bucket_tails = ns_gw_suffixes.map(|b| {
             format!("|c|#le:{b}\n")
                 .into_bytes()
                 .into_boxed_slice()
@@ -103,6 +127,9 @@ impl DogStatsdTemplate {
                 .into_bytes()
                 .into_boxed_slice(),
             cache_hits_head: format!("{pfx}.cache.hits:")
+                .into_bytes()
+                .into_boxed_slice(),
+            ffi_errors_head: format!("{pfx}.ffi.errors:")
                 .into_bytes()
                 .into_boxed_slice(),
             config_reloads_total_head: format!("{pfx}.config.reloads.total:")
@@ -127,14 +154,29 @@ impl DogStatsdTemplate {
             bytes_out_head: format!("{pfx}.bytes.out:")
                 .into_bytes()
                 .into_boxed_slice(),
+            compression_bytes_saved_head: format!("{pfx}.compression.bytes_saved:")
+                .into_bytes()
+                .into_boxed_slice(),
+            upstream_retries_head: format!("{pfx}.upstream.retries:")
+                .into_bytes()
+                .into_boxed_slice(),
 
-            req_dur_head: format!("{pfx}.request_duration_ms.bucket:")
+            req_dur_head: format!("{pfx}.request_duration_ns.bucket:")
                 .into_bytes()
                 .into_boxed_slice(),
-            gw_dur_head: format!("{pfx}.gateway_duration_us.bucket:")
+            gw_dur_head: format!("{pfx}.gateway_duration_ns.bucket:")
                 .into_bytes()
                 .into_boxed_slice(),
-            up_dur_head: format!("{pfx}.upstream_duration_ms.bucket:")
+            up_dur_head: format!("{pfx}.upstream_duration_ns.bucket:")
+                .into_bytes()
+                .into_boxed_slice(),
+            req_dur_sum_head: format!("{pfx}.request_duration_ns.sum:")
+                .into_bytes()
+                .into_boxed_slice(),
+            gw_dur_sum_head: format!("{pfx}.gateway_duration_ns.sum:")
+                .into_bytes()
+                .into_boxed_slice(),
+            up_dur_sum_head: format!("{pfx}.upstream_duration_ns.sum:")
                 .into_bytes()
                 .into_boxed_slice(),
             ms_bucket_tails,
@@ -168,6 +210,11 @@ impl DogStatsdTemplate {
             b"|c\n",
         );
         writer.append_metric_u64(
+            &self.ffi_errors_head,
+            snapshot.global.ffi_errors_total,
+            b"|c\n",
+        );
+        writer.append_metric_u64(
             &self.config_reloads_total_head,
             snapshot.global.config_reloads_total,
             b"|c\n",
@@ -195,25 +242,34 @@ impl DogStatsdTemplate {
             }
         });
 
-        // 3. Bandwidth
+        // 3. Bandwidth, compression savings & upstream retries
         writer.append_metric_u64(&self.bytes_in_head, gw.bytes_in, b"|c\n");
         writer.append_metric_u64(&self.bytes_out_head, gw.bytes_out, b"|c\n");
+        writer.append_metric_u64(
+            &self.compression_bytes_saved_head,
+            gw.compression_bytes_saved,
+            b"|c\n",
+        );
+        writer.append_metric_u64(&self.upstream_retries_head, gw.upstream_retries, b"|c\n");
 
         // 5. 3-Layer Latency Histograms
         write_histogram_buckets(
             &self.req_dur_head,
+            &self.req_dur_sum_head,
             &self.ms_bucket_tails,
             &gw.request_duration,
             writer,
         );
         write_histogram_buckets(
             &self.gw_dur_head,
+            &self.gw_dur_sum_head,
             &self.us_bucket_tails,
             &gw.gateway_duration,
             writer,
         );
         write_histogram_buckets(
             &self.up_dur_head,
+            &self.up_dur_sum_head,
             &self.ms_bucket_tails,
             &gw.upstream_duration,
             writer,
@@ -248,6 +304,7 @@ mod tests {
             &RequestMetricsSample {
                 http_status: 403,
                 source: ResponseSource::Gateway,
+                upstream_retries: 2,
                 bytes_in: 64,
                 bytes_out: 128,
                 request_duration_ns: 400_000,
@@ -255,6 +312,8 @@ mod tests {
                 upstream_duration_ns: 0,
             },
         );
+        store.slot_on_core(0).compression_bytes_saved(256);
+        store.slot_on_core(1).ffi_error();
         store.global().ingress_reject();
         store.global().cache_hit();
 
@@ -270,13 +329,19 @@ mod tests {
         assert!(metrics > 0);
         assert!(out.contains("aurora.ingress.rejected:1|c\n"));
         assert!(out.contains("aurora.cache.hits:1|c\n"));
+        assert!(out.contains("aurora.ffi.errors:1|c\n"));
         assert!(out.contains("aurora.http.requests:1|c|#source:gateway,code:403\n"));
         assert!(!out.contains("internal_status"));
         assert!(!out.contains("status_class"));
         assert!(out.contains("aurora.bytes.in:64|c\n"));
         assert!(out.contains("aurora.bytes.out:128|c\n"));
-        assert!(out.contains("aurora.request_duration_ms.bucket:1|c|#le:1\n"));
-        assert!(out.contains("aurora.gateway_duration_us.bucket:1|c|#le:500\n"));
-        assert!(out.contains("aurora.upstream_duration_ms.bucket:0|c|#le:1\n"));
+        assert!(out.contains("aurora.compression.bytes_saved:256|c\n"));
+        assert!(out.contains("aurora.upstream.retries:2|c\n"));
+        assert!(out.contains("aurora.request_duration_ns.bucket:1|c|#le:1000000\n"));
+        assert!(out.contains("aurora.request_duration_ns.sum:400000|c\n"));
+        assert!(out.contains("aurora.gateway_duration_ns.bucket:1|c|#le:500000\n"));
+        assert!(out.contains("aurora.gateway_duration_ns.sum:400000|c\n"));
+        assert!(out.contains("aurora.upstream_duration_ns.bucket:0|c|#le:1000000\n"));
+        assert!(out.contains("aurora.upstream_duration_ns.sum:0|c\n"));
     }
 }

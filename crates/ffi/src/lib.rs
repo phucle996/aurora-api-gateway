@@ -626,13 +626,16 @@ mod tests {
         );
         assert_eq!(out.ingress_time_nanos, fixed_ns);
 
-        // Proof: aurora_phase_log preserves exact nanosecond resolution without * 1000 scaling.
+        // Proof: aurora_phase_log preserves exact nanosecond resolution without * 1000 scaling,
+        // extracts upstream retries from flags[15:8], records egress compression savings,
+        // and tracks FFI boundary errors without blocking fail-open paths.
         let before = aurora_observability::global_metrics_ref().snapshot();
+        assert!(before.gateway.compression_bytes_saved > 0);
         let lin_ns = AuroraLogInput {
             generation: 43,
             plan_id: 3,
             status: 200,
-            flags: 0,
+            flags: 3u16 << AURORA_LOG_FLAGS_RETRY_SHIFT,
             duration_ns: 45_000,
             bytes_in: 64,
             bytes_out: 128,
@@ -650,11 +653,17 @@ mod tests {
             gateway_duration_ns: 15_000,
         };
         assert_eq!(unsafe { aurora_phase_log(&lin_ns) }, 0);
+        assert_eq!(unsafe { aurora_phase_log(ptr::null()) }, 1);
         let after = aurora_observability::global_metrics_ref().snapshot();
         let delta = after.delta_since(&before);
         assert_eq!(delta.gateway.gateway_duration.le_b0, 1);
         assert_eq!(delta.gateway.upstream_duration.le_b0, 1);
         assert_eq!(delta.gateway.request_duration.le_b0, 1);
+        assert_eq!(delta.gateway.request_duration.sum_ns, 45_000);
+        assert_eq!(delta.gateway.gateway_duration.sum_ns, 15_000);
+        assert_eq!(delta.gateway.upstream_duration.sum_ns, 30_000);
+        assert_eq!(delta.gateway.upstream_retries, 3);
+        assert_eq!(delta.global.ffi_errors_total, 1);
 
         aurora_process_exit();
         let _ = std::fs::remove_file(&shm_path);

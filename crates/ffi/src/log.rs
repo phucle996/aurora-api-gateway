@@ -6,11 +6,14 @@
 //!
 //!   NGX_HTTP_LOG_PHASE -> aurora_phase_log(&AuroraLogInput)
 //!     |-- flags & GATEWAY_RESPONSE -> ResponseSource::Gateway | Upstream
+//!     |-- flags >> 8               -> upstream_retries (u8)
 //!     |-- duration/gateway/upstream_ns -> RequestMetricsSample -> MetricsStore (SWMR)
 //!     '-- if telemetry.has_subscribers() -> emit_telemetry_record() [#[inline(never)]]
 //! ```
 
-use crate::abi::{AURORA_LOG_FLAG_GATEWAY_RESPONSE, AuroraLogInput, c_slice};
+use crate::abi::{
+    AURORA_LOG_FLAG_GATEWAY_RESPONSE, AURORA_LOG_FLAGS_RETRY_SHIFT, AuroraLogInput, c_slice,
+};
 use aurora_engine::clock::now_unix_nanos;
 use aurora_engine::lut::HttpMethod;
 use aurora_observability::{
@@ -86,6 +89,7 @@ unsafe fn emit_telemetry_record(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn aurora_phase_log(in_ptr: *const AuroraLogInput) -> u32 {
     if in_ptr.is_null() {
+        global_metrics_ref().ffi_error();
         return 1;
     }
 
@@ -97,6 +101,7 @@ pub unsafe extern "C" fn aurora_phase_log(in_ptr: *const AuroraLogInput) -> u32 
         } else {
             ResponseSource::Upstream
         };
+        let upstream_retries = (input.flags >> AURORA_LOG_FLAGS_RETRY_SHIFT) as u8;
 
         let duration_ns = input.duration_ns;
         let gateway_duration_ns = input.gateway_duration_ns;
@@ -105,6 +110,7 @@ pub unsafe extern "C" fn aurora_phase_log(in_ptr: *const AuroraLogInput) -> u32 
         let sample = RequestMetricsSample {
             http_status: input.status,
             source,
+            upstream_retries,
             bytes_in: input.bytes_in,
             bytes_out: input.bytes_out,
             request_duration_ns: duration_ns,
@@ -126,5 +132,10 @@ pub unsafe extern "C" fn aurora_phase_log(in_ptr: *const AuroraLogInput) -> u32 
         }
     }));
 
-    if res.is_ok() { 0 } else { 1 }
+    if res.is_ok() {
+        0
+    } else {
+        global_metrics_ref().ffi_error();
+        1
+    }
 }

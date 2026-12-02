@@ -67,7 +67,13 @@ pub unsafe extern "C" fn aurora_ingress_body_policy(
             .map(|p| p.ingress_flags as u32)
             .unwrap_or(0)
     }));
-    res.unwrap_or(0)
+    match res {
+        Ok(rc) => rc,
+        Err(_) => {
+            global_metrics_ref().ffi_error();
+            0
+        }
+    }
 }
 
 /// Initializes a caller-owned `AuroraSha256Ctx` POD buffer for incremental body hashing.
@@ -123,12 +129,14 @@ pub unsafe extern "C" fn aurora_phase_ingress(
     out_ptr: *mut AuroraIngressOutcome,
 ) -> u32 {
     if out_ptr.is_null() {
+        global_metrics_ref().ffi_error();
         return 1;
     }
     unsafe {
         std::ptr::write_bytes(out_ptr, 0, 1);
     }
     if in_ptr.is_null() {
+        global_metrics_ref().ffi_error();
         return 1;
     }
 
@@ -136,8 +144,13 @@ pub unsafe extern "C" fn aurora_phase_ingress(
         run_ingress_inner(&*in_ptr, &mut *out_ptr)
     }));
     match res {
-        Ok(rc) => rc,
+        Ok(0) => 0,
+        Ok(rc) => {
+            global_metrics_ref().ffi_error();
+            rc
+        }
         Err(_) => {
+            global_metrics_ref().ffi_error();
             unsafe {
                 std::ptr::write_bytes(out_ptr, 0, 1);
             }

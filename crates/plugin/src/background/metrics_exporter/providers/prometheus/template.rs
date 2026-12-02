@@ -3,14 +3,15 @@
 //! ```text
 //!   [Runtime: format_snapshot_into(snapshot, buf, max_bytes)]
 //!     |-- aurora_http_requests_total{source="gateway|upstream",code="100..599|other"} [bit-scan]
-//!     |-- aurora_bytes_in_total / aurora_bytes_out_total
-//!     |-- aurora_{request,gateway,upstream}_duration_seconds_{bucket,count}
-//!     '-- 6 GlobalSnapshot gauges/counters
+//!     |-- aurora_bytes_in_total / aurora_bytes_out_total / aurora_compression_bytes_saved_total
+//!     |-- aurora_upstream_retries_total
+//!     |-- aurora_{request,gateway,upstream}_duration_nanoseconds_{bucket,sum,count}
+//!     '-- 7 GlobalSnapshot gauges/counters (incl. aurora_ffi_errors_total)
 //! ```
 
 use std::sync::LazyLock;
 
-use aurora_engine::lut::decimal::fast_write_u64;
+use aurora_engine::lut::decimal::{fast_write_u64, fast_write_u128};
 use aurora_observability::{LatencyHistogramSnapshot, MetricsSnapshot, ResponseSource};
 
 use crate::error::PluginError;
@@ -36,50 +37,63 @@ const SKELETON_BYTES_OUT: &[u8] = b"\
 # TYPE aurora_bytes_out_total counter\n\
 aurora_bytes_out_total ";
 
+const SKELETON_COMPRESSION_BYTES_SAVED: &[u8] = b"\
+# HELP aurora_compression_bytes_saved_total Total response payload bytes saved by egress compression.\n\
+# TYPE aurora_compression_bytes_saved_total counter\n\
+aurora_compression_bytes_saved_total ";
+
+const SKELETON_UPSTREAM_RETRIES: &[u8] = b"\
+# HELP aurora_upstream_retries_total Total upstream peer retry attempts across completed requests.\n\
+# TYPE aurora_upstream_retries_total counter\n\
+aurora_upstream_retries_total ";
+
 const HELP_TYPE_REQUEST_DURATION: &[u8] = b"\
-# HELP aurora_request_duration_seconds End-to-end HTTP request duration latency histogram in seconds.\n\
-# TYPE aurora_request_duration_seconds histogram\n";
+# HELP aurora_request_duration_nanoseconds End-to-end HTTP request duration latency histogram in nanoseconds.\n\
+# TYPE aurora_request_duration_nanoseconds histogram\n";
 
 const REQ_DUR_BUCKETS: [&[u8]; 7] = [
-    b"aurora_request_duration_seconds_bucket{le=\"0.001\"} ",
-    b"aurora_request_duration_seconds_bucket{le=\"0.005\"} ",
-    b"aurora_request_duration_seconds_bucket{le=\"0.01\"} ",
-    b"aurora_request_duration_seconds_bucket{le=\"0.05\"} ",
-    b"aurora_request_duration_seconds_bucket{le=\"0.25\"} ",
-    b"aurora_request_duration_seconds_bucket{le=\"1.0\"} ",
-    b"aurora_request_duration_seconds_bucket{le=\"+Inf\"} ",
+    b"aurora_request_duration_nanoseconds_bucket{le=\"1000000\"} ",
+    b"aurora_request_duration_nanoseconds_bucket{le=\"5000000\"} ",
+    b"aurora_request_duration_nanoseconds_bucket{le=\"10000000\"} ",
+    b"aurora_request_duration_nanoseconds_bucket{le=\"50000000\"} ",
+    b"aurora_request_duration_nanoseconds_bucket{le=\"250000000\"} ",
+    b"aurora_request_duration_nanoseconds_bucket{le=\"1000000000\"} ",
+    b"aurora_request_duration_nanoseconds_bucket{le=\"+Inf\"} ",
 ];
-const REQ_DUR_COUNT: &[u8] = b"aurora_request_duration_seconds_count ";
+const REQ_DUR_SUM: &[u8] = b"aurora_request_duration_nanoseconds_sum ";
+const REQ_DUR_COUNT: &[u8] = b"aurora_request_duration_nanoseconds_count ";
 
 const HELP_TYPE_GATEWAY_DURATION: &[u8] = b"\
-# HELP aurora_gateway_duration_seconds Gateway processing overhead duration latency histogram in seconds.\n\
-# TYPE aurora_gateway_duration_seconds histogram\n";
+# HELP aurora_gateway_duration_nanoseconds Gateway processing overhead duration latency histogram in nanoseconds.\n\
+# TYPE aurora_gateway_duration_nanoseconds histogram\n";
 
 const GW_DUR_BUCKETS: [&[u8]; 7] = [
-    b"aurora_gateway_duration_seconds_bucket{le=\"0.0001\"} ",
-    b"aurora_gateway_duration_seconds_bucket{le=\"0.0005\"} ",
-    b"aurora_gateway_duration_seconds_bucket{le=\"0.001\"} ",
-    b"aurora_gateway_duration_seconds_bucket{le=\"0.005\"} ",
-    b"aurora_gateway_duration_seconds_bucket{le=\"0.01\"} ",
-    b"aurora_gateway_duration_seconds_bucket{le=\"0.05\"} ",
-    b"aurora_gateway_duration_seconds_bucket{le=\"+Inf\"} ",
+    b"aurora_gateway_duration_nanoseconds_bucket{le=\"100000\"} ",
+    b"aurora_gateway_duration_nanoseconds_bucket{le=\"500000\"} ",
+    b"aurora_gateway_duration_nanoseconds_bucket{le=\"1000000\"} ",
+    b"aurora_gateway_duration_nanoseconds_bucket{le=\"5000000\"} ",
+    b"aurora_gateway_duration_nanoseconds_bucket{le=\"10000000\"} ",
+    b"aurora_gateway_duration_nanoseconds_bucket{le=\"50000000\"} ",
+    b"aurora_gateway_duration_nanoseconds_bucket{le=\"+Inf\"} ",
 ];
-const GW_DUR_COUNT: &[u8] = b"aurora_gateway_duration_seconds_count ";
+const GW_DUR_SUM: &[u8] = b"aurora_gateway_duration_nanoseconds_sum ";
+const GW_DUR_COUNT: &[u8] = b"aurora_gateway_duration_nanoseconds_count ";
 
 const HELP_TYPE_UPSTREAM_DURATION: &[u8] = b"\
-# HELP aurora_upstream_duration_seconds Upstream peer response duration latency histogram in seconds.\n\
-# TYPE aurora_upstream_duration_seconds histogram\n";
+# HELP aurora_upstream_duration_nanoseconds Upstream peer response duration latency histogram in nanoseconds.\n\
+# TYPE aurora_upstream_duration_nanoseconds histogram\n";
 
 const UP_DUR_BUCKETS: [&[u8]; 7] = [
-    b"aurora_upstream_duration_seconds_bucket{le=\"0.001\"} ",
-    b"aurora_upstream_duration_seconds_bucket{le=\"0.005\"} ",
-    b"aurora_upstream_duration_seconds_bucket{le=\"0.01\"} ",
-    b"aurora_upstream_duration_seconds_bucket{le=\"0.05\"} ",
-    b"aurora_upstream_duration_seconds_bucket{le=\"0.25\"} ",
-    b"aurora_upstream_duration_seconds_bucket{le=\"1.0\"} ",
-    b"aurora_upstream_duration_seconds_bucket{le=\"+Inf\"} ",
+    b"aurora_upstream_duration_nanoseconds_bucket{le=\"1000000\"} ",
+    b"aurora_upstream_duration_nanoseconds_bucket{le=\"5000000\"} ",
+    b"aurora_upstream_duration_nanoseconds_bucket{le=\"10000000\"} ",
+    b"aurora_upstream_duration_nanoseconds_bucket{le=\"50000000\"} ",
+    b"aurora_upstream_duration_nanoseconds_bucket{le=\"250000000\"} ",
+    b"aurora_upstream_duration_nanoseconds_bucket{le=\"1000000000\"} ",
+    b"aurora_upstream_duration_nanoseconds_bucket{le=\"+Inf\"} ",
 ];
-const UP_DUR_COUNT: &[u8] = b"aurora_upstream_duration_seconds_count ";
+const UP_DUR_SUM: &[u8] = b"aurora_upstream_duration_nanoseconds_sum ";
+const UP_DUR_COUNT: &[u8] = b"aurora_upstream_duration_nanoseconds_count ";
 
 // Global L7 & Control-Plane Skeletons
 const SKELETON_REQUESTS_IN_FLIGHT: &[u8] = b"\
@@ -96,6 +110,11 @@ const SKELETON_CACHE_HITS: &[u8] = b"\
 # HELP aurora_cache_hits_total Total Phase 1 HTTP cache hits.\n\
 # TYPE aurora_cache_hits_total counter\n\
 aurora_cache_hits_total ";
+
+const SKELETON_FFI_ERRORS: &[u8] = b"\
+# HELP aurora_ffi_errors_total Total FFI boundary errors and caught panics.\n\
+# TYPE aurora_ffi_errors_total counter\n\
+aurora_ffi_errors_total ";
 
 const SKELETON_CONFIG_RELOADS: &[u8] = b"\
 # HELP aurora_config_reloads_total Total configuration reload cycles performed.\n\
@@ -119,11 +138,19 @@ fn write_metric_u64(buf: &mut Vec<u8>, prefix: &[u8], val: u64) {
     buf.push(b'\n');
 }
 
+#[inline(always)]
+fn write_metric_u128(buf: &mut Vec<u8>, prefix: &[u8], val: u128) {
+    buf.extend_from_slice(prefix);
+    fast_write_u128(buf, val);
+    buf.push(b'\n');
+}
+
 #[inline]
 fn write_histogram(
     buf: &mut Vec<u8>,
     header: &[u8],
     bucket_prefixes: &[&[u8]; 7],
+    sum_prefix: &[u8],
     count_prefix: &[u8],
     hist: &LatencyHistogramSnapshot,
 ) {
@@ -136,6 +163,7 @@ fn write_histogram(
     write_metric_u64(buf, bucket_prefixes[4], hist.le_b4);
     write_metric_u64(buf, bucket_prefixes[5], hist.le_b5);
     write_metric_u64(buf, bucket_prefixes[6], total);
+    write_metric_u128(buf, sum_prefix, hist.sum_ns);
     write_metric_u64(buf, count_prefix, total);
 }
 
@@ -188,15 +216,22 @@ impl PrometheusTemplate {
             });
         }
 
-        // 2. Bandwidth counters
+        // 2. Bandwidth, compression savings & upstream retries
         write_metric_u64(buf, SKELETON_BYTES_IN, gw.bytes_in);
         write_metric_u64(buf, SKELETON_BYTES_OUT, gw.bytes_out);
+        write_metric_u64(
+            buf,
+            SKELETON_COMPRESSION_BYTES_SAVED,
+            gw.compression_bytes_saved,
+        );
+        write_metric_u64(buf, SKELETON_UPSTREAM_RETRIES, gw.upstream_retries);
 
         // 4. 3-Layer latency histograms
         write_histogram(
             buf,
             HELP_TYPE_REQUEST_DURATION,
             &REQ_DUR_BUCKETS,
+            REQ_DUR_SUM,
             REQ_DUR_COUNT,
             &gw.request_duration,
         );
@@ -204,6 +239,7 @@ impl PrometheusTemplate {
             buf,
             HELP_TYPE_GATEWAY_DURATION,
             &GW_DUR_BUCKETS,
+            GW_DUR_SUM,
             GW_DUR_COUNT,
             &gw.gateway_duration,
         );
@@ -211,6 +247,7 @@ impl PrometheusTemplate {
             buf,
             HELP_TYPE_UPSTREAM_DURATION,
             &UP_DUR_BUCKETS,
+            UP_DUR_SUM,
             UP_DUR_COUNT,
             &gw.upstream_duration,
         );
@@ -227,6 +264,7 @@ impl PrometheusTemplate {
             snapshot.global.ingress_rejected_total,
         );
         write_metric_u64(buf, SKELETON_CACHE_HITS, snapshot.global.cache_hits_total);
+        write_metric_u64(buf, SKELETON_FFI_ERRORS, snapshot.global.ffi_errors_total);
         write_metric_u64(
             buf,
             SKELETON_CONFIG_RELOADS,
@@ -293,6 +331,7 @@ mod tests {
             &RequestMetricsSample {
                 http_status: 200,
                 source: ResponseSource::Upstream,
+                upstream_retries: 2,
                 bytes_in: 100,
                 bytes_out: 200,
                 request_duration_ns: 1_000_000,
@@ -305,6 +344,7 @@ mod tests {
             &RequestMetricsSample {
                 http_status: 429,
                 source: ResponseSource::Gateway,
+                upstream_retries: 0,
                 bytes_in: 50,
                 bytes_out: 30,
                 request_duration_ns: 2_000_000,
@@ -317,6 +357,7 @@ mod tests {
             &RequestMetricsSample {
                 http_status: 700,
                 source: ResponseSource::Upstream,
+                upstream_retries: 1,
                 bytes_in: 0,
                 bytes_out: 0,
                 request_duration_ns: 100_000,
@@ -324,6 +365,8 @@ mod tests {
                 upstream_duration_ns: 50_000,
             },
         );
+        store.slot_on_core(0).compression_bytes_saved(512);
+        store.slot_on_core(1).ffi_error();
         store.global().request_enter();
         store.global().ingress_reject();
         store.global().cache_hit();
@@ -343,16 +386,22 @@ mod tests {
         assert!(!buffer.contains("internal_status"));
         assert!(buffer.contains("aurora_bytes_in_total 150"));
         assert!(buffer.contains("aurora_bytes_out_total 230"));
-        assert!(buffer.contains(r#"aurora_request_duration_seconds_bucket{le="0.001"} 2"#));
-        assert!(buffer.contains(r#"aurora_request_duration_seconds_bucket{le="+Inf"} 3"#));
-        assert!(buffer.contains("aurora_request_duration_seconds_count 3"));
-        assert!(buffer.contains(r#"aurora_gateway_duration_seconds_bucket{le="0.0005"} 2"#));
-        assert!(buffer.contains("aurora_gateway_duration_seconds_count 3"));
-        assert!(buffer.contains(r#"aurora_upstream_duration_seconds_bucket{le="0.001"} 2"#));
-        assert!(buffer.contains("aurora_upstream_duration_seconds_count 2"));
+        assert!(buffer.contains("aurora_compression_bytes_saved_total 512"));
+        assert!(buffer.contains("aurora_upstream_retries_total 3"));
+        assert!(buffer.contains(r#"aurora_request_duration_nanoseconds_bucket{le="1000000"} 2"#));
+        assert!(buffer.contains(r#"aurora_request_duration_nanoseconds_bucket{le="+Inf"} 3"#));
+        assert!(buffer.contains("aurora_request_duration_nanoseconds_sum 3100000"));
+        assert!(buffer.contains("aurora_request_duration_nanoseconds_count 3"));
+        assert!(buffer.contains(r#"aurora_gateway_duration_nanoseconds_bucket{le="500000"} 2"#));
+        assert!(buffer.contains("aurora_gateway_duration_nanoseconds_sum 2250000"));
+        assert!(buffer.contains("aurora_gateway_duration_nanoseconds_count 3"));
+        assert!(buffer.contains(r#"aurora_upstream_duration_nanoseconds_bucket{le="1000000"} 2"#));
+        assert!(buffer.contains("aurora_upstream_duration_nanoseconds_sum 850000"));
+        assert!(buffer.contains("aurora_upstream_duration_nanoseconds_count 2"));
         assert!(buffer.contains("aurora_requests_in_flight 1"));
         assert!(buffer.contains("aurora_ingress_rejected_total 1"));
         assert!(buffer.contains("aurora_cache_hits_total 1"));
+        assert!(buffer.contains("aurora_ffi_errors_total 1"));
         assert!(buffer.contains("aurora_config_reloads_total 1"));
         assert!(buffer.contains("aurora_config_reload_errors_total 1"));
         assert!(buffer.contains("aurora_active_generation 42"));

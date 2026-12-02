@@ -19,7 +19,8 @@ use super::counter::{GATEWAY_COUNTERS_LEN, add_gateway_counters};
 use super::global::GlobalMetrics;
 use super::shm::SharedMetricsArena;
 use super::slot::{
-    GatewaySlot, IDX_BYTES_IN, IDX_BYTES_OUT, IDX_GW_DUR_BASE, IDX_REQ_DUR_BASE, IDX_UP_DUR_BASE,
+    GatewaySlot, IDX_BYTES_IN, IDX_BYTES_OUT, IDX_COMPRESSION_BYTES_SAVED, IDX_GW_DUR_BASE,
+    IDX_REQ_DUR_BASE, IDX_UP_DUR_BASE,
 };
 use super::snapshot::{
     GatewaySnapshot, GlobalSnapshot, LatencyHistogramSnapshot, MetricsSnapshot,
@@ -298,6 +299,31 @@ impl MetricsStore {
         }
     }
 
+    /// Records an FFI boundary error or caught panic.
+    #[inline(always)]
+    pub fn ffi_error(&self) {
+        if self.single_writer {
+            // SAFETY: `own_slot` is owned exclusively by this single-writer worker.
+            unsafe { &*self.own_slot }.ffi_error_single_writer();
+        } else {
+            self.slot().ffi_error();
+        }
+    }
+
+    /// Records response payload bytes saved by egress compression.
+    #[inline(always)]
+    pub fn compression_bytes_saved(&self, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        if self.single_writer {
+            // SAFETY: `own_slot` is owned exclusively by this single-writer worker.
+            unsafe { &*self.own_slot }.compression_bytes_saved_single_writer(bytes);
+        } else {
+            self.slot().compression_bytes_saved(bytes);
+        }
+    }
+
     /// Returns the instantaneous total number of HTTP requests currently in flight across all slots and global gauge.
     #[inline]
     pub fn in_flight_count(&self) -> u64 {
@@ -320,21 +346,33 @@ impl MetricsStore {
         let mut requests_in_flight = global_ref.requests_in_flight.load(Ordering::Relaxed);
         let mut ingress_rejected_total = global_ref.ingress_rejected_total.load(Ordering::Relaxed);
         let mut cache_hits_total = global_ref.cache_hits_total.load(Ordering::Relaxed);
+        let mut ffi_errors_total = 0u64;
+        let mut upstream_retries = 0u64;
+        let mut req_sum_ns = 0u128;
+        let mut gw_sum_ns = 0u128;
+        let mut up_sum_ns = 0u128;
 
         for slot in self.slots_slice() {
             // Accumulate per-slot lifecycle counters before the mask-gated shortcut so
-            // in-flight requests and Phase 1 rejects/cache-hits remain visible prior to Phase 3 log.
+            // in-flight requests and Phase 1 rejects/cache-hits/FFI-errors remain visible prior to Phase 3 log.
             requests_in_flight =
                 requests_in_flight.saturating_add(slot.requests_in_flight.load(Ordering::Relaxed));
             ingress_rejected_total = ingress_rejected_total
                 .saturating_add(slot.ingress_rejected_total.load(Ordering::Relaxed));
             cache_hits_total =
                 cache_hits_total.saturating_add(slot.cache_hits_total.load(Ordering::Relaxed));
+            upstream_retries =
+                upstream_retries.saturating_add(slot.upstream_retries_total.load(Ordering::Relaxed));
+            ffi_errors_total =
+                ffi_errors_total.saturating_add(slot.ffi_errors_total.load(Ordering::Relaxed));
 
             let (slot_gw_mask, slot_up_mask) = slot.load_masks();
             let has_gw = GatewaySlot::has_any_bit(&slot_gw_mask);
             let has_up = GatewaySlot::has_any_bit(&slot_up_mask);
             if !has_gw && !has_up {
+                // Collect Phase 2 compression savings even if Phase 3 has not logged any completed request on this slot.
+                totals[IDX_COMPRESSION_BYTES_SAVED] = totals[IDX_COMPRESSION_BYTES_SAVED]
+                    .saturating_add(slot.counters[IDX_COMPRESSION_BYTES_SAVED].load(Ordering::Relaxed));
                 continue;
             }
             if has_gw {
@@ -352,6 +390,12 @@ impl MetricsStore {
             let mut temp = [0u64; GATEWAY_COUNTERS_LEN];
             slot.load_counters(&mut temp);
             add_gateway_counters(&mut totals, &temp);
+            req_sum_ns = req_sum_ns
+                .saturating_add(u128::from(slot.request_duration_sum_ns.load(Ordering::Relaxed)));
+            gw_sum_ns = gw_sum_ns
+                .saturating_add(u128::from(slot.gateway_duration_sum_ns.load(Ordering::Relaxed)));
+            up_sum_ns = up_sum_ns
+                .saturating_add(u128::from(slot.upstream_duration_sum_ns.load(Ordering::Relaxed)));
         }
 
         let req_buckets: [u64; 7] = [
@@ -389,15 +433,18 @@ impl MetricsStore {
             upstream_status_counts: up_counts,
             bytes_in: totals[IDX_BYTES_IN],
             bytes_out: totals[IDX_BYTES_OUT],
-            request_duration: LatencyHistogramSnapshot::from_disjoint(&req_buckets),
-            gateway_duration: LatencyHistogramSnapshot::from_disjoint(&gw_buckets),
-            upstream_duration: LatencyHistogramSnapshot::from_disjoint(&up_buckets),
+            compression_bytes_saved: totals[IDX_COMPRESSION_BYTES_SAVED],
+            upstream_retries,
+            request_duration: LatencyHistogramSnapshot::from_disjoint(&req_buckets, req_sum_ns),
+            gateway_duration: LatencyHistogramSnapshot::from_disjoint(&gw_buckets, gw_sum_ns),
+            upstream_duration: LatencyHistogramSnapshot::from_disjoint(&up_buckets, up_sum_ns),
         };
 
         let global = GlobalSnapshot {
             requests_in_flight,
             ingress_rejected_total,
             cache_hits_total,
+            ffi_errors_total,
             config_reloads_total: global_ref.config_reloads_total.load(Ordering::Relaxed),
             config_reload_errors: global_ref.config_reload_errors.load(Ordering::Relaxed),
             active_generation: global_ref.active_generation.load(Ordering::Acquire),

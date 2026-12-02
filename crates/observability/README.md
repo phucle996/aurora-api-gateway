@@ -9,7 +9,7 @@
     |
     |-- metrics     : GlobalMetrics (128B) + GatewaySlot[W] (8,576B each)
     |                 |-- SharedMetricsArena (MAP_SHARED | MAP_ANON across fork())
-    |                 |-- Branchless 3-layer ns histograms (request / gateway / upstream)
+    |                 |-- Branchless 3-layer ns histograms + exact `sum_ns` (request / gateway / upstream)
     |                 '-- Sparse 512-bit status masks + delta_since(&prev)
     |
     |-- telemetry   : TelemetryRecord (256B POD, 4 CLs, zero heap pointers)
@@ -56,6 +56,7 @@ let store = MetricsStore::from_shared_arena(metrics, 0);
 store.record_request(&RequestMetricsSample {
     http_status: 200,
     source: ResponseSource::Upstream,
+    upstream_retries: 0,
     bytes_in: 128,
     bytes_out: 1400,
     request_duration_ns: 420_000,
@@ -80,4 +81,4 @@ if tstore.has_subscribers() {
 - [ARCHITECTURE.md](./ARCHITECTURE.md) — Exact `#[repr(C, align(64))]` byte layouts, `const assert!` proofs, SWMR & Seqlock invariants, AVX2 Non-Temporal streaming pipeline, and Weyl sampling math.
 - [RUNBOOK.md](./RUNBOOK.md) — Master/worker `fork()` VMA ownership rules, memory footprint tables, subscriber backpressure & lag tuning, and troubleshooting.
 - [BENCHMARK.md](./BENCHMARK.md) — Verified `x86-64-v3` release assembly audit, complexity bounds, and links to empirical Dataplane v5 KVM benchmarks.
-- [TEST.md](./TEST.md) — Full observed `cargo test` (27 unit tests) and `cargo clippy` verification ledger.
+- [TEST.md](./TEST.md) — Full observed `cargo test` (28 unit tests) and `cargo clippy` verification ledger.

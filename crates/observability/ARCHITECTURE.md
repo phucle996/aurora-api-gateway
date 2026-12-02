@@ -28,8 +28,11 @@ Each worker slot spans `0x2180 = 8,576` bytes (`134` CPU cache lines) so adjacen
                                        [ 2.. 9]: request_duration_ns  (7 buckets: <=1ms..>1000ms)
                                        [ 9..16]: gateway_duration_ns  (7 buckets: <=100us..>50ms)
                                        [16..23]: upstream_duration_ns (7 buckets: <=1ms..>1000ms; Upstream only)
-                                       [    23]: padding word
-  0x0140 .. 0x0180   64 B  (1 CL)    requests_in_flight, ingress_rejected_total, cache_hits_total, _pad[5]
+                                       [    23]: compression_bytes_saved_total
+  0x0140 .. 0x0180   64 B  (1 CL)    lifecycle & sums (0 B padding):
+                                       requests_in_flight, ingress_rejected_total, cache_hits_total,
+                                       request_duration_sum_ns, gateway_duration_sum_ns, upstream_duration_sum_ns,
+                                       upstream_retries_total, ffi_errors_total
   0x0180 .. 0x1180   4 KiB (64 CL)   gateway_status_counts  [AtomicU64; 512] (codes 100..=599 + "other"@500)
   0x1180 .. 0x2180   4 KiB (64 CL)   upstream_status_counts [AtomicU64; 512]
 ```
@@ -43,8 +46,9 @@ Each worker slot spans `0x2180 = 8,576` bytes (`134` CPU cache lines) so adjacen
 
 ### 1.3 Snapshot Aggregation & `delta_since` (`metrics/snapshot.rs`)
 
-- **Lifecycle Pre-Accumulation**: `MetricsStore::snapshot()` aggregates `requests_in_flight`, `ingress_rejected_total`, and `cache_hits_total` across every slot **before** the mask-gated shortcut (`if !has_gw && !has_up { continue; }`) so active connections and Phase 1 rejects/cache hits stay visible before the first Phase 3 request completes.
+- **Lifecycle & Pre-Phase-3 Pre-Accumulation**: `MetricsStore::snapshot()` aggregates `requests_in_flight`, `ingress_rejected_total`, `cache_hits_total`, `upstream_retries_total`, and `ffi_errors_total` across every slot **before** the mask-gated shortcut (`if !has_gw && !has_up { ... continue; }`), and also collects `compression_bytes_saved` before `continue;` so active connections, Phase 1/2 actions, and FFI errors remain visible prior to Phase 3 log completion.
 - **Mask-Driven Bit-Scan**: `GatewaySlot::accumulate_status_counts` and `GatewaySnapshot::for_each_status` scan active bits using `word.trailing_zeros()` (`tzcnt`) and `word &= word - 1` (`blsr`).
+- **Widened Snapshot Sums (`u128`)**: While each worker's `GatewaySlot` retains compact `AtomicU64` accumulators inside CL 5 (`8,576 B` total slot), `MetricsStore::snapshot()` widens cross-worker `sum_ns` totals to `u128` (`LatencyHistogramSnapshot.sum_ns`) so aggregating many busy workers cannot clamp at `u64::MAX`.
 
 ---
 

@@ -9,12 +9,14 @@
 //!     |                      |-- [ 2..9  ] request_dur  (<=1ms..>1000ms)
 //!     |                      |-- [ 9..16 ] gateway_dur  (<=100us..>50ms)
 //!     |                      |-- [16..23 ] upstream_dur (<=1ms..>1000ms; Upstream only)
-//!     |                      '-- [  23   ] alignment pad (0)
-//!     |-- 0x0140..0x0180 : lifecycle              (64 B = 1 CL)
+//!     |                      '-- [  23   ] compression_bytes_saved_total
+//!     |-- 0x0140..0x0180 : lifecycle & dur sums   (64 B = 1 CL, 0 B padding)
 //!     |                      |-- requests_in_flight
 //!     |                      |-- ingress_rejected_total
 //!     |                      |-- cache_hits_total
-//!     |                      '-- _lifecycle_pad ([u64; 5], 40 B)
+//!     |                      |-- {request,gateway,upstream}_duration_sum_ns
+//!     |                      |-- upstream_retries_total
+//!     |                      '-- ffi_errors_total
 //!     |-- 0x0180..0x1180 : gateway_status_counts  ([AtomicU64; 512], 4 KiB = 64 CL)
 //!     '-- 0x1180..0x2180 : upstream_status_counts ([AtomicU64; 512], 4 KiB = 64 CL)
 //!
@@ -42,7 +44,7 @@ pub const IDX_BYTES_OUT: usize = 1;
 pub const IDX_REQ_DUR_BASE: usize = 2;
 pub const IDX_GW_DUR_BASE: usize = 9;
 pub const IDX_UP_DUR_BASE: usize = 16;
-pub const IDX_PAD: usize = 23;
+pub const IDX_COMPRESSION_BYTES_SAVED: usize = 23;
 
 #[inline(always)]
 pub(crate) const fn ms_latency_bucket_offset(ns: u64) -> usize {
@@ -88,7 +90,16 @@ pub struct GatewaySlot {
     pub ingress_rejected_total: AtomicU64,
     /// Phase 1 responses served from the HTTP cache on this worker slot.
     pub cache_hits_total: AtomicU64,
-    _lifecycle_pad: [u64; 5],
+    /// Cumulative end-to-end request duration sum in nanoseconds on this worker slot.
+    pub request_duration_sum_ns: AtomicU64,
+    /// Cumulative gateway-only processing overhead sum in nanoseconds on this worker slot.
+    pub gateway_duration_sum_ns: AtomicU64,
+    /// Cumulative upstream response duration sum in nanoseconds on this worker slot (`Upstream` only).
+    pub upstream_duration_sum_ns: AtomicU64,
+    /// Cumulative upstream peer retry attempts (`attempts - 1`) on this worker slot.
+    pub upstream_retries_total: AtomicU64,
+    /// Cumulative FFI boundary errors and caught panics on this worker slot.
+    pub ffi_errors_total: AtomicU64,
     /// Exact per-status monotonic request counters for gateway-originated responses (4 KiB = 64 CLs).
     pub gateway_status_counts: [AtomicU64; HTTP_STATUS_ARRAY_LEN],
     /// Exact per-status monotonic request counters for upstream-originated responses (4 KiB = 64 CLs).
@@ -100,6 +111,11 @@ const _: () = assert!(std::mem::offset_of!(GatewaySlot, gateway_status_mask) == 
 const _: () = assert!(std::mem::offset_of!(GatewaySlot, upstream_status_mask) == 64);
 const _: () = assert!(std::mem::offset_of!(GatewaySlot, counters) == 128);
 const _: () = assert!(std::mem::offset_of!(GatewaySlot, requests_in_flight) == 320);
+const _: () = assert!(std::mem::offset_of!(GatewaySlot, request_duration_sum_ns) == 344);
+const _: () = assert!(std::mem::offset_of!(GatewaySlot, gateway_duration_sum_ns) == 352);
+const _: () = assert!(std::mem::offset_of!(GatewaySlot, upstream_duration_sum_ns) == 360);
+const _: () = assert!(std::mem::offset_of!(GatewaySlot, upstream_retries_total) == 368);
+const _: () = assert!(std::mem::offset_of!(GatewaySlot, ffi_errors_total) == 376);
 const _: () = assert!(std::mem::offset_of!(GatewaySlot, gateway_status_counts) == 384);
 const _: () = assert!(std::mem::offset_of!(GatewaySlot, upstream_status_counts) == 4480);
 const _: () = assert!(std::mem::size_of::<GatewaySlot>() == 8576);
@@ -120,7 +136,11 @@ impl GatewaySlot {
             requests_in_flight: AtomicU64::new(0),
             ingress_rejected_total: AtomicU64::new(0),
             cache_hits_total: AtomicU64::new(0),
-            _lifecycle_pad: [0; 5],
+            request_duration_sum_ns: AtomicU64::new(0),
+            gateway_duration_sum_ns: AtomicU64::new(0),
+            upstream_duration_sum_ns: AtomicU64::new(0),
+            upstream_retries_total: AtomicU64::new(0),
+            ffi_errors_total: AtomicU64::new(0),
             gateway_status_counts: [const { AtomicU64::new(0) }; HTTP_STATUS_ARRAY_LEN],
             upstream_status_counts: [const { AtomicU64::new(0) }; HTTP_STATUS_ARRAY_LEN],
         }
@@ -146,13 +166,22 @@ impl GatewaySlot {
 
         let req_bucket = IDX_REQ_DUR_BASE + ms_latency_bucket_offset(sample.request_duration_ns);
         add_slot_u64::<ATOMIC_RMW>(&self.counters[req_bucket], 1);
+        add_slot_u64::<ATOMIC_RMW>(&self.request_duration_sum_ns, sample.request_duration_ns);
 
         let gw_bucket = IDX_GW_DUR_BASE + gw_latency_bucket_offset(sample.gateway_duration_ns);
         add_slot_u64::<ATOMIC_RMW>(&self.counters[gw_bucket], 1);
+        add_slot_u64::<ATOMIC_RMW>(&self.gateway_duration_sum_ns, sample.gateway_duration_ns);
 
         if sample.source == ResponseSource::Upstream {
             let up_bucket = IDX_UP_DUR_BASE + ms_latency_bucket_offset(sample.upstream_duration_ns);
             add_slot_u64::<ATOMIC_RMW>(&self.counters[up_bucket], 1);
+            add_slot_u64::<ATOMIC_RMW>(&self.upstream_duration_sum_ns, sample.upstream_duration_ns);
+        }
+        if sample.upstream_retries > 0 {
+            add_slot_u64::<ATOMIC_RMW>(
+                &self.upstream_retries_total,
+                u64::from(sample.upstream_retries),
+            );
         }
 
         // Publish bitmask last with Release so readers observing Acquire see prior counter stores.
@@ -236,6 +265,38 @@ impl GatewaySlot {
         let cur = self.cache_hits_total.load(Ordering::Relaxed);
         self.cache_hits_total
             .store(cur.wrapping_add(1), Ordering::Relaxed);
+    }
+
+    /// Records an FFI boundary error or caught panic (multi-writer atomic RMW).
+    #[inline(always)]
+    pub fn ffi_error(&self) {
+        self.ffi_errors_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Records an FFI boundary error or caught panic from the sole owning worker thread (SWMR, zero `lock`).
+    #[inline(always)]
+    pub fn ffi_error_single_writer(&self) {
+        let cur = self.ffi_errors_total.load(Ordering::Relaxed);
+        self.ffi_errors_total
+            .store(cur.wrapping_add(1), Ordering::Relaxed);
+    }
+
+    /// Records response payload bytes saved by egress compression (multi-writer atomic RMW).
+    #[inline(always)]
+    pub fn compression_bytes_saved(&self, bytes: u64) {
+        if bytes > 0 {
+            self.counters[IDX_COMPRESSION_BYTES_SAVED].fetch_add(bytes, Ordering::Relaxed);
+        }
+    }
+
+    /// Records response payload bytes saved by egress compression from the sole owning worker thread (SWMR, zero `lock`).
+    #[inline(always)]
+    pub fn compression_bytes_saved_single_writer(&self, bytes: u64) {
+        if bytes > 0 {
+            let cur = self.counters[IDX_COMPRESSION_BYTES_SAVED].load(Ordering::Relaxed);
+            self.counters[IDX_COMPRESSION_BYTES_SAVED]
+                .store(cur.wrapping_add(bytes), Ordering::Relaxed);
+        }
     }
 
     /// Loads both 8-word status bitmasks using `Acquire` ordering.

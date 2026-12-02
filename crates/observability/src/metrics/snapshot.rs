@@ -5,11 +5,11 @@
 //!     |-- GatewaySnapshot
 //!     |     |-- gateway_status_mask  [u64; 8] + gateway_status_counts  Box<[u64; 501]>
 //!     |     |-- upstream_status_mask [u64; 8] + upstream_status_counts Box<[u64; 501]>
-//!     |     |-- bytes_in, bytes_out
+//!     |     |-- bytes_in, bytes_out, compression_bytes_saved, upstream_retries
 //!     |     '-- {request,gateway,upstream}_duration: LatencyHistogramSnapshot
 //!     '-- GlobalSnapshot
 //!           (requests_in_flight, ingress_rejected_total, cache_hits_total,
-//!            config_reloads_total, config_reload_errors, active_generation)
+//!            ffi_errors_total, config_reloads_total, config_reload_errors, active_generation)
 //!
 //!   snapshot.delta_since(&prev)
 //!     |-- Monotonic exact HTTP status counts & cumulative histogram buckets -> saturating_sub
@@ -21,10 +21,11 @@ use super::types::{
     http_status_to_slot, slot_to_http_status,
 };
 
-/// Point-in-time snapshot of a 7-bucket latency histogram.
+/// Point-in-time snapshot of a 7-bucket latency histogram with 128-bit nanosecond cumulative sum.
 ///
 /// `le_b0..le_b5` are cumulative bucket counts; `gt_b5` holds observations strictly above
-/// the highest finite bound (`total() == le_b5 + gt_b5`).
+/// the highest finite bound (`total() == le_b5 + gt_b5`), and `sum_ns` tracks cumulative nanoseconds
+/// widened to `u128` across worker slots.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct LatencyHistogramSnapshot {
     pub le_b0: u64,
@@ -34,12 +35,13 @@ pub struct LatencyHistogramSnapshot {
     pub le_b4: u64,
     pub le_b5: u64,
     pub gt_b5: u64,
+    pub sum_ns: u128,
 }
 
 impl LatencyHistogramSnapshot {
-    /// Builds a cumulative snapshot from 7 disjoint per-bucket counts `[b0..b5, gt_b5]`.
+    /// Builds a cumulative snapshot from 7 disjoint per-bucket counts `[b0..b5, gt_b5]` and 128-bit nanosecond sum.
     #[inline]
-    pub const fn from_disjoint(buckets: &[u64; 7]) -> Self {
+    pub const fn from_disjoint(buckets: &[u64; 7], sum_ns: u128) -> Self {
         let le_b0 = buckets[0];
         let le_b1 = le_b0.saturating_add(buckets[1]);
         let le_b2 = le_b1.saturating_add(buckets[2]);
@@ -54,6 +56,7 @@ impl LatencyHistogramSnapshot {
             le_b4,
             le_b5,
             gt_b5: buckets[6],
+            sum_ns,
         }
     }
 
@@ -88,6 +91,7 @@ impl LatencyHistogramSnapshot {
             le_b4: self.le_b4.saturating_sub(prev.le_b4),
             le_b5: self.le_b5.saturating_sub(prev.le_b5),
             gt_b5: self.gt_b5.saturating_sub(prev.gt_b5),
+            sum_ns: self.sum_ns.saturating_sub(prev.sum_ns),
         }
     }
 }
@@ -126,6 +130,8 @@ pub struct GatewaySnapshot {
     pub upstream_status_counts: Box<[u64; HTTP_STATUS_ARRAY_LEN]>,
     pub bytes_in: u64,
     pub bytes_out: u64,
+    pub compression_bytes_saved: u64,
+    pub upstream_retries: u64,
     pub request_duration: LatencyHistogramSnapshot,
     pub gateway_duration: LatencyHistogramSnapshot,
     pub upstream_duration: LatencyHistogramSnapshot,
@@ -147,6 +153,8 @@ impl GatewaySnapshot {
             upstream_status_counts: Box::new([0; HTTP_STATUS_ARRAY_LEN]),
             bytes_in: 0,
             bytes_out: 0,
+            compression_bytes_saved: 0,
+            upstream_retries: 0,
             request_duration: LatencyHistogramSnapshot::default(),
             gateway_duration: LatencyHistogramSnapshot::default(),
             upstream_duration: LatencyHistogramSnapshot::default(),
@@ -227,6 +235,10 @@ impl GatewaySnapshot {
             upstream_status_counts,
             bytes_in: self.bytes_in.saturating_sub(prev.bytes_in),
             bytes_out: self.bytes_out.saturating_sub(prev.bytes_out),
+            compression_bytes_saved: self
+                .compression_bytes_saved
+                .saturating_sub(prev.compression_bytes_saved),
+            upstream_retries: self.upstream_retries.saturating_sub(prev.upstream_retries),
             request_duration: self.request_duration.delta_since(&prev.request_duration),
             gateway_duration: self.gateway_duration.delta_since(&prev.gateway_duration),
             upstream_duration: self.upstream_duration.delta_since(&prev.upstream_duration),
@@ -243,6 +255,8 @@ pub struct GlobalSnapshot {
     pub ingress_rejected_total: u64,
     /// Phase 1 HTTP cache hits (counter).
     pub cache_hits_total: u64,
+    /// FFI boundary errors and caught panics across ingress/egress/log phases (counter).
+    pub ffi_errors_total: u64,
     /// Total configuration reload cycles applied (counter).
     pub config_reloads_total: u64,
     /// Total failed configuration reload attempts (counter).
@@ -261,6 +275,7 @@ impl GlobalSnapshot {
                 .ingress_rejected_total
                 .saturating_sub(prev.ingress_rejected_total),
             cache_hits_total: self.cache_hits_total.saturating_sub(prev.cache_hits_total),
+            ffi_errors_total: self.ffi_errors_total.saturating_sub(prev.ffi_errors_total),
             config_reloads_total: self
                 .config_reloads_total
                 .saturating_sub(prev.config_reloads_total),

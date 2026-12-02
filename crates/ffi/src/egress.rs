@@ -18,6 +18,7 @@ use crate::abi::{
 use crate::lifecycle::load_active_space;
 use aurora_engine::header::HeaderView;
 use aurora_engine::{Body, L7Response, RequestState};
+use aurora_observability::global_metrics_ref;
 use aurora_plugin::EGRESS_FLAG_BODY;
 use bytes::Bytes;
 use http::{StatusCode, Version};
@@ -34,12 +35,14 @@ pub unsafe extern "C" fn aurora_phase_egress(
     out_ptr: *mut AuroraEgressOutcome,
 ) -> u32 {
     if out_ptr.is_null() {
+        global_metrics_ref().ffi_error();
         return 1;
     }
     unsafe {
         std::ptr::write_bytes(out_ptr, 0, 1);
     }
     if in_ptr.is_null() {
+        global_metrics_ref().ffi_error();
         return 1;
     }
 
@@ -47,8 +50,13 @@ pub unsafe extern "C" fn aurora_phase_egress(
         run_egress_inner(&*in_ptr, &mut *out_ptr)
     }));
     match res {
-        Ok(rc) => rc,
+        Ok(0) => 0,
+        Ok(rc) => {
+            global_metrics_ref().ffi_error();
+            rc
+        }
         Err(_) => {
+            global_metrics_ref().ffi_error();
             unsafe {
                 std::ptr::write_bytes(out_ptr, 0, 1);
             }
@@ -264,6 +272,7 @@ unsafe fn run_egress_body(
         let dst = unsafe { alloc(input.alloc_ctx, new_body.len()) };
         if dst.is_null() {
             // Fail open before applying compression headers so raw body never ships with Content-Encoding.
+            global_metrics_ref().ffi_error();
             out.action = AURORA_EGRESS_PASSTHROUGH;
             return 0;
         }
@@ -293,6 +302,10 @@ unsafe fn run_egress_body(
         out.out_body = std::ptr::null_mut();
         out.out_body_len = 0;
         return 1;
+    }
+    let saved_bytes = raw_body.len().saturating_sub(new_body.len());
+    if mutated && saved_bytes > 0 {
+        global_metrics_ref().compression_bytes_saved(saved_bytes as u64);
     }
     if mutated || out.headers_count > 0 {
         out.action = AURORA_EGRESS_MUTATED;
