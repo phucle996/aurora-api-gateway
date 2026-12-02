@@ -279,13 +279,13 @@ static AURORA_NOINLINE ngx_int_t buffer_egress_body_chunks(ngx_http_request_t *r
         return hrc;
       }
       if (ctx->buffered_head != NULL) {
-        ctx->buffered_tail->next = in;
+        ctx->buffered_tail->next = cl;
         ngx_chain_t *all         = ctx->buffered_head;
         ctx->buffered_head       = NULL;
         ctx->buffered_tail       = NULL;
         return ngx_http_next_body_filter(r, all);
       }
-      return ngx_http_next_body_filter(r, in);
+      return ngx_http_next_body_filter(r, cl);
     }
 
     if (blen > 0 || buf_last) {
@@ -297,6 +297,8 @@ static AURORA_NOINLINE ngx_int_t buffer_egress_body_chunks(ngx_http_request_t *r
           return NGX_ERROR;
         }
         ngx_memcpy(copy, cl->buf->pos, blen);
+        /* Advance source buffer pos to last so ngx_event_pipe can recycle busy upstream buffers. */
+        cl->buf->pos = cl->buf->last;
       }
       ngx_buf_t *nb = ngx_calloc_buf(r->pool);
       if (nb == NULL) {
