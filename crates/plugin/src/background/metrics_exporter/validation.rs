@@ -247,7 +247,7 @@ mod tests {
                     "mode": "push",
                     "etp_id": "otlp-main",
                     "interval_secs": 15,
-                    "service_name": "velda-edge"
+                    "service_name": "aurora-edge"
                 },
                 {
                     "mode": "push",

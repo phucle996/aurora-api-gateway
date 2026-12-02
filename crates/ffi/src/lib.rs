@@ -13,8 +13,8 @@ pub use ingress::{
     aurora_sha256_update,
 };
 pub use lifecycle::{
-    aurora_abi_version, aurora_policy_generation, aurora_policy_sync, aurora_process_exit,
-    aurora_process_init, aurora_shm_publish_bundle,
+    aurora_abi_version, aurora_master_exit, aurora_master_init, aurora_policy_generation,
+    aurora_policy_sync, aurora_process_exit, aurora_process_init, aurora_shm_publish_bundle,
 };
 pub use log::{
     aurora_in_flight_count, aurora_in_flight_enter, aurora_in_flight_leave, aurora_phase_log,

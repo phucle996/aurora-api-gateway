@@ -1,6 +1,9 @@
 //! Phase 3 Hook: `aurora_phase_log` & In-Flight Counter (`ffi::log`).
 //!
 //! ```text
+//!   aurora_in_flight_enter/leave() -> MetricsStore.own_slot (SWMR, zero `lock`)
+//!   aurora_in_flight_count()       -> MetricsStore.in_flight_count() (global + all slots)
+//!
 //!   NGX_HTTP_LOG_PHASE -> aurora_phase_log(&AuroraLogInput)
 //!     |-- flags & GATEWAY_RESPONSE -> ResponseSource::Gateway | Upstream
 //!     |-- duration/gateway/upstream_us * 1000 -> RequestMetricsSample -> MetricsStore (SWMR)
@@ -17,30 +20,17 @@ use aurora_observability::{
 
 #[unsafe(no_mangle)]
 pub extern "C" fn aurora_in_flight_enter() {
-    let m = global_metrics_ref();
-    if m.is_single_writer() {
-        m.global().request_enter_local();
-    } else {
-        m.global().request_enter();
-    }
+    global_metrics_ref().request_enter();
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn aurora_in_flight_leave() {
-    let m = global_metrics_ref();
-    if m.is_single_writer() {
-        m.global().request_leave_local();
-    } else {
-        m.global().request_leave();
-    }
+    global_metrics_ref().request_leave();
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn aurora_in_flight_count() -> u64 {
-    global_metrics_ref()
-        .global()
-        .requests_in_flight
-        .load(std::sync::atomic::Ordering::Relaxed)
+    global_metrics_ref().in_flight_count()
 }
 
 /// Outlined telemetry path keeps the 256 B `TelemetryRecord` frame, UTF-8 decoding,

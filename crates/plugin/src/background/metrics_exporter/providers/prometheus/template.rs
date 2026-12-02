@@ -2,9 +2,9 @@
 //!
 //! ```text
 //!   [Runtime: format_snapshot_into(snapshot, buf, max_bytes)]
-//!     |-- velda_http_requests_total{source="gateway|upstream",code="100..599|other"} [bit-scan]
-//!     |-- velda_bytes_in_total / velda_bytes_out_total
-//!     |-- velda_{request,gateway,upstream}_duration_seconds_{bucket,count}
+//!     |-- aurora_http_requests_total{source="gateway|upstream",code="100..599|other"} [bit-scan]
+//!     |-- aurora_bytes_in_total / aurora_bytes_out_total
+//!     |-- aurora_{request,gateway,upstream}_duration_seconds_{bucket,count}
 //!     '-- 6 GlobalSnapshot gauges/counters
 //! ```
 
@@ -20,97 +20,97 @@ use crate::error::PluginError;
 // ============================================================================
 
 const HELP_TYPE_HTTP_REQUESTS: &[u8] = b"\
-# HELP velda_http_requests_total Total HTTP requests served partitioned by response source and status code.\n\
-# TYPE velda_http_requests_total counter\n";
+# HELP aurora_http_requests_total Total HTTP requests served partitioned by response source and status code.\n\
+# TYPE aurora_http_requests_total counter\n";
 
-const PREFIX_HTTP_GATEWAY: &[u8] = b"velda_http_requests_total{source=\"gateway\",code=\"";
-const PREFIX_HTTP_UPSTREAM: &[u8] = b"velda_http_requests_total{source=\"upstream\",code=\"";
+const PREFIX_HTTP_GATEWAY: &[u8] = b"aurora_http_requests_total{source=\"gateway\",code=\"";
+const PREFIX_HTTP_UPSTREAM: &[u8] = b"aurora_http_requests_total{source=\"upstream\",code=\"";
 
 const SKELETON_BYTES_IN: &[u8] = b"\
-# HELP velda_bytes_in_total Total request payload bytes received from downstream clients.\n\
-# TYPE velda_bytes_in_total counter\n\
-velda_bytes_in_total ";
+# HELP aurora_bytes_in_total Total request payload bytes received from downstream clients.\n\
+# TYPE aurora_bytes_in_total counter\n\
+aurora_bytes_in_total ";
 
 const SKELETON_BYTES_OUT: &[u8] = b"\
-# HELP velda_bytes_out_total Total response payload bytes transmitted to downstream clients.\n\
-# TYPE velda_bytes_out_total counter\n\
-velda_bytes_out_total ";
+# HELP aurora_bytes_out_total Total response payload bytes transmitted to downstream clients.\n\
+# TYPE aurora_bytes_out_total counter\n\
+aurora_bytes_out_total ";
 
 const HELP_TYPE_REQUEST_DURATION: &[u8] = b"\
-# HELP velda_request_duration_seconds End-to-end HTTP request duration latency histogram in seconds.\n\
-# TYPE velda_request_duration_seconds histogram\n";
+# HELP aurora_request_duration_seconds End-to-end HTTP request duration latency histogram in seconds.\n\
+# TYPE aurora_request_duration_seconds histogram\n";
 
 const REQ_DUR_BUCKETS: [&[u8]; 7] = [
-    b"velda_request_duration_seconds_bucket{le=\"0.001\"} ",
-    b"velda_request_duration_seconds_bucket{le=\"0.005\"} ",
-    b"velda_request_duration_seconds_bucket{le=\"0.01\"} ",
-    b"velda_request_duration_seconds_bucket{le=\"0.05\"} ",
-    b"velda_request_duration_seconds_bucket{le=\"0.25\"} ",
-    b"velda_request_duration_seconds_bucket{le=\"1.0\"} ",
-    b"velda_request_duration_seconds_bucket{le=\"+Inf\"} ",
+    b"aurora_request_duration_seconds_bucket{le=\"0.001\"} ",
+    b"aurora_request_duration_seconds_bucket{le=\"0.005\"} ",
+    b"aurora_request_duration_seconds_bucket{le=\"0.01\"} ",
+    b"aurora_request_duration_seconds_bucket{le=\"0.05\"} ",
+    b"aurora_request_duration_seconds_bucket{le=\"0.25\"} ",
+    b"aurora_request_duration_seconds_bucket{le=\"1.0\"} ",
+    b"aurora_request_duration_seconds_bucket{le=\"+Inf\"} ",
 ];
-const REQ_DUR_COUNT: &[u8] = b"velda_request_duration_seconds_count ";
+const REQ_DUR_COUNT: &[u8] = b"aurora_request_duration_seconds_count ";
 
 const HELP_TYPE_GATEWAY_DURATION: &[u8] = b"\
-# HELP velda_gateway_duration_seconds Gateway processing overhead duration latency histogram in seconds.\n\
-# TYPE velda_gateway_duration_seconds histogram\n";
+# HELP aurora_gateway_duration_seconds Gateway processing overhead duration latency histogram in seconds.\n\
+# TYPE aurora_gateway_duration_seconds histogram\n";
 
 const GW_DUR_BUCKETS: [&[u8]; 7] = [
-    b"velda_gateway_duration_seconds_bucket{le=\"0.0001\"} ",
-    b"velda_gateway_duration_seconds_bucket{le=\"0.0005\"} ",
-    b"velda_gateway_duration_seconds_bucket{le=\"0.001\"} ",
-    b"velda_gateway_duration_seconds_bucket{le=\"0.005\"} ",
-    b"velda_gateway_duration_seconds_bucket{le=\"0.01\"} ",
-    b"velda_gateway_duration_seconds_bucket{le=\"0.05\"} ",
-    b"velda_gateway_duration_seconds_bucket{le=\"+Inf\"} ",
+    b"aurora_gateway_duration_seconds_bucket{le=\"0.0001\"} ",
+    b"aurora_gateway_duration_seconds_bucket{le=\"0.0005\"} ",
+    b"aurora_gateway_duration_seconds_bucket{le=\"0.001\"} ",
+    b"aurora_gateway_duration_seconds_bucket{le=\"0.005\"} ",
+    b"aurora_gateway_duration_seconds_bucket{le=\"0.01\"} ",
+    b"aurora_gateway_duration_seconds_bucket{le=\"0.05\"} ",
+    b"aurora_gateway_duration_seconds_bucket{le=\"+Inf\"} ",
 ];
-const GW_DUR_COUNT: &[u8] = b"velda_gateway_duration_seconds_count ";
+const GW_DUR_COUNT: &[u8] = b"aurora_gateway_duration_seconds_count ";
 
 const HELP_TYPE_UPSTREAM_DURATION: &[u8] = b"\
-# HELP velda_upstream_duration_seconds Upstream peer response duration latency histogram in seconds.\n\
-# TYPE velda_upstream_duration_seconds histogram\n";
+# HELP aurora_upstream_duration_seconds Upstream peer response duration latency histogram in seconds.\n\
+# TYPE aurora_upstream_duration_seconds histogram\n";
 
 const UP_DUR_BUCKETS: [&[u8]; 7] = [
-    b"velda_upstream_duration_seconds_bucket{le=\"0.001\"} ",
-    b"velda_upstream_duration_seconds_bucket{le=\"0.005\"} ",
-    b"velda_upstream_duration_seconds_bucket{le=\"0.01\"} ",
-    b"velda_upstream_duration_seconds_bucket{le=\"0.05\"} ",
-    b"velda_upstream_duration_seconds_bucket{le=\"0.25\"} ",
-    b"velda_upstream_duration_seconds_bucket{le=\"1.0\"} ",
-    b"velda_upstream_duration_seconds_bucket{le=\"+Inf\"} ",
+    b"aurora_upstream_duration_seconds_bucket{le=\"0.001\"} ",
+    b"aurora_upstream_duration_seconds_bucket{le=\"0.005\"} ",
+    b"aurora_upstream_duration_seconds_bucket{le=\"0.01\"} ",
+    b"aurora_upstream_duration_seconds_bucket{le=\"0.05\"} ",
+    b"aurora_upstream_duration_seconds_bucket{le=\"0.25\"} ",
+    b"aurora_upstream_duration_seconds_bucket{le=\"1.0\"} ",
+    b"aurora_upstream_duration_seconds_bucket{le=\"+Inf\"} ",
 ];
-const UP_DUR_COUNT: &[u8] = b"velda_upstream_duration_seconds_count ";
+const UP_DUR_COUNT: &[u8] = b"aurora_upstream_duration_seconds_count ";
 
 // Global L7 & Control-Plane Skeletons
 const SKELETON_REQUESTS_IN_FLIGHT: &[u8] = b"\
-# HELP velda_requests_in_flight Current number of HTTP requests in flight.\n\
-# TYPE velda_requests_in_flight gauge\n\
-velda_requests_in_flight ";
+# HELP aurora_requests_in_flight Current number of HTTP requests in flight.\n\
+# TYPE aurora_requests_in_flight gauge\n\
+aurora_requests_in_flight ";
 
 const SKELETON_INGRESS_REJECTED: &[u8] = b"\
-# HELP velda_ingress_rejected_total Total requests terminated by Phase 1 ingress plugins.\n\
-# TYPE velda_ingress_rejected_total counter\n\
-velda_ingress_rejected_total ";
+# HELP aurora_ingress_rejected_total Total requests terminated by Phase 1 ingress plugins.\n\
+# TYPE aurora_ingress_rejected_total counter\n\
+aurora_ingress_rejected_total ";
 
 const SKELETON_CACHE_HITS: &[u8] = b"\
-# HELP velda_cache_hits_total Total Phase 1 HTTP cache hits.\n\
-# TYPE velda_cache_hits_total counter\n\
-velda_cache_hits_total ";
+# HELP aurora_cache_hits_total Total Phase 1 HTTP cache hits.\n\
+# TYPE aurora_cache_hits_total counter\n\
+aurora_cache_hits_total ";
 
 const SKELETON_CONFIG_RELOADS: &[u8] = b"\
-# HELP velda_config_reloads_total Total configuration reload cycles performed.\n\
-# TYPE velda_config_reloads_total counter\n\
-velda_config_reloads_total ";
+# HELP aurora_config_reloads_total Total configuration reload cycles performed.\n\
+# TYPE aurora_config_reloads_total counter\n\
+aurora_config_reloads_total ";
 
 const SKELETON_CONFIG_ERRORS: &[u8] = b"\
-# HELP velda_config_reload_errors_total Total failed configuration reload cycles.\n\
-# TYPE velda_config_reload_errors_total counter\n\
-velda_config_reload_errors_total ";
+# HELP aurora_config_reload_errors_total Total failed configuration reload cycles.\n\
+# TYPE aurora_config_reload_errors_total counter\n\
+aurora_config_reload_errors_total ";
 
 const SKELETON_ACTIVE_GENERATION: &[u8] = b"\
-# HELP velda_active_generation Active compiled gateway bundle generation.\n\
-# TYPE velda_active_generation gauge\n\
-velda_active_generation ";
+# HELP aurora_active_generation Active compiled gateway bundle generation.\n\
+# TYPE aurora_active_generation gauge\n\
+aurora_active_generation ";
 
 #[inline(always)]
 fn write_metric_u64(buf: &mut Vec<u8>, prefix: &[u8], val: u64) {
@@ -335,27 +335,27 @@ mod tests {
         let mut buffer = String::with_capacity(8 * 1024);
         format_snapshot(&snapshot, &mut buffer, 1024 * 1024).expect("Formatting should succeed");
 
-        assert!(buffer.contains(r#"velda_http_requests_total{source="upstream",code="200"} 1"#));
-        assert!(buffer.contains(r#"velda_http_requests_total{source="upstream",code="other"} 1"#));
-        assert!(buffer.contains(r#"velda_http_requests_total{source="gateway",code="429"} 1"#));
-        assert!(!buffer.contains("velda_requests_total"));
+        assert!(buffer.contains(r#"aurora_http_requests_total{source="upstream",code="200"} 1"#));
+        assert!(buffer.contains(r#"aurora_http_requests_total{source="upstream",code="other"} 1"#));
+        assert!(buffer.contains(r#"aurora_http_requests_total{source="gateway",code="429"} 1"#));
+        assert!(!buffer.contains("aurora_requests_total"));
         assert!(!buffer.contains("status_class"));
         assert!(!buffer.contains("internal_status"));
-        assert!(buffer.contains("velda_bytes_in_total 150"));
-        assert!(buffer.contains("velda_bytes_out_total 230"));
-        assert!(buffer.contains(r#"velda_request_duration_seconds_bucket{le="0.001"} 2"#));
-        assert!(buffer.contains(r#"velda_request_duration_seconds_bucket{le="+Inf"} 3"#));
-        assert!(buffer.contains("velda_request_duration_seconds_count 3"));
-        assert!(buffer.contains(r#"velda_gateway_duration_seconds_bucket{le="0.0005"} 2"#));
-        assert!(buffer.contains("velda_gateway_duration_seconds_count 3"));
-        assert!(buffer.contains(r#"velda_upstream_duration_seconds_bucket{le="0.001"} 2"#));
-        assert!(buffer.contains("velda_upstream_duration_seconds_count 2"));
-        assert!(buffer.contains("velda_requests_in_flight 1"));
-        assert!(buffer.contains("velda_ingress_rejected_total 1"));
-        assert!(buffer.contains("velda_cache_hits_total 1"));
-        assert!(buffer.contains("velda_config_reloads_total 1"));
-        assert!(buffer.contains("velda_config_reload_errors_total 1"));
-        assert!(buffer.contains("velda_active_generation 42"));
+        assert!(buffer.contains("aurora_bytes_in_total 150"));
+        assert!(buffer.contains("aurora_bytes_out_total 230"));
+        assert!(buffer.contains(r#"aurora_request_duration_seconds_bucket{le="0.001"} 2"#));
+        assert!(buffer.contains(r#"aurora_request_duration_seconds_bucket{le="+Inf"} 3"#));
+        assert!(buffer.contains("aurora_request_duration_seconds_count 3"));
+        assert!(buffer.contains(r#"aurora_gateway_duration_seconds_bucket{le="0.0005"} 2"#));
+        assert!(buffer.contains("aurora_gateway_duration_seconds_count 3"));
+        assert!(buffer.contains(r#"aurora_upstream_duration_seconds_bucket{le="0.001"} 2"#));
+        assert!(buffer.contains("aurora_upstream_duration_seconds_count 2"));
+        assert!(buffer.contains("aurora_requests_in_flight 1"));
+        assert!(buffer.contains("aurora_ingress_rejected_total 1"));
+        assert!(buffer.contains("aurora_cache_hits_total 1"));
+        assert!(buffer.contains("aurora_config_reloads_total 1"));
+        assert!(buffer.contains("aurora_config_reload_errors_total 1"));
+        assert!(buffer.contains("aurora_active_generation 42"));
     }
 
     #[test]

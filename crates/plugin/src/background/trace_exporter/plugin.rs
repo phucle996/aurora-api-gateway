@@ -98,6 +98,11 @@ impl BackgroundPlugin for TraceExporterPlugin {
     }
 
     #[inline(always)]
+    fn scope(&self) -> crate::background::BackgroundScope {
+        crate::background::BackgroundScope::NodeSingleton
+    }
+
+    #[inline(always)]
     fn capability(&self) -> PluginCapability {
         PluginCapability::default()
     }

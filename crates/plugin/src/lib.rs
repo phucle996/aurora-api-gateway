@@ -20,7 +20,7 @@ pub mod task;
 pub mod validation;
 pub(crate) mod wire_baked;
 
-pub use background::{BackgroundPlane, BackgroundPlugin};
+pub use background::{BackgroundPlane, BackgroundPlugin, BackgroundScope};
 pub use bundle::{
     BUNDLE_SCHEMA_VERSION, BUNDLE_SHM_WIRE_MAGIC, CompiledBundlePayload, CompiledBundleSnapshot,
     CompiledGatewaySpace, CompiledRoutePlan, DEFAULT_MAX_COMPRESS_BODY_BYTES, EGRESS_FLAG_BODY,
@@ -31,8 +31,8 @@ pub use bundle::{
 pub use capability::{AccessLevel, Direction, PluginCapability, SupportedProtocols};
 pub use config::{OutboundTlsConfig, PluginConfig};
 pub use coordinator::{
-    PluginTaskState, RunningPluginTask, create_plugin_task_state, reconcile_plugin_tasks,
-    shutdown_plugin_tasks,
+    PluginTaskState, RunningPluginTask, WorkerTopology, create_plugin_task_state,
+    reconcile_plugin_tasks, reconcile_plugin_tasks_for_worker, shutdown_plugin_tasks,
 };
 pub use egress::{EgressPlugin, run_egress_plugins, run_post_response_plugins};
 pub use error::PluginError;

@@ -251,7 +251,7 @@ impl OtlpProtoTemplate {
         let resource = Resource {
             attributes: vec![
                 KeyValue::new_string("service.name", service_name),
-                KeyValue::new_string("telemetry.sdk.name", "velda-edge"),
+                KeyValue::new_string("telemetry.sdk.name", "aurora-edge"),
                 KeyValue::new_string("telemetry.sdk.language", "rust"),
             ],
             dropped_attributes_count: 0,
@@ -264,7 +264,7 @@ impl OtlpProtoTemplate {
 
         // 2. Pre-bake InstrumentationScope field inside ScopeMetrics (tag 1: 0x0a)
         let scope = InstrumentationScope {
-            name: "velda-edge".to_string(),
+            name: "aurora-edge".to_string(),
             version: env!("CARGO_PKG_VERSION").to_string(),
             attributes: Vec::new(),
             dropped_attributes_count: 0,
@@ -275,9 +275,9 @@ impl OtlpProtoTemplate {
         write_len_field(&mut scope_header, 0x0a, scope_encoded.len());
         scope_header.extend_from_slice(&scope_encoded);
 
-        // 3. Pre-bake Metric 0 metadata prefix (`velda_http_requests_total` sparse exact HTTP Sum)
+        // 3. Pre-bake Metric 0 metadata prefix (`aurora_http_requests_total` sparse exact HTTP Sum)
         let metric0_stub = Metric {
-            name: "velda_http_requests_total".to_string(),
+            name: "aurora_http_requests_total".to_string(),
             description: "Total HTTP requests served partitioned by response source and status code"
                 .to_string(),
             unit: "1".to_string(),
@@ -306,7 +306,7 @@ impl OtlpProtoTemplate {
             scope: None,
             metrics: vec![
                 Metric {
-                    name: "velda.bytes_in_total".to_string(),
+                    name: "aurora.bytes_in_total".to_string(),
                     description: "Total request payload bytes received from downstream clients"
                         .to_string(),
                     unit: "By".to_string(),
@@ -317,7 +317,7 @@ impl OtlpProtoTemplate {
                     })),
                 },
                 Metric {
-                    name: "velda.bytes_out_total".to_string(),
+                    name: "aurora.bytes_out_total".to_string(),
                     description: "Total response payload bytes transmitted to downstream clients"
                         .to_string(),
                     unit: "By".to_string(),
@@ -328,7 +328,7 @@ impl OtlpProtoTemplate {
                     })),
                 },
                 Metric {
-                    name: "velda.requests_in_flight".to_string(),
+                    name: "aurora.requests_in_flight".to_string(),
                     description: "Current number of HTTP requests in flight".to_string(),
                     unit: "1".to_string(),
                     data: Some(metric::Data::Gauge(Gauge {
@@ -336,7 +336,7 @@ impl OtlpProtoTemplate {
                     })),
                 },
                 Metric {
-                    name: "velda.ingress_rejected_total".to_string(),
+                    name: "aurora.ingress_rejected_total".to_string(),
                     description: "Total requests terminated by Phase 1 ingress plugins".to_string(),
                     unit: "1".to_string(),
                     data: Some(metric::Data::Sum(Sum {
@@ -346,7 +346,7 @@ impl OtlpProtoTemplate {
                     })),
                 },
                 Metric {
-                    name: "velda.cache_hits_total".to_string(),
+                    name: "aurora.cache_hits_total".to_string(),
                     description: "Total Phase 1 HTTP cache hits".to_string(),
                     unit: "1".to_string(),
                     data: Some(metric::Data::Sum(Sum {
@@ -356,7 +356,7 @@ impl OtlpProtoTemplate {
                     })),
                 },
                 Metric {
-                    name: "velda.config_reloads_total".to_string(),
+                    name: "aurora.config_reloads_total".to_string(),
                     description: "Total configuration reload cycles performed".to_string(),
                     unit: "1".to_string(),
                     data: Some(metric::Data::Sum(Sum {
@@ -366,7 +366,7 @@ impl OtlpProtoTemplate {
                     })),
                 },
                 Metric {
-                    name: "velda.config_reload_errors_total".to_string(),
+                    name: "aurora.config_reload_errors_total".to_string(),
                     description: "Total failed configuration reload cycles".to_string(),
                     unit: "1".to_string(),
                     data: Some(metric::Data::Sum(Sum {
@@ -376,7 +376,7 @@ impl OtlpProtoTemplate {
                     })),
                 },
                 Metric {
-                    name: "velda.active_generation".to_string(),
+                    name: "aurora.active_generation".to_string(),
                     description: "Active compiled gateway bundle generation".to_string(),
                     unit: "1".to_string(),
                     data: Some(metric::Data::Gauge(Gauge {
@@ -395,21 +395,21 @@ impl OtlpProtoTemplate {
         let ms_bounds = [0.001, 0.005, 0.01, 0.05, 0.25, 1.0];
         let gw_bounds = [0.0001, 0.0005, 0.001, 0.005, 0.01, 0.05];
         static_metrics_wire.extend_from_slice(&encode_histogram_metric_framed(
-            "velda.request_duration_seconds",
+            "aurora.request_duration_seconds",
             "End-to-end HTTP request duration latency histogram",
             agg_proto,
             0,
             &ms_bounds,
         ));
         static_metrics_wire.extend_from_slice(&encode_histogram_metric_framed(
-            "velda.gateway_duration_seconds",
+            "aurora.gateway_duration_seconds",
             "Gateway processing overhead duration latency histogram",
             agg_proto,
             1,
             &gw_bounds,
         ));
         static_metrics_wire.extend_from_slice(&encode_histogram_metric_framed(
-            "velda.upstream_duration_seconds",
+            "aurora.upstream_duration_seconds",
             "Upstream peer response duration latency histogram",
             agg_proto,
             2,
@@ -675,18 +675,18 @@ mod tests {
             .expect("OTLP Proto metrics must decode against official opentelemetry-proto schema");
         let off_metrics = &official.resource_metrics[0].scope_metrics[0].metrics;
         assert_eq!(off_metrics.len(), 12);
-        assert_eq!(off_metrics[0].name, "velda_http_requests_total");
-        assert_eq!(off_metrics[1].name, "velda.bytes_in_total");
-        assert_eq!(off_metrics[2].name, "velda.bytes_out_total");
-        assert_eq!(off_metrics[3].name, "velda.requests_in_flight");
-        assert_eq!(off_metrics[4].name, "velda.ingress_rejected_total");
-        assert_eq!(off_metrics[5].name, "velda.cache_hits_total");
-        assert_eq!(off_metrics[6].name, "velda.config_reloads_total");
-        assert_eq!(off_metrics[7].name, "velda.config_reload_errors_total");
-        assert_eq!(off_metrics[8].name, "velda.active_generation");
-        assert_eq!(off_metrics[9].name, "velda.request_duration_seconds");
-        assert_eq!(off_metrics[10].name, "velda.gateway_duration_seconds");
-        assert_eq!(off_metrics[11].name, "velda.upstream_duration_seconds");
+        assert_eq!(off_metrics[0].name, "aurora_http_requests_total");
+        assert_eq!(off_metrics[1].name, "aurora.bytes_in_total");
+        assert_eq!(off_metrics[2].name, "aurora.bytes_out_total");
+        assert_eq!(off_metrics[3].name, "aurora.requests_in_flight");
+        assert_eq!(off_metrics[4].name, "aurora.ingress_rejected_total");
+        assert_eq!(off_metrics[5].name, "aurora.cache_hits_total");
+        assert_eq!(off_metrics[6].name, "aurora.config_reloads_total");
+        assert_eq!(off_metrics[7].name, "aurora.config_reload_errors_total");
+        assert_eq!(off_metrics[8].name, "aurora.active_generation");
+        assert_eq!(off_metrics[9].name, "aurora.request_duration_seconds");
+        assert_eq!(off_metrics[10].name, "aurora.gateway_duration_seconds");
+        assert_eq!(off_metrics[11].name, "aurora.upstream_duration_seconds");
 
         if let Some(opentelemetry_proto::tonic::metrics::v1::metric::Data::Sum(sum)) =
             &off_metrics[0].data

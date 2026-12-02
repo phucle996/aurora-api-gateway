@@ -1,4 +1,8 @@
 /*
+ *  [Master Boot / Reload / Exit]
+ *    init_module  --> aurora_abi_version() == 5 --> aurora_master_init(workers)
+ *    exit_master  --> aurora_master_exit()
+ *
  *  [Worker Boot]
  *    init_process --> aurora_abi_version() == 5 --> aurora_process_init(worker)
  *                                                       |
@@ -28,8 +32,10 @@ static void      *ngx_http_gateway_create_loc_conf(ngx_conf_t *cf);
 static char      *ngx_http_gateway_merge_loc_conf(ngx_conf_t *cf, void *parent, void *child);
 static ngx_int_t  ngx_http_gateway_preconfiguration(ngx_conf_t *cf);
 static ngx_int_t  ngx_http_gateway_postconfiguration(ngx_conf_t *cf);
+static ngx_int_t  ngx_http_gateway_init_module(ngx_cycle_t *cycle);
 static ngx_int_t  ngx_http_gateway_init_process(ngx_cycle_t *cycle);
 static void       ngx_http_gateway_exit_process(ngx_cycle_t *cycle);
+static void       ngx_http_gateway_exit_master(ngx_cycle_t *cycle);
 
 static ngx_command_t ngx_http_gateway_commands[] = {
     {
@@ -68,12 +74,12 @@ ngx_module_t ngx_http_gateway_module = {
     ngx_http_gateway_commands,
     NGX_HTTP_MODULE,
     NULL,
-    NULL,
+    ngx_http_gateway_init_module,
     ngx_http_gateway_init_process,
     NULL,
     NULL,
     ngx_http_gateway_exit_process,
-    NULL,
+    ngx_http_gateway_exit_master,
     NGX_MODULE_V1_PADDING
 };
 
@@ -144,6 +150,27 @@ static ngx_int_t ngx_http_gateway_postconfiguration(ngx_conf_t *cf) {
   return NGX_OK;
 }
 
+static ngx_int_t ngx_http_gateway_init_module(ngx_cycle_t *cycle) {
+  if (aurora_abi_version() != AURORA_ABI_VERSION) {
+    ngx_log_error(NGX_LOG_EMERG, cycle->log, 0,
+                  "aurora-ffi ABI version mismatch: expected %d, got %ud",
+                  AURORA_ABI_VERSION, aurora_abi_version());
+    return NGX_ERROR;
+  }
+
+  ngx_core_conf_t *ccf = (cycle != NULL && cycle->conf_ctx != NULL)
+                             ? (ngx_core_conf_t *)ngx_get_conf(cycle->conf_ctx, ngx_core_module)
+                             : NULL;
+  uint32_t workers = (ccf != NULL && ccf->worker_processes > 0) ? (uint32_t)ccf->worker_processes : 1U;
+
+  if (aurora_master_init(workers) != 0) {
+    ngx_log_error(NGX_LOG_EMERG, cycle->log, 0, "aurora_master_init failed");
+    return NGX_ERROR;
+  }
+
+  return NGX_OK;
+}
+
 static ngx_int_t ngx_http_gateway_init_process(ngx_cycle_t *cycle) {
   /*
    * Guard against binary skew between dynamic .so and libaurora_ffi.a before
@@ -176,4 +203,9 @@ static void ngx_http_gateway_exit_process(ngx_cycle_t *cycle) {
     ngx_del_timer(&sync_timer);
   }
   aurora_process_exit();
+}
+
+static void ngx_http_gateway_exit_master(ngx_cycle_t *cycle) {
+  (void)cycle;
+  aurora_master_exit();
 }

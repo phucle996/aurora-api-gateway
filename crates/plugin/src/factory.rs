@@ -85,6 +85,14 @@ impl LoadedPlugin {
         }
     }
 
+    /// Returns the process ownership scope for background workloads (`PerWorker` vs `NodeSingleton`).
+    pub fn background_scope(&self) -> crate::background::BackgroundScope {
+        match self {
+            Self::Background(p) => p.scope(),
+            _ => crate::background::BackgroundScope::PerWorker,
+        }
+    }
+
     /// Returns the shared [`crate::background::HealthState`] if this plugin is a health probe.
     pub fn health_state(&self) -> Option<&crate::background::HealthState> {
         match self {

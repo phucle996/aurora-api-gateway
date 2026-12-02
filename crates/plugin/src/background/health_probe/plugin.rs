@@ -86,7 +86,7 @@ use super::response::{
     HealthProbeTokens, RequestHead, eval_fallback, eval_probe_request, eval_swar, evaluate_path,
 };
 use super::state::HealthState;
-use crate::background::{BackgroundPlane, BackgroundPlugin};
+use crate::background::{BackgroundPlane, BackgroundPlugin, BackgroundScope};
 use crate::error::PluginError;
 
 const MAX_INFLIGHT_PROBES: usize = 32;
@@ -338,6 +338,11 @@ impl BackgroundPlugin for HealthProbePlugin {
     #[inline(always)]
     fn plane(&self) -> BackgroundPlane {
         BackgroundPlane::Management
+    }
+
+    #[inline(always)]
+    fn scope(&self) -> BackgroundScope {
+        BackgroundScope::NodeSingleton
     }
 
     #[inline(always)]

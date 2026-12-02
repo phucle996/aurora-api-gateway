@@ -35,7 +35,7 @@ impl StatsdMetricsProvider {
                 .and_then(|c| c.prefix.as_deref())
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .unwrap_or("velda")
+                .unwrap_or("aurora")
                 .to_string(),
             explicit => explicit.to_string(),
         };

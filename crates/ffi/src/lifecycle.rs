@@ -1,15 +1,35 @@
-//! Lifecycle, ActiveSpace Management, SHM A/B Sync, and Shadow Supervisor (`ffi::lifecycle`).
+//! Lifecycle, ActiveSpace Management, Master/Worker SHM Arenas, and Shadow Supervisor (`ffi::lifecycle`).
+//!
+//! ```text
+//!   [NGINX Master]
+//!     aurora_master_init(worker_count)
+//!       |-- SharedMetricsArena::allocate(workers)   --> SHARED_METRICS_PTR
+//!       '-- SharedTelemetryArena::allocate(workers) --> SHARED_TELEMETRY_PTR
+//!             |
+//!             v (fork workers; master reload/exit swaps & munmaps old master VMA only)
+//!   [NGINX Worker w]
+//!     aurora_process_init(w)
+//!       |-- attach_inherited(SHARED_METRICS_PTR)   | single_worker() -> MetricsStore
+//!       |-- attach_inherited(SHARED_TELEMETRY_PTR) | single_worker() -> TelemetryStore
+//!       '-- ensure_shadow_started(w, WorkerTopology(w, workers))
+//!             |-- reconcile_rx  --> reconcile_plugin_tasks_for_worker(..., topology)
+//!             '-- 50ms tick     --> if store.has_local_subscribers() { flush_all_lanes(256) }
+//! ```
 
-use aurora_observability::global_telemetry_store;
 use aurora_engine::{BUNDLE_SHM_PATH, BundleShmReader, BundleShmWriter, ShmReadStatus};
-use aurora_observability::global_metrics_ref;
+use aurora_observability::{
+    MAX_METRIC_WORKERS, MetricsStore, SHARED_TELEMETRY_RING_CAPACITY, SharedMetricsArena,
+    SharedTelemetryArena, TelemetryStore, global_metrics_ref, global_telemetry_store,
+    init_global_metrics, init_global_telemetry_store,
+};
 use aurora_plugin::{
-    CompiledGatewaySpace, LoadedPlugin, compile_bundle_from_shm, create_plugin_task_state,
-    create_task_handle, reconcile_plugin_tasks, set_core_shadow_handle, set_supervisor_handle,
-    shutdown_plugin_tasks,
+    CompiledGatewaySpace, LoadedPlugin, WorkerTopology, compile_bundle_from_shm,
+    create_plugin_task_state, create_task_handle, reconcile_plugin_tasks_for_worker,
+    set_core_shadow_handle, set_supervisor_handle, shutdown_plugin_tasks,
 };
 use parking_lot::{Mutex, RwLock};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
 use std::thread::JoinHandle;
 use tokio::sync::{mpsc, watch};
 
@@ -17,6 +37,12 @@ pub(crate) static ACTIVE_SPACE: RwLock<Option<Arc<CompiledGatewaySpace>>> = RwLo
 static SHM_PATH: Mutex<Option<String>> = Mutex::new(None);
 static SHM_READER: Mutex<Option<BundleShmReader>> = Mutex::new(None);
 static SYNC_BUF: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+
+static SHARED_METRICS_PTR: AtomicPtr<u8> = AtomicPtr::new(std::ptr::null_mut());
+static SHARED_TELEMETRY_PTR: AtomicPtr<u8> = AtomicPtr::new(std::ptr::null_mut());
+static WORKER_COUNT: AtomicU32 = AtomicU32::new(1);
+static WORKER_ID: AtomicU32 = AtomicU32::new(0);
+static MASTER_ARENAS_MUTEX: Mutex<()> = Mutex::new(());
 
 struct ShadowController {
     reconcile_tx: mpsc::UnboundedSender<Vec<LoadedPlugin>>,
@@ -31,7 +57,7 @@ pub(crate) fn load_active_space() -> Option<Arc<CompiledGatewaySpace>> {
     ACTIVE_SPACE.read().as_ref().map(Arc::clone)
 }
 
-fn ensure_shadow_started(worker_id: u32) {
+fn ensure_shadow_started(worker_id: u32, topology: WorkerTopology) {
     let mut guard = SHADOW_CTRL.lock();
     if guard.is_some() {
         return;
@@ -69,18 +95,19 @@ fn ensure_shadow_started(worker_id: u32) {
                             break;
                         }
                         Some(plugins) = reconcile_rx.recv() => {
-                            reconcile_plugin_tasks(
+                            reconcile_plugin_tasks_for_worker(
                                 &mut task_state,
                                 &plugins,
                                 &sup_handle,
                                 &shadow_slice,
+                                topology,
                             )
                             .await;
                         }
                         _ = telemetry_tick.tick() => {
                             let store = global_telemetry_store();
-                            for lane in 0..store.active_cores {
-                                store.flush_lane(lane, 256);
+                            if store.has_local_subscribers() {
+                                store.flush_all_lanes(256);
                             }
                         }
                     }
@@ -97,7 +124,11 @@ fn ensure_shadow_started(worker_id: u32) {
 }
 
 pub(crate) fn install_compiled_space(space: CompiledGatewaySpace) {
-    global_metrics_ref().global().set_active_generation(space.generation);
+    let global = global_metrics_ref().global();
+    global.set_active_generation(space.generation);
+    if WORKER_ID.load(Ordering::Relaxed) == 0 && ACTIVE_SPACE.read().is_some() {
+        global.config_reload();
+    }
 
     if let Some(ctrl) = SHADOW_CTRL.lock().as_ref() {
         let _ = ctrl.reconcile_tx.send(space.background.clone());
@@ -111,14 +142,89 @@ pub extern "C" fn aurora_abi_version() -> u32 {
     crate::abi::AURORA_ABI_VERSION
 }
 
+/// Allocates master-owned `MAP_SHARED | MAP_ANON` metrics and telemetry arenas before `fork()`.
+///
+/// On reload, swaps out and unmaps only the master process's previous VMA so already-forked
+/// workers keep their inherited mappings until they exit. Returns `0` on success, `1` on error.
+#[unsafe(no_mangle)]
+pub extern "C" fn aurora_master_init(worker_count: u32) -> u32 {
+    let workers = (worker_count.max(1) as usize).min(MAX_METRIC_WORKERS);
+    let Ok(metrics_arena) = SharedMetricsArena::allocate(workers) else {
+        return 1;
+    };
+    let Ok(telemetry_arena) =
+        SharedTelemetryArena::allocate(workers, SHARED_TELEMETRY_RING_CAPACITY)
+    else {
+        return 1;
+    };
+
+    let _guard = MASTER_ARENAS_MUTEX.lock();
+    WORKER_COUNT.store(workers as u32, Ordering::Release);
+
+    let prev_metrics = SHARED_METRICS_PTR.swap(metrics_arena.into_raw(), Ordering::AcqRel);
+    if !prev_metrics.is_null() {
+        // SAFETY: `prev_metrics` was produced by `SharedMetricsArena::into_raw` under `MASTER_ARENAS_MUTEX`.
+        drop(unsafe { SharedMetricsArena::from_raw_owned(prev_metrics) });
+    }
+
+    let prev_telemetry = SHARED_TELEMETRY_PTR.swap(telemetry_arena.into_raw(), Ordering::AcqRel);
+    if !prev_telemetry.is_null() {
+        // SAFETY: `prev_telemetry` was produced by `SharedTelemetryArena::into_raw` under `MASTER_ARENAS_MUTEX`.
+        drop(unsafe { SharedTelemetryArena::from_raw_owned(prev_telemetry) });
+    }
+
+    0
+}
+
+/// Unmaps master-owned shared metrics and telemetry arenas during NGINX master exit.
+#[unsafe(no_mangle)]
+pub extern "C" fn aurora_master_exit() {
+    let _guard = MASTER_ARENAS_MUTEX.lock();
+    let prev_metrics = SHARED_METRICS_PTR.swap(std::ptr::null_mut(), Ordering::AcqRel);
+    if !prev_metrics.is_null() {
+        // SAFETY: `prev_metrics` was produced by `SharedMetricsArena::into_raw` under `MASTER_ARENAS_MUTEX`.
+        drop(unsafe { SharedMetricsArena::from_raw_owned(prev_metrics) });
+    }
+    let prev_telemetry = SHARED_TELEMETRY_PTR.swap(std::ptr::null_mut(), Ordering::AcqRel);
+    if !prev_telemetry.is_null() {
+        // SAFETY: `prev_telemetry` was produced by `SharedTelemetryArena::into_raw` under `MASTER_ARENAS_MUTEX`.
+        drop(unsafe { SharedTelemetryArena::from_raw_owned(prev_telemetry) });
+    }
+}
+
 pub(crate) fn init_worker_with_shm_path(worker_id: u32, path_str: &str) -> u32 {
     aurora_engine::clock::init_clock();
-    let _ = aurora_observability::init_global_metrics(Arc::new(
-        aurora_observability::MetricsStore::single_worker(),
-    ));
-    let _ = aurora_observability::init_global_telemetry_store(Arc::new(
-        aurora_observability::TelemetryStore::single_worker(),
-    ));
+    WORKER_ID.store(worker_id, Ordering::Relaxed);
+
+    let metrics_ptr = SHARED_METRICS_PTR.load(Ordering::Acquire);
+    let metrics_store = if !metrics_ptr.is_null() {
+        // SAFETY: Master allocated `metrics_ptr` via `SharedMetricsArena::into_raw` prior to `fork()`.
+        if let Some(arena) = unsafe { SharedMetricsArena::attach_inherited(metrics_ptr) } {
+            MetricsStore::from_shared_arena(arena, worker_id as usize)
+        } else {
+            MetricsStore::single_worker()
+        }
+    } else {
+        MetricsStore::single_worker()
+    };
+    let _ = init_global_metrics(Arc::new(metrics_store));
+
+    let telemetry_ptr = SHARED_TELEMETRY_PTR.load(Ordering::Acquire);
+    let telemetry_store = if !telemetry_ptr.is_null() {
+        // SAFETY: Master allocated `telemetry_ptr` via `SharedTelemetryArena::into_raw` prior to `fork()`.
+        if let Some(arena) = unsafe { SharedTelemetryArena::attach_inherited(telemetry_ptr) } {
+            TelemetryStore::from_shared_arena(arena, worker_id as usize)
+        } else {
+            TelemetryStore::single_worker()
+        }
+    } else {
+        TelemetryStore::single_worker()
+    };
+    let _ = init_global_telemetry_store(Arc::new(telemetry_store));
+
+    let worker_count = WORKER_COUNT.load(Ordering::Acquire).max(1) as usize;
+    let topology = WorkerTopology::new(worker_id as usize, worker_count);
+
     *SHM_PATH.lock() = Some(path_str.to_string());
     match BundleShmReader::new(path_str) {
         Ok(reader) => {
@@ -127,7 +233,7 @@ pub(crate) fn init_worker_with_shm_path(worker_id: u32, path_str: &str) -> u32 {
         Err(_) => return 1,
     }
 
-    ensure_shadow_started(worker_id);
+    ensure_shadow_started(worker_id, topology);
     aurora_policy_sync();
     0
 }

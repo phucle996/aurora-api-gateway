@@ -461,7 +461,7 @@ impl PrometheusExporter {
                 };
                 let response = format!(
                     "HTTP/1.1 401 Unauthorized\r\n\
-                     WWW-Authenticate: {} realm=\"velda-metrics\"\r\n\
+                     WWW-Authenticate: {} realm=\"aurora-metrics\"\r\n\
                      Content-Type: text/plain; charset=utf-8\r\n\
                      Content-Length: 12\r\n\
                      Connection: close\r\n\r\n\

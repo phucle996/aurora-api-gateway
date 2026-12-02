@@ -184,7 +184,7 @@ impl MetricsPushTargetConfig {
         let service_name = self
             .service_name
             .clone()
-            .unwrap_or_else(|| "velda-edge".to_string());
+            .unwrap_or_else(|| "aurora-edge".to_string());
         if service_name.trim().is_empty() {
             return Err(PluginError::Config(format!(
                 "OTLP Metrics target '{}': service_name cannot be empty",

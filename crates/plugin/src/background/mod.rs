@@ -44,6 +44,16 @@ pub enum BackgroundPlane {
     Management,
 }
 
+/// Process ownership scope for background plugins under multi-worker deployments.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BackgroundScope {
+    /// Runs independently inside every worker process (e.g. thread/process-local telemetry).
+    #[default]
+    PerWorker,
+    /// Must run on exactly one worker process across the node, assigned via greedy LPT.
+    NodeSingleton,
+}
+
 /// Contract for plugins operating as background logistics or management services.
 pub trait BackgroundPlugin: Send + Sync {
     /// Unique identifier of this background plugin instance.
@@ -60,6 +70,12 @@ pub trait BackgroundPlugin: Send + Sync {
     #[inline(always)]
     fn plane(&self) -> BackgroundPlane {
         BackgroundPlane::Shadow
+    }
+
+    /// Process ownership scope for multi-worker deployments (`PerWorker` by default).
+    #[inline(always)]
+    fn scope(&self) -> BackgroundScope {
+        BackgroundScope::PerWorker
     }
 
     /// Declares the reverse-permission capabilities (always default None for background services).

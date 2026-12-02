@@ -1,19 +1,23 @@
 //! Central Lock-Free Per-Core Metrics Store (`aurora_observability::metrics::store`).
 //!
 //! ```text
-//!   GatewaySlot (1 per core)
-//!         |
-//!         '---> snapshot() (zero hot-path locks, mask-gated)
-//!                 v
-//!           MetricsSnapshot { gateway, global }
+//!   MetricsStore
+//!     |-- _storage: Heap (Box<[GatewaySlot]> + Box<GlobalMetrics>) | Shared (SharedMetricsArena)
+//!     |-- own_slot, slots_ptr, global_ptr (stable pointers invariant across Arc moves)
+//!     |-- hot path: single_writer -> own_slot.*_single_writer() | multi-writer -> slot().*()
+//!     '-- snapshot(): scans slots_slice() [lifecycle + status masks + counters] + global()
+//!                       v
+//!                 MetricsSnapshot { gateway, global }
 //! ```
 
+use std::ptr::NonNull;
 use std::sync::atomic::Ordering;
 
 use crate::worker_tls::{WORKER_TLS, init_auto_lane};
 
 use super::counter::{GATEWAY_COUNTERS_LEN, add_gateway_counters};
 use super::global::GlobalMetrics;
+use super::shm::SharedMetricsArena;
 use super::slot::{
     GatewaySlot, IDX_BYTES_IN, IDX_BYTES_OUT, IDX_GW_DUR_BASE, IDX_REQ_DUR_BASE, IDX_UP_DUR_BASE,
 };
@@ -47,14 +51,53 @@ pub fn current_worker_lane() -> usize {
     })
 }
 
+enum MetricsStorage {
+    Heap {
+        slots_ptr: NonNull<GatewaySlot>,
+        slots_len: usize,
+        global_ptr: NonNull<GlobalMetrics>,
+    },
+    Shared {
+        _arena: SharedMetricsArena,
+    },
+}
+
+impl Drop for MetricsStorage {
+    fn drop(&mut self) {
+        if let Self::Heap {
+            slots_ptr,
+            slots_len,
+            global_ptr,
+        } = *self
+        {
+            // SAFETY: `slots_ptr` and `global_ptr` were produced via `Box::into_raw` with `slots_len`.
+            unsafe {
+                let slice_ptr = std::ptr::slice_from_raw_parts_mut(slots_ptr.as_ptr(), slots_len);
+                drop(Box::from_raw(slice_ptr));
+                drop(Box::from_raw(global_ptr.as_ptr()));
+            }
+        }
+    }
+}
+
 /// Contiguous, lock-free metrics store housing 1 `GatewaySlot` per active core and `GlobalMetrics`.
 pub struct MetricsStore {
-    slots: Box<[GatewaySlot]>,
+    own_slot: *const GatewaySlot,
+    slots_ptr: *const GatewaySlot,
+    global_ptr: *const GlobalMetrics,
     active_cores: usize,
     shard_mask: usize,
     single_writer: bool,
-    global: GlobalMetrics,
+    _storage: MetricsStorage,
 }
+
+// SAFETY: `own_slot`, `slots_ptr`, and `global_ptr` address immutable allocations backed by
+// `_storage` for the lifetime of `MetricsStore`, and all interior mutations go through atomics.
+unsafe impl Send for MetricsStore {}
+
+// SAFETY: Concurrent readers/writers only access atomic fields inside `GatewaySlot` and
+// `GlobalMetrics`; non-atomic configuration fields on `MetricsStore` are immutable after init.
+unsafe impl Sync for MetricsStore {}
 
 impl Default for MetricsStore {
     fn default() -> Self {
@@ -63,6 +106,38 @@ impl Default for MetricsStore {
 }
 
 impl MetricsStore {
+    fn from_heap_slots(slots: Box<[GatewaySlot]>, single_writer: bool) -> Self {
+        let active_cores = slots.len();
+        let shard_mask = if active_cores.is_power_of_two() {
+            active_cores - 1
+        } else {
+            0
+        };
+        let raw_slots = Box::into_raw(slots);
+        // SAFETY: `raw_slots` is non-null from `Box::into_raw` and points to `active_cores >= 1` slots.
+        let slots_nn = unsafe { NonNull::new_unchecked(raw_slots.cast::<GatewaySlot>()) };
+        let global_nn =
+            // SAFETY: `Box::into_raw(Box::new(...))` is always non-null.
+            unsafe { NonNull::new_unchecked(Box::into_raw(Box::new(GlobalMetrics::new()))) };
+
+        let slots_ptr = slots_nn.as_ptr().cast_const();
+        let global_ptr = global_nn.as_ptr().cast_const();
+
+        Self {
+            own_slot: slots_ptr,
+            slots_ptr,
+            global_ptr,
+            active_cores,
+            shard_mask,
+            single_writer,
+            _storage: MetricsStorage::Heap {
+                slots_ptr: slots_nn,
+                slots_len: active_cores,
+                global_ptr: global_nn,
+            },
+        }
+    }
+
     /// Creates a newly initialized metrics store sharded across detected hardware CPU cores.
     pub fn new() -> Self {
         let detected_cores = aurora_engine::hardware::global_hardware_topology()
@@ -73,31 +148,48 @@ impl MetricsStore {
 
     /// Creates a single-worker metrics store for multi-process NGINX workers (SWMR, zero `lock` / zero `div` / zero TLS).
     pub fn single_worker() -> Self {
-        Self {
-            slots: vec![GatewaySlot::new()].into_boxed_slice(),
-            active_cores: 1,
-            shard_mask: 0,
-            single_writer: true,
-            global: GlobalMetrics::new(),
-        }
+        Self::from_heap_slots(vec![GatewaySlot::new()].into_boxed_slice(), true)
     }
 
     /// Creates a metrics store explicitly bounded to a power-of-two shard count (1 `GatewaySlot` per shard).
     pub fn with_cores(active_cores: usize) -> Self {
         let cores = active_cores.clamp(1, MAX_METRIC_WORKERS).next_power_of_two();
-        let shard_mask = cores - 1;
         let mut slots = Vec::with_capacity(cores);
         for _ in 0..cores {
             slots.push(GatewaySlot::new());
         }
+        Self::from_heap_slots(slots.into_boxed_slice(), false)
+    }
+
+    /// Wraps a cross-process [`SharedMetricsArena`] for single-writer worker `worker_id`.
+    pub fn from_shared_arena(arena: SharedMetricsArena, worker_id: usize) -> Self {
+        let active_cores = arena.worker_count();
+        let shard_mask = if active_cores.is_power_of_two() {
+            active_cores - 1
+        } else {
+            0
+        };
+        let slots_ptr = arena.slots_ptr();
+        let global_ptr = arena.global_ptr();
+        let own_idx = worker_id % active_cores;
+        // SAFETY: `own_idx < active_cores` and `slots_ptr` covers `active_cores` slots inside `arena`.
+        let own_slot = unsafe { slots_ptr.add(own_idx) };
 
         Self {
-            slots: slots.into_boxed_slice(),
-            active_cores: cores,
+            own_slot,
+            slots_ptr,
+            global_ptr,
+            active_cores,
             shard_mask,
-            single_writer: false,
-            global: GlobalMetrics::new(),
+            single_writer: true,
+            _storage: MetricsStorage::Shared { _arena: arena },
         }
+    }
+
+    #[inline(always)]
+    fn slots_slice(&self) -> &[GatewaySlot] {
+        // SAFETY: `slots_ptr` points to `active_cores` contiguous `GatewaySlot`s backed by `_storage`.
+        unsafe { std::slice::from_raw_parts(self.slots_ptr, self.active_cores) }
     }
 
     /// Returns `true` when this store was initialized for a single NGINX worker event-loop thread.
@@ -115,9 +207,13 @@ impl MetricsStore {
     /// Returns a reference to the [`GatewaySlot`] bound to `core_id`.
     #[inline(always)]
     pub fn slot_on_core(&self, core_id: usize) -> &GatewaySlot {
-        let core_idx = core_id & self.shard_mask;
-        // SAFETY: `self.active_cores` is a power of two == `self.slots.len()` and `shard_mask == cores - 1`.
-        unsafe { self.slots.get_unchecked(core_idx) }
+        let core_idx = if self.shard_mask != 0 || self.active_cores == 1 {
+            core_id & self.shard_mask
+        } else {
+            core_id % self.active_cores
+        };
+        // SAFETY: `core_idx < self.active_cores` and `self.slots_ptr` covers `self.active_cores` slots.
+        unsafe { &*self.slots_ptr.add(core_idx) }
     }
 
     /// Returns a reference to the [`GatewaySlot`] assigned to the current thread's core lane.
@@ -126,10 +222,18 @@ impl MetricsStore {
         self.slot_on_core(current_worker_lane())
     }
 
+    /// Returns a reference to the dedicated worker slot bound to this store.
+    #[inline(always)]
+    pub fn own_slot(&self) -> &GatewaySlot {
+        // SAFETY: `own_slot` points to a valid `GatewaySlot` within `self._storage`.
+        unsafe { &*self.own_slot }
+    }
+
     /// Returns a reference to the global process-wide metrics.
     #[inline(always)]
     pub fn global(&self) -> &GlobalMetrics {
-        &self.global
+        // SAFETY: `global_ptr` points to a valid `GlobalMetrics` within `self._storage`.
+        unsafe { &*self.global_ptr }
     }
 
     /// Records a completed HTTP request using the single-writer fast path when possible,
@@ -137,8 +241,8 @@ impl MetricsStore {
     #[inline(always)]
     pub fn record_request(&self, sample: &RequestMetricsSample) {
         if self.single_writer {
-            // SAFETY: `single_worker()` always constructs exactly 1 slot at index 0.
-            unsafe { self.slots.get_unchecked(0) }.record_request_single_writer(sample);
+            // SAFETY: `own_slot` is owned exclusively by this single-writer worker.
+            unsafe { &*self.own_slot }.record_request_single_writer(sample);
         } else {
             self.slot().record_request(sample);
         }
@@ -150,6 +254,60 @@ impl MetricsStore {
         self.slot_on_core(core_id).record_request(sample);
     }
 
+    /// Marks an HTTP request entering Phase 1 ingress.
+    #[inline(always)]
+    pub fn request_enter(&self) {
+        if self.single_writer {
+            // SAFETY: `own_slot` is owned exclusively by this single-writer worker.
+            unsafe { &*self.own_slot }.request_enter_single_writer();
+        } else {
+            self.slot().request_enter();
+        }
+    }
+
+    /// Marks an HTTP request leaving Phase 3 log.
+    #[inline(always)]
+    pub fn request_leave(&self) {
+        if self.single_writer {
+            // SAFETY: `own_slot` is owned exclusively by this single-writer worker.
+            unsafe { &*self.own_slot }.request_leave_single_writer();
+        } else {
+            self.slot().request_leave();
+        }
+    }
+
+    /// Records an HTTP request rejected during Phase 1 ingress.
+    #[inline(always)]
+    pub fn ingress_reject(&self) {
+        if self.single_writer {
+            // SAFETY: `own_slot` is owned exclusively by this single-writer worker.
+            unsafe { &*self.own_slot }.ingress_reject_single_writer();
+        } else {
+            self.slot().ingress_reject();
+        }
+    }
+
+    /// Records a Phase 1 HTTP cache hit.
+    #[inline(always)]
+    pub fn cache_hit(&self) {
+        if self.single_writer {
+            // SAFETY: `own_slot` is owned exclusively by this single-writer worker.
+            unsafe { &*self.own_slot }.cache_hit_single_writer();
+        } else {
+            self.slot().cache_hit();
+        }
+    }
+
+    /// Returns the instantaneous total number of HTTP requests currently in flight across all slots and global gauge.
+    #[inline]
+    pub fn in_flight_count(&self) -> u64 {
+        let mut total = self.global().requests_in_flight.load(Ordering::Relaxed);
+        for slot in self.slots_slice() {
+            total = total.saturating_add(slot.requests_in_flight.load(Ordering::Relaxed));
+        }
+        total
+    }
+
     /// Captures a point-in-time pure snapshot across all active per-core slots.
     pub fn snapshot(&self) -> MetricsSnapshot {
         let mut totals = [0u64; GATEWAY_COUNTERS_LEN];
@@ -158,7 +316,21 @@ impl MetricsStore {
         let mut gw_counts = Box::new([0u64; HTTP_STATUS_ARRAY_LEN]);
         let mut up_counts = Box::new([0u64; HTTP_STATUS_ARRAY_LEN]);
 
-        for slot in self.slots.iter() {
+        let global_ref = self.global();
+        let mut requests_in_flight = global_ref.requests_in_flight.load(Ordering::Relaxed);
+        let mut ingress_rejected_total = global_ref.ingress_rejected_total.load(Ordering::Relaxed);
+        let mut cache_hits_total = global_ref.cache_hits_total.load(Ordering::Relaxed);
+
+        for slot in self.slots_slice() {
+            // Accumulate per-slot lifecycle counters before the mask-gated shortcut so
+            // in-flight requests and Phase 1 rejects/cache-hits remain visible prior to Phase 3 log.
+            requests_in_flight =
+                requests_in_flight.saturating_add(slot.requests_in_flight.load(Ordering::Relaxed));
+            ingress_rejected_total = ingress_rejected_total
+                .saturating_add(slot.ingress_rejected_total.load(Ordering::Relaxed));
+            cache_hits_total =
+                cache_hits_total.saturating_add(slot.cache_hits_total.load(Ordering::Relaxed));
+
             let (slot_gw_mask, slot_up_mask) = slot.load_masks();
             let has_gw = GatewaySlot::has_any_bit(&slot_gw_mask);
             let has_up = GatewaySlot::has_any_bit(&slot_up_mask);
@@ -223,12 +395,12 @@ impl MetricsStore {
         };
 
         let global = GlobalSnapshot {
-            requests_in_flight: self.global.requests_in_flight.load(Ordering::Relaxed),
-            ingress_rejected_total: self.global.ingress_rejected_total.load(Ordering::Relaxed),
-            cache_hits_total: self.global.cache_hits_total.load(Ordering::Relaxed),
-            config_reloads_total: self.global.config_reloads_total.load(Ordering::Relaxed),
-            config_reload_errors: self.global.config_reload_errors.load(Ordering::Relaxed),
-            active_generation: self.global.active_generation.load(Ordering::Acquire),
+            requests_in_flight,
+            ingress_rejected_total,
+            cache_hits_total,
+            config_reloads_total: global_ref.config_reloads_total.load(Ordering::Relaxed),
+            config_reload_errors: global_ref.config_reload_errors.load(Ordering::Relaxed),
+            active_generation: global_ref.active_generation.load(Ordering::Acquire),
         };
 
         MetricsSnapshot {

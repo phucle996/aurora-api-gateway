@@ -1,7 +1,7 @@
 //! Cacheline-Aligned Per-Core Gateway Metrics Slot (`aurora_observability::metrics::slot`).
 //!
 //! ```text
-//!   GatewaySlot (#[repr(C, align(64))], 0x2140 = 8,512 B = 133 cache lines)
+//!   GatewaySlot (#[repr(C, align(64))], 0x2180 = 8,576 B = 134 cache lines)
 //!     |-- 0x0000..0x0040 : gateway_status_mask    ([AtomicU64; 8],   64 B =  1 CL)
 //!     |-- 0x0040..0x0080 : upstream_status_mask   ([AtomicU64; 8],   64 B =  1 CL)
 //!     |-- 0x0080..0x0140 : counters               ([AtomicU64; 24], 192 B =  3 CL)
@@ -10,8 +10,13 @@
 //!     |                      |-- [ 9..16 ] gateway_dur  (<=100us..>50ms)
 //!     |                      |-- [16..23 ] upstream_dur (<=1ms..>1000ms; Upstream only)
 //!     |                      '-- [  23   ] alignment pad (0)
-//!     |-- 0x0140..0x1140 : gateway_status_counts  ([AtomicU64; 512], 4 KiB = 64 CL)
-//!     '-- 0x1140..0x2140 : upstream_status_counts ([AtomicU64; 512], 4 KiB = 64 CL)
+//!     |-- 0x0140..0x0180 : lifecycle              (64 B = 1 CL)
+//!     |                      |-- requests_in_flight
+//!     |                      |-- ingress_rejected_total
+//!     |                      |-- cache_hits_total
+//!     |                      '-- _lifecycle_pad ([u64; 5], 40 B)
+//!     |-- 0x0180..0x1180 : gateway_status_counts  ([AtomicU64; 512], 4 KiB = 64 CL)
+//!     '-- 0x1180..0x2180 : upstream_status_counts ([AtomicU64; 512], 4 KiB = 64 CL)
 //!
 //!   record_request(&sample) / record_request_single_writer(&sample)
 //!     |-- branchless predicate-sum latency buckets (zero jb ladders)
@@ -77,6 +82,13 @@ pub struct GatewaySlot {
     pub upstream_status_mask: [AtomicU64; STATUS_MASK_WORDS],
     /// Contiguous bandwidth and 3-layer latency histogram counters (starts at offset 128, 3 CLs).
     pub counters: [AtomicU64; GATEWAY_COUNTERS_LEN],
+    /// Instantaneous number of HTTP requests currently in flight on this worker slot (offset 320, 1 CL).
+    pub requests_in_flight: AtomicU64,
+    /// Requests terminated by Phase 1 ingress plugins on this worker slot.
+    pub ingress_rejected_total: AtomicU64,
+    /// Phase 1 responses served from the HTTP cache on this worker slot.
+    pub cache_hits_total: AtomicU64,
+    _lifecycle_pad: [u64; 5],
     /// Exact per-status monotonic request counters for gateway-originated responses (4 KiB = 64 CLs).
     pub gateway_status_counts: [AtomicU64; HTTP_STATUS_ARRAY_LEN],
     /// Exact per-status monotonic request counters for upstream-originated responses (4 KiB = 64 CLs).
@@ -87,9 +99,10 @@ const _: () = assert!(std::mem::align_of::<GatewaySlot>() == 64);
 const _: () = assert!(std::mem::offset_of!(GatewaySlot, gateway_status_mask) == 0);
 const _: () = assert!(std::mem::offset_of!(GatewaySlot, upstream_status_mask) == 64);
 const _: () = assert!(std::mem::offset_of!(GatewaySlot, counters) == 128);
-const _: () = assert!(std::mem::offset_of!(GatewaySlot, gateway_status_counts) == 320);
-const _: () = assert!(std::mem::offset_of!(GatewaySlot, upstream_status_counts) == 4416);
-const _: () = assert!(std::mem::size_of::<GatewaySlot>() == 8512);
+const _: () = assert!(std::mem::offset_of!(GatewaySlot, requests_in_flight) == 320);
+const _: () = assert!(std::mem::offset_of!(GatewaySlot, gateway_status_counts) == 384);
+const _: () = assert!(std::mem::offset_of!(GatewaySlot, upstream_status_counts) == 4480);
+const _: () = assert!(std::mem::size_of::<GatewaySlot>() == 8576);
 
 impl Default for GatewaySlot {
     fn default() -> Self {
@@ -104,6 +117,10 @@ impl GatewaySlot {
             gateway_status_mask: [const { AtomicU64::new(0) }; STATUS_MASK_WORDS],
             upstream_status_mask: [const { AtomicU64::new(0) }; STATUS_MASK_WORDS],
             counters: [const { AtomicU64::new(0) }; GATEWAY_COUNTERS_LEN],
+            requests_in_flight: AtomicU64::new(0),
+            ingress_rejected_total: AtomicU64::new(0),
+            cache_hits_total: AtomicU64::new(0),
+            _lifecycle_pad: [0; 5],
             gateway_status_counts: [const { AtomicU64::new(0) }; HTTP_STATUS_ARRAY_LEN],
             upstream_status_counts: [const { AtomicU64::new(0) }; HTTP_STATUS_ARRAY_LEN],
         }
@@ -159,6 +176,66 @@ impl GatewaySlot {
     #[inline(always)]
     pub fn record_request_single_writer(&self, sample: &RequestMetricsSample) {
         self.record_request_inner::<false>(sample);
+    }
+
+    /// Marks a request entering Phase 1 ingress (multi-writer atomic RMW).
+    #[inline(always)]
+    pub fn request_enter(&self) {
+        self.requests_in_flight.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Marks a request leaving Phase 3 log (multi-writer atomic CAS, saturating at zero).
+    #[inline(always)]
+    pub fn request_leave(&self) {
+        let _ = self
+            .requests_in_flight
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+                Some(v.saturating_sub(1))
+            });
+    }
+
+    /// Records a request terminated by an ingress plugin (multi-writer atomic RMW).
+    #[inline(always)]
+    pub fn ingress_reject(&self) {
+        self.ingress_rejected_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Records a Phase 1 HTTP cache hit (multi-writer atomic RMW).
+    #[inline(always)]
+    pub fn cache_hit(&self) {
+        self.cache_hits_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Marks a request entering Phase 1 ingress from the sole owning worker thread (SWMR, zero `lock`).
+    #[inline(always)]
+    pub fn request_enter_single_writer(&self) {
+        let cur = self.requests_in_flight.load(Ordering::Relaxed);
+        self.requests_in_flight
+            .store(cur.wrapping_add(1), Ordering::Relaxed);
+    }
+
+    /// Marks a request leaving Phase 3 log from the sole owning worker thread (SWMR, zero `lock`).
+    #[inline(always)]
+    pub fn request_leave_single_writer(&self) {
+        let cur = self.requests_in_flight.load(Ordering::Relaxed);
+        self.requests_in_flight
+            .store(cur.saturating_sub(1), Ordering::Relaxed);
+    }
+
+    /// Records an ingress-rejected request from the sole owning worker thread (SWMR, zero `lock`).
+    #[inline(always)]
+    pub fn ingress_reject_single_writer(&self) {
+        let cur = self.ingress_rejected_total.load(Ordering::Relaxed);
+        self.ingress_rejected_total
+            .store(cur.wrapping_add(1), Ordering::Relaxed);
+    }
+
+    /// Records a Phase 1 cache hit from the sole owning worker thread (SWMR, zero `lock`).
+    #[inline(always)]
+    pub fn cache_hit_single_writer(&self) {
+        let cur = self.cache_hits_total.load(Ordering::Relaxed);
+        self.cache_hits_total
+            .store(cur.wrapping_add(1), Ordering::Relaxed);
     }
 
     /// Loads both 8-word status bitmasks using `Acquire` ordering.

@@ -9,6 +9,7 @@
 
 mod counter;
 mod global;
+mod shm;
 mod slot;
 mod snapshot;
 mod store;
@@ -16,6 +17,7 @@ mod types;
 
 pub use counter::{GATEWAY_COUNTERS_LEN, add_gateway_counters, add_http_status_counts};
 pub use global::GlobalMetrics;
+pub use shm::{METRICS_SHM_MAGIC, METRICS_SHM_VERSION, SharedMetricsArena};
 pub use slot::{
     GatewaySlot, IDX_BYTES_IN, IDX_BYTES_OUT, IDX_GW_DUR_BASE, IDX_PAD, IDX_REQ_DUR_BASE,
     IDX_UP_DUR_BASE,
@@ -297,5 +299,224 @@ mod tests {
             snap.gateway.upstream_duration.disjoint_buckets(),
             [1, 1, 1, 1, 1, 1, 0]
         );
+    }
+
+    #[test]
+    fn test_shared_metrics_arena_multi_worker_aggregation() {
+        let master_arena = SharedMetricsArena::allocate(4).expect("allocate shared arena");
+        let base_ptr = master_arena.as_ptr();
+        assert_eq!((base_ptr as usize) & 63, 0);
+        assert_eq!(master_arena.worker_count(), 4);
+        assert!(master_arena.unmap_on_drop());
+
+        // Validation failure cases on attach_inherited
+        unsafe {
+            assert!(SharedMetricsArena::attach_inherited(std::ptr::null_mut()).is_none());
+            assert!(SharedMetricsArena::attach_inherited(base_ptr.add(8)).is_none());
+        }
+
+        let stores: Vec<MetricsStore> = (0..4)
+            .map(|worker_id| {
+                let inherited =
+                    unsafe { SharedMetricsArena::attach_inherited(base_ptr) }.expect("attach");
+                assert!(!inherited.unmap_on_drop());
+                MetricsStore::from_shared_arena(inherited, worker_id)
+            })
+            .collect();
+
+        // Worker 0: Upstream 200, 1 in-flight left open, 1 cache hit
+        stores[0].request_enter();
+        stores[0].request_enter();
+        stores[0].request_leave();
+        stores[0].cache_hit();
+        stores[0].record_request(&RequestMetricsSample {
+            http_status: 200,
+            source: ResponseSource::Upstream,
+            bytes_in: 100,
+            bytes_out: 400,
+            request_duration_ns: 2_000_000,   // <= 5ms
+            gateway_duration_ns: 200_000,     // <= 500us
+            upstream_duration_ns: 1_800_000,  // <= 5ms
+        });
+
+        // Worker 1: Gateway 403, 2 ingress rejects, 1 in-flight left open
+        stores[1].request_enter();
+        stores[1].ingress_reject();
+        stores[1].ingress_reject();
+        stores[1].record_request(&RequestMetricsSample {
+            http_status: 403,
+            source: ResponseSource::Gateway,
+            bytes_in: 60,
+            bytes_out: 80,
+            request_duration_ns: 500_000,    // <= 1ms
+            gateway_duration_ns: 50_000,     // <= 100us
+            upstream_duration_ns: 0,
+        });
+
+        // Worker 2: Gateway 418, 1 cache hit, 0 in-flight
+        stores[2].request_enter();
+        stores[2].cache_hit();
+        stores[2].request_leave();
+        stores[2].record_request(&RequestMetricsSample {
+            http_status: 418,
+            source: ResponseSource::Gateway,
+            bytes_in: 40,
+            bytes_out: 20,
+            request_duration_ns: 8_000_000,  // <= 10ms
+            gateway_duration_ns: 900_000,    // <= 1ms
+            upstream_duration_ns: 0,
+        });
+
+        // Worker 3: Upstream 502, 1 in-flight ONLY (no completed request yet) + another completed 502
+        // First test lifecycle visibility BEFORE Worker 3 completes any request:
+        stores[3].request_enter();
+        stores[3].ingress_reject();
+        let pre_snap = stores[0].snapshot();
+        assert_eq!(pre_snap.global.requests_in_flight, 3);
+        assert_eq!(pre_snap.global.ingress_rejected_total, 3);
+        assert_eq!(pre_snap.global.cache_hits_total, 2);
+        assert_eq!(stores[0].in_flight_count(), 3);
+
+        stores[3].record_request(&RequestMetricsSample {
+            http_status: 502,
+            source: ResponseSource::Upstream,
+            bytes_in: 200,
+            bytes_out: 300,
+            request_duration_ns: 40_000_000,  // <= 50ms
+            gateway_duration_ns: 2_000_000,   // <= 5ms
+            upstream_duration_ns: 38_000_000, // <= 50ms
+        });
+
+        let snap = stores[0].snapshot();
+        assert_eq!(snap.total_requests(), 4);
+        assert_eq!(snap.gateway.count(ResponseSource::Upstream, 200), 1);
+        assert_eq!(snap.gateway.count(ResponseSource::Gateway, 403), 1);
+        assert_eq!(snap.gateway.count(ResponseSource::Gateway, 418), 1);
+        assert_eq!(snap.gateway.count(ResponseSource::Upstream, 502), 1);
+        assert_eq!(snap.gateway.bytes_in, 400);
+        assert_eq!(snap.gateway.bytes_out, 800);
+        assert_eq!(snap.global.requests_in_flight, 3);
+        assert_eq!(snap.global.ingress_rejected_total, 3);
+        assert_eq!(snap.global.cache_hits_total, 2);
+        assert_eq!(
+            snap.gateway.request_duration.disjoint_buckets(),
+            [1, 1, 1, 1, 0, 0, 0]
+        );
+        assert_eq!(
+            snap.gateway.gateway_duration.disjoint_buckets(),
+            [1, 1, 1, 1, 0, 0, 0]
+        );
+        assert_eq!(
+            snap.gateway.upstream_duration.disjoint_buckets(),
+            [0, 1, 0, 1, 0, 0, 0]
+        );
+    }
+
+    #[test]
+    fn test_shared_metrics_arena_non_power_of_two_workers() {
+        let arena = SharedMetricsArena::allocate(3).expect("allocate 3-worker arena");
+        let base_ptr = arena.as_ptr();
+        assert_eq!(arena.worker_count(), 3);
+
+        let stores: Vec<MetricsStore> = (0..3)
+            .map(|worker_id| {
+                let inherited =
+                    unsafe { SharedMetricsArena::attach_inherited(base_ptr) }.expect("attach");
+                MetricsStore::from_shared_arena(inherited, worker_id)
+            })
+            .collect();
+
+        for (idx, store) in stores.iter().enumerate() {
+            assert_eq!(store.active_cores(), 3);
+            assert!(store.is_single_writer());
+            store.request_enter();
+            store.record_request(&RequestMetricsSample {
+                http_status: 200 + idx as u16,
+                source: ResponseSource::Upstream,
+                bytes_in: 10,
+                bytes_out: 20,
+                request_duration_ns: 500_000,
+                gateway_duration_ns: 50_000,
+                upstream_duration_ns: 450_000,
+            });
+        }
+
+        // Verify slot_on_core handles non-power-of-two modulo cleanly without clamping to slot 0.
+        assert_eq!(stores[0].slot_on_core(4).requests_in_flight.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(stores[0].slot_on_core(5).requests_in_flight.load(std::sync::atomic::Ordering::Relaxed), 1);
+
+        let snap = stores[0].snapshot();
+        assert_eq!(snap.total_requests(), 3);
+        assert_eq!(snap.gateway.count(ResponseSource::Upstream, 200), 1);
+        assert_eq!(snap.gateway.count(ResponseSource::Upstream, 201), 1);
+        assert_eq!(snap.gateway.count(ResponseSource::Upstream, 202), 1);
+        assert_eq!(snap.global.requests_in_flight, 3);
+        assert_eq!(snap.gateway.bytes_in, 30);
+        assert_eq!(snap.gateway.bytes_out, 60);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_shared_metrics_arena_across_fork() {
+        let master_arena = SharedMetricsArena::allocate(2).expect("allocate shared arena");
+        let base_ptr = master_arena.as_ptr();
+
+        let parent_inherited =
+            unsafe { SharedMetricsArena::attach_inherited(base_ptr) }.expect("parent attach");
+        let parent_store = MetricsStore::from_shared_arena(parent_inherited, 0);
+
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork failed");
+
+        if pid == 0 {
+            // Child process (worker 1): attach_inherited sets unmap_on_drop = false,
+            // writes to slots[1], drops store cleanly, and exits immediately.
+            let Some(child_arena) = (unsafe { SharedMetricsArena::attach_inherited(base_ptr) })
+            else {
+                unsafe { libc::_exit(2) };
+            };
+            let child_store = MetricsStore::from_shared_arena(child_arena, 1);
+            child_store.request_enter();
+            child_store.ingress_reject();
+            child_store.cache_hit();
+            child_store.record_request(&RequestMetricsSample {
+                http_status: 503,
+                source: ResponseSource::Gateway,
+                bytes_in: 128,
+                bytes_out: 256,
+                request_duration_ns: 3_000_000,
+                gateway_duration_ns: 300_000,
+                upstream_duration_ns: 0,
+            });
+            drop(child_store);
+            unsafe { libc::_exit(0) };
+        }
+
+        let mut status: libc::c_int = 0;
+        let waited = unsafe { libc::waitpid(pid, &mut status, 0) };
+        assert_eq!(waited, pid);
+        assert!(libc::WIFEXITED(status));
+        assert_eq!(libc::WEXITSTATUS(status), 0);
+
+        // Parent (worker 0) observes child writes in slots[1] and mapping remains intact.
+        parent_store.record_request(&RequestMetricsSample {
+            http_status: 200,
+            source: ResponseSource::Upstream,
+            bytes_in: 64,
+            bytes_out: 128,
+            request_duration_ns: 1_000_000,
+            gateway_duration_ns: 100_000,
+            upstream_duration_ns: 900_000,
+        });
+
+        let snap = parent_store.snapshot();
+        assert_eq!(snap.total_requests(), 2);
+        assert_eq!(snap.gateway.count(ResponseSource::Upstream, 200), 1);
+        assert_eq!(snap.gateway.count(ResponseSource::Gateway, 503), 1);
+        assert_eq!(snap.gateway.bytes_in, 192);
+        assert_eq!(snap.gateway.bytes_out, 384);
+        assert_eq!(snap.global.requests_in_flight, 1);
+        assert_eq!(snap.global.ingress_rejected_total, 1);
+        assert_eq!(snap.global.cache_hits_total, 1);
     }
 }

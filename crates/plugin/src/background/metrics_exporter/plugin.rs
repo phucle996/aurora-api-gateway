@@ -25,7 +25,7 @@ use super::config::{
     MetricsExporterConfig, MetricsPushTargetConfig, MetricsTargetConfig, PrometheusPullConfig,
 };
 use super::providers::{EtpMetricsAttachment, MetricsProvider};
-use crate::background::BackgroundPlugin;
+use crate::background::{BackgroundPlugin, BackgroundScope};
 use crate::capability::{Direction, PluginCapability, SupportedProtocols};
 use crate::config::PluginConfig;
 use crate::error::PluginError;
@@ -98,6 +98,11 @@ impl BackgroundPlugin for MetricsExporterPlugin {
     #[inline(always)]
     fn task_weight(&self) -> u8 {
         40
+    }
+
+    #[inline(always)]
+    fn scope(&self) -> BackgroundScope {
+        BackgroundScope::NodeSingleton
     }
 
     #[inline(always)]

@@ -5,10 +5,10 @@
 //!     |-- root_header + histogram bounds & global metric envelopes
 //!
 //!   [Runtime: format_into(snapshot, buf)]
-//!     |-- 1. velda_http_requests_total      (Sum: sparse bit-scan per source & status code)
-//!     |-- 2. velda.bytes_in_total           (Sum)
-//!     |-- 3. velda.bytes_out_total          (Sum)
-//!     |-- 4..6. velda.{request,gateway,upstream}_duration_seconds (Histogram)
+//!     |-- 1. aurora_http_requests_total      (Sum: sparse bit-scan per source & status code)
+//!     |-- 2. aurora.bytes_in_total           (Sum)
+//!     |-- 3. aurora.bytes_out_total          (Sum)
+//!     |-- 4..6. aurora.{request,gateway,upstream}_duration_seconds (Histogram)
 //!     '-- 7..12. 6 GlobalSnapshot metrics  (Gauge / Sum)
 //! ```
 
@@ -21,36 +21,36 @@ const ATTR_GATEWAY_STATUS_PREFIX: &[u8] = b"\",\"attributes\":[{\"key\":\"source
 const ATTR_UPSTREAM_STATUS_PREFIX: &[u8] = b"\",\"attributes\":[{\"key\":\"source\",\"value\":{\"stringValue\":\"upstream\"}},{\"key\":\"http.response.status_code\",\"value\":{\"stringValue\":\"";
 const ATTR_STATUS_SUFFIX: &[u8] = b"\"}}]}";
 
-const SEP_BYTES_IN_DELTA: &[u8] = b"]}},{\"name\":\"velda.bytes_in_total\",\"description\":\"Total request payload bytes received from downstream clients\",\"unit\":\"By\",\"sum\":{\"aggregationTemporality\":1,\"isMonotonic\":true,\"dataPoints\":[";
-const SEP_BYTES_IN_CUMULATIVE: &[u8] = b"]}},{\"name\":\"velda.bytes_in_total\",\"description\":\"Total request payload bytes received from downstream clients\",\"unit\":\"By\",\"sum\":{\"aggregationTemporality\":2,\"isMonotonic\":true,\"dataPoints\":[";
+const SEP_BYTES_IN_DELTA: &[u8] = b"]}},{\"name\":\"aurora.bytes_in_total\",\"description\":\"Total request payload bytes received from downstream clients\",\"unit\":\"By\",\"sum\":{\"aggregationTemporality\":1,\"isMonotonic\":true,\"dataPoints\":[";
+const SEP_BYTES_IN_CUMULATIVE: &[u8] = b"]}},{\"name\":\"aurora.bytes_in_total\",\"description\":\"Total request payload bytes received from downstream clients\",\"unit\":\"By\",\"sum\":{\"aggregationTemporality\":2,\"isMonotonic\":true,\"dataPoints\":[";
 
-const SEP_BYTES_OUT_DELTA: &[u8] = b"]}},{\"name\":\"velda.bytes_out_total\",\"description\":\"Total response payload bytes transmitted to downstream clients\",\"unit\":\"By\",\"sum\":{\"aggregationTemporality\":1,\"isMonotonic\":true,\"dataPoints\":[";
-const SEP_BYTES_OUT_CUMULATIVE: &[u8] = b"]}},{\"name\":\"velda.bytes_out_total\",\"description\":\"Total response payload bytes transmitted to downstream clients\",\"unit\":\"By\",\"sum\":{\"aggregationTemporality\":2,\"isMonotonic\":true,\"dataPoints\":[";
+const SEP_BYTES_OUT_DELTA: &[u8] = b"]}},{\"name\":\"aurora.bytes_out_total\",\"description\":\"Total response payload bytes transmitted to downstream clients\",\"unit\":\"By\",\"sum\":{\"aggregationTemporality\":1,\"isMonotonic\":true,\"dataPoints\":[";
+const SEP_BYTES_OUT_CUMULATIVE: &[u8] = b"]}},{\"name\":\"aurora.bytes_out_total\",\"description\":\"Total response payload bytes transmitted to downstream clients\",\"unit\":\"By\",\"sum\":{\"aggregationTemporality\":2,\"isMonotonic\":true,\"dataPoints\":[";
 
-const SEP_REQ_DUR_DELTA: &[u8] = b"]}},{\"name\":\"velda.request_duration_seconds\",\"description\":\"End-to-end HTTP request duration latency histogram\",\"unit\":\"s\",\"histogram\":{\"aggregationTemporality\":1,\"dataPoints\":[";
-const SEP_REQ_DUR_CUMULATIVE: &[u8] = b"]}},{\"name\":\"velda.request_duration_seconds\",\"description\":\"End-to-end HTTP request duration latency histogram\",\"unit\":\"s\",\"histogram\":{\"aggregationTemporality\":2,\"dataPoints\":[";
+const SEP_REQ_DUR_DELTA: &[u8] = b"]}},{\"name\":\"aurora.request_duration_seconds\",\"description\":\"End-to-end HTTP request duration latency histogram\",\"unit\":\"s\",\"histogram\":{\"aggregationTemporality\":1,\"dataPoints\":[";
+const SEP_REQ_DUR_CUMULATIVE: &[u8] = b"]}},{\"name\":\"aurora.request_duration_seconds\",\"description\":\"End-to-end HTTP request duration latency histogram\",\"unit\":\"s\",\"histogram\":{\"aggregationTemporality\":2,\"dataPoints\":[";
 
-const SEP_GW_DUR_DELTA: &[u8] = b"]}},{\"name\":\"velda.gateway_duration_seconds\",\"description\":\"Gateway processing overhead duration latency histogram\",\"unit\":\"s\",\"histogram\":{\"aggregationTemporality\":1,\"dataPoints\":[";
-const SEP_GW_DUR_CUMULATIVE: &[u8] = b"]}},{\"name\":\"velda.gateway_duration_seconds\",\"description\":\"Gateway processing overhead duration latency histogram\",\"unit\":\"s\",\"histogram\":{\"aggregationTemporality\":2,\"dataPoints\":[";
+const SEP_GW_DUR_DELTA: &[u8] = b"]}},{\"name\":\"aurora.gateway_duration_seconds\",\"description\":\"Gateway processing overhead duration latency histogram\",\"unit\":\"s\",\"histogram\":{\"aggregationTemporality\":1,\"dataPoints\":[";
+const SEP_GW_DUR_CUMULATIVE: &[u8] = b"]}},{\"name\":\"aurora.gateway_duration_seconds\",\"description\":\"Gateway processing overhead duration latency histogram\",\"unit\":\"s\",\"histogram\":{\"aggregationTemporality\":2,\"dataPoints\":[";
 
-const SEP_UP_DUR_DELTA: &[u8] = b"]}},{\"name\":\"velda.upstream_duration_seconds\",\"description\":\"Upstream peer response duration latency histogram\",\"unit\":\"s\",\"histogram\":{\"aggregationTemporality\":1,\"dataPoints\":[";
-const SEP_UP_DUR_CUMULATIVE: &[u8] = b"]}},{\"name\":\"velda.upstream_duration_seconds\",\"description\":\"Upstream peer response duration latency histogram\",\"unit\":\"s\",\"histogram\":{\"aggregationTemporality\":2,\"dataPoints\":[";
+const SEP_UP_DUR_DELTA: &[u8] = b"]}},{\"name\":\"aurora.upstream_duration_seconds\",\"description\":\"Upstream peer response duration latency histogram\",\"unit\":\"s\",\"histogram\":{\"aggregationTemporality\":1,\"dataPoints\":[";
+const SEP_UP_DUR_CUMULATIVE: &[u8] = b"]}},{\"name\":\"aurora.upstream_duration_seconds\",\"description\":\"Upstream peer response duration latency histogram\",\"unit\":\"s\",\"histogram\":{\"aggregationTemporality\":2,\"dataPoints\":[";
 
-const SEP_IN_FLIGHT: &[u8] = b"]}},{\"name\":\"velda.requests_in_flight\",\"description\":\"Current number of HTTP requests in flight\",\"unit\":\"1\",\"gauge\":{\"dataPoints\":[";
+const SEP_IN_FLIGHT: &[u8] = b"]}},{\"name\":\"aurora.requests_in_flight\",\"description\":\"Current number of HTTP requests in flight\",\"unit\":\"1\",\"gauge\":{\"dataPoints\":[";
 
-const SEP_INGRESS_REJ_DELTA: &[u8] = b"]}},{\"name\":\"velda.ingress_rejected_total\",\"description\":\"Total requests terminated by Phase 1 ingress plugins\",\"unit\":\"1\",\"sum\":{\"aggregationTemporality\":1,\"isMonotonic\":true,\"dataPoints\":[";
-const SEP_INGRESS_REJ_CUMULATIVE: &[u8] = b"]}},{\"name\":\"velda.ingress_rejected_total\",\"description\":\"Total requests terminated by Phase 1 ingress plugins\",\"unit\":\"1\",\"sum\":{\"aggregationTemporality\":2,\"isMonotonic\":true,\"dataPoints\":[";
+const SEP_INGRESS_REJ_DELTA: &[u8] = b"]}},{\"name\":\"aurora.ingress_rejected_total\",\"description\":\"Total requests terminated by Phase 1 ingress plugins\",\"unit\":\"1\",\"sum\":{\"aggregationTemporality\":1,\"isMonotonic\":true,\"dataPoints\":[";
+const SEP_INGRESS_REJ_CUMULATIVE: &[u8] = b"]}},{\"name\":\"aurora.ingress_rejected_total\",\"description\":\"Total requests terminated by Phase 1 ingress plugins\",\"unit\":\"1\",\"sum\":{\"aggregationTemporality\":2,\"isMonotonic\":true,\"dataPoints\":[";
 
-const SEP_CACHE_HITS_DELTA: &[u8] = b"]}},{\"name\":\"velda.cache_hits_total\",\"description\":\"Total Phase 1 HTTP cache hits\",\"unit\":\"1\",\"sum\":{\"aggregationTemporality\":1,\"isMonotonic\":true,\"dataPoints\":[";
-const SEP_CACHE_HITS_CUMULATIVE: &[u8] = b"]}},{\"name\":\"velda.cache_hits_total\",\"description\":\"Total Phase 1 HTTP cache hits\",\"unit\":\"1\",\"sum\":{\"aggregationTemporality\":2,\"isMonotonic\":true,\"dataPoints\":[";
+const SEP_CACHE_HITS_DELTA: &[u8] = b"]}},{\"name\":\"aurora.cache_hits_total\",\"description\":\"Total Phase 1 HTTP cache hits\",\"unit\":\"1\",\"sum\":{\"aggregationTemporality\":1,\"isMonotonic\":true,\"dataPoints\":[";
+const SEP_CACHE_HITS_CUMULATIVE: &[u8] = b"]}},{\"name\":\"aurora.cache_hits_total\",\"description\":\"Total Phase 1 HTTP cache hits\",\"unit\":\"1\",\"sum\":{\"aggregationTemporality\":2,\"isMonotonic\":true,\"dataPoints\":[";
 
-const SEP_RELOADS_DELTA: &[u8] = b"]}},{\"name\":\"velda.config_reloads_total\",\"description\":\"Total configuration reload cycles performed\",\"unit\":\"1\",\"sum\":{\"aggregationTemporality\":1,\"isMonotonic\":true,\"dataPoints\":[";
-const SEP_RELOADS_CUMULATIVE: &[u8] = b"]}},{\"name\":\"velda.config_reloads_total\",\"description\":\"Total configuration reload cycles performed\",\"unit\":\"1\",\"sum\":{\"aggregationTemporality\":2,\"isMonotonic\":true,\"dataPoints\":[";
+const SEP_RELOADS_DELTA: &[u8] = b"]}},{\"name\":\"aurora.config_reloads_total\",\"description\":\"Total configuration reload cycles performed\",\"unit\":\"1\",\"sum\":{\"aggregationTemporality\":1,\"isMonotonic\":true,\"dataPoints\":[";
+const SEP_RELOADS_CUMULATIVE: &[u8] = b"]}},{\"name\":\"aurora.config_reloads_total\",\"description\":\"Total configuration reload cycles performed\",\"unit\":\"1\",\"sum\":{\"aggregationTemporality\":2,\"isMonotonic\":true,\"dataPoints\":[";
 
-const SEP_RELOAD_ERRS_DELTA: &[u8] = b"]}},{\"name\":\"velda.config_reload_errors_total\",\"description\":\"Total failed configuration reload cycles\",\"unit\":\"1\",\"sum\":{\"aggregationTemporality\":1,\"isMonotonic\":true,\"dataPoints\":[";
-const SEP_RELOAD_ERRS_CUMULATIVE: &[u8] = b"]}},{\"name\":\"velda.config_reload_errors_total\",\"description\":\"Total failed configuration reload cycles\",\"unit\":\"1\",\"sum\":{\"aggregationTemporality\":2,\"isMonotonic\":true,\"dataPoints\":[";
+const SEP_RELOAD_ERRS_DELTA: &[u8] = b"]}},{\"name\":\"aurora.config_reload_errors_total\",\"description\":\"Total failed configuration reload cycles\",\"unit\":\"1\",\"sum\":{\"aggregationTemporality\":1,\"isMonotonic\":true,\"dataPoints\":[";
+const SEP_RELOAD_ERRS_CUMULATIVE: &[u8] = b"]}},{\"name\":\"aurora.config_reload_errors_total\",\"description\":\"Total failed configuration reload cycles\",\"unit\":\"1\",\"sum\":{\"aggregationTemporality\":2,\"isMonotonic\":true,\"dataPoints\":[";
 
-const SEP_ACTIVE_GEN: &[u8] = b"]}},{\"name\":\"velda.active_generation\",\"description\":\"Active compiled gateway bundle generation\",\"unit\":\"1\",\"gauge\":{\"dataPoints\":[";
+const SEP_ACTIVE_GEN: &[u8] = b"]}},{\"name\":\"aurora.active_generation\",\"description\":\"Active compiled gateway bundle generation\",\"unit\":\"1\",\"gauge\":{\"dataPoints\":[";
 
 const HIST_MS_BOUNDS_TAIL: &[u8] = b"],\"explicitBounds\":[0.001,0.005,0.01,0.05,0.25,1.0]}";
 const HIST_GW_BOUNDS_TAIL: &[u8] = b"],\"explicitBounds\":[0.0001,0.0005,0.001,0.005,0.01,0.05]}";
@@ -98,9 +98,9 @@ impl OtlpJsonTemplate {
         let mut root_header = Vec::with_capacity(512);
         root_header.extend_from_slice(b"{\"resourceMetrics\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"");
         root_header.extend_from_slice(service_name.as_bytes());
-        root_header.extend_from_slice(b"\"}},{\"key\":\"telemetry.sdk.name\",\"value\":{\"stringValue\":\"velda-edge\"}},{\"key\":\"telemetry.sdk.language\",\"value\":{\"stringValue\":\"rust\"}}]},\"scopeMetrics\":[{\"scope\":{\"name\":\"velda-edge\",\"version\":\"");
+        root_header.extend_from_slice(b"\"}},{\"key\":\"telemetry.sdk.name\",\"value\":{\"stringValue\":\"aurora-edge\"}},{\"key\":\"telemetry.sdk.language\",\"value\":{\"stringValue\":\"rust\"}}]},\"scopeMetrics\":[{\"scope\":{\"name\":\"aurora-edge\",\"version\":\"");
         root_header.extend_from_slice(env!("CARGO_PKG_VERSION").as_bytes());
-        root_header.extend_from_slice(b"\"},\"metrics\":[{\"name\":\"velda_http_requests_total\",\"description\":\"Total HTTP requests served partitioned by response source and status code\",\"unit\":\"1\",\"sum\":{\"aggregationTemporality\":");
+        root_header.extend_from_slice(b"\"},\"metrics\":[{\"name\":\"aurora_http_requests_total\",\"description\":\"Total HTTP requests served partitioned by response source and status code\",\"unit\":\"1\",\"sum\":{\"aggregationTemporality\":");
         root_header.extend_from_slice(agg.as_bytes());
         root_header.extend_from_slice(b",\"isMonotonic\":true,\"dataPoints\":[");
 
@@ -137,7 +137,7 @@ impl OtlpJsonTemplate {
 
         let gw = &snapshot.gateway;
 
-        // 1. velda_http_requests_total (sparse exact HTTP status bit-scan per ResponseSource)
+        // 1. aurora_http_requests_total (sparse exact HTTP status bit-scan per ResponseSource)
         buf.extend_from_slice(&self.root_header);
         let mut first = true;
         for (source, attr_prefix) in [
@@ -323,18 +323,18 @@ mod tests {
                 .expect("OTLP JSON metrics must deserialize into official opentelemetry-proto schema");
         let off_metrics = &official.resource_metrics[0].scope_metrics[0].metrics;
         assert_eq!(off_metrics.len(), 12);
-        assert_eq!(off_metrics[0].name, "velda_http_requests_total");
-        assert_eq!(off_metrics[1].name, "velda.bytes_in_total");
-        assert_eq!(off_metrics[2].name, "velda.bytes_out_total");
-        assert_eq!(off_metrics[3].name, "velda.request_duration_seconds");
-        assert_eq!(off_metrics[4].name, "velda.gateway_duration_seconds");
-        assert_eq!(off_metrics[5].name, "velda.upstream_duration_seconds");
-        assert_eq!(off_metrics[6].name, "velda.requests_in_flight");
-        assert_eq!(off_metrics[7].name, "velda.ingress_rejected_total");
-        assert_eq!(off_metrics[8].name, "velda.cache_hits_total");
-        assert_eq!(off_metrics[9].name, "velda.config_reloads_total");
-        assert_eq!(off_metrics[10].name, "velda.config_reload_errors_total");
-        assert_eq!(off_metrics[11].name, "velda.active_generation");
+        assert_eq!(off_metrics[0].name, "aurora_http_requests_total");
+        assert_eq!(off_metrics[1].name, "aurora.bytes_in_total");
+        assert_eq!(off_metrics[2].name, "aurora.bytes_out_total");
+        assert_eq!(off_metrics[3].name, "aurora.request_duration_seconds");
+        assert_eq!(off_metrics[4].name, "aurora.gateway_duration_seconds");
+        assert_eq!(off_metrics[5].name, "aurora.upstream_duration_seconds");
+        assert_eq!(off_metrics[6].name, "aurora.requests_in_flight");
+        assert_eq!(off_metrics[7].name, "aurora.ingress_rejected_total");
+        assert_eq!(off_metrics[8].name, "aurora.cache_hits_total");
+        assert_eq!(off_metrics[9].name, "aurora.config_reloads_total");
+        assert_eq!(off_metrics[10].name, "aurora.config_reload_errors_total");
+        assert_eq!(off_metrics[11].name, "aurora.active_generation");
 
         if let Some(opentelemetry_proto::tonic::metrics::v1::metric::Data::Sum(sum)) =
             &off_metrics[0].data

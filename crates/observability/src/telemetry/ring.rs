@@ -119,6 +119,58 @@ const _: () = assert!(std::mem::align_of::<SpscTelemetryRing>() == 64);
 unsafe impl Send for SpscTelemetryRing {}
 unsafe impl Sync for SpscTelemetryRing {}
 
+/// Writes a 256-byte [`TelemetryRecord`] to a 64-byte aligned destination using Non-Temporal
+/// Streaming Stores on x86_64 (`VMOVNTDQ` / `MOVNTDQ` + `_mm_sfence()`) or portable copy + fence.
+///
+/// # Safety
+/// `dst` must be valid, writable, non-overlapping with `record`, and 64-byte aligned.
+#[inline(always)]
+pub(crate) unsafe fn stream_write_record(dst: *mut TelemetryRecord, record: &TelemetryRecord) {
+    debug_assert!((dst as usize) & 63 == 0);
+
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        use core::arch::x86_64::*;
+        // Evaluated at compile-time (target-cpu=x86-64-v3 defines avx2 statically in .cargo/config.toml).
+        // Eliminates dynamic CPUID cache lookups (_RNvNtNtCs...CACHE@GOTPCREL) and branch tests on the hot path.
+        if cfg!(target_feature = "avx2") {
+            let s = record as *const TelemetryRecord as *const __m256i;
+            let d = dst as *mut __m256i;
+            let v0 = _mm256_load_si256(s);
+            let v1 = _mm256_load_si256(s.add(1));
+            let v2 = _mm256_load_si256(s.add(2));
+            let v3 = _mm256_load_si256(s.add(3));
+            let v4 = _mm256_load_si256(s.add(4));
+            let v5 = _mm256_load_si256(s.add(5));
+            let v6 = _mm256_load_si256(s.add(6));
+            let v7 = _mm256_load_si256(s.add(7));
+            _mm256_stream_si256(d, v0);
+            _mm256_stream_si256(d.add(1), v1);
+            _mm256_stream_si256(d.add(2), v2);
+            _mm256_stream_si256(d.add(3), v3);
+            _mm256_stream_si256(d.add(4), v4);
+            _mm256_stream_si256(d.add(5), v5);
+            _mm256_stream_si256(d.add(6), v6);
+            _mm256_stream_si256(d.add(7), v7);
+            _mm_sfence();
+        } else {
+            let s = record as *const TelemetryRecord as *const __m128i;
+            let d = dst as *mut __m128i;
+            for i in 0..16 {
+                let v = _mm_load_si128(s.add(i));
+                _mm_stream_si128(d.add(i), v);
+            }
+            _mm_sfence();
+        }
+    }
+
+    #[cfg(not(target_arch = "x86_64"))]
+    unsafe {
+        std::ptr::copy_nonoverlapping(record as *const TelemetryRecord, dst, 1);
+        std::sync::atomic::fence(Ordering::Release);
+    }
+}
+
 impl SpscTelemetryRing {
     pub fn new(capacity: usize) -> Self {
         let cap = capacity.max(64).next_power_of_two();
@@ -184,49 +236,7 @@ impl SpscTelemetryRing {
         let idx = head & self.geo.mask;
         unsafe {
             let dst = (*self.geo.base.as_ptr().add(idx)).get();
-            debug_assert!((dst as usize) & 63 == 0);
-
-            #[cfg(target_arch = "x86_64")]
-            {
-                use core::arch::x86_64::*;
-                // Evaluated at compile-time (target-cpu=x86-64-v3 defines avx2 statically in .cargo/config.toml).
-                // Eliminates dynamic CPUID cache lookups (_RNvNtNtCs...CACHE@GOTPCREL) and branch tests on the hot path.
-                if cfg!(target_feature = "avx2") {
-                    let s = record as *const TelemetryRecord as *const __m256i;
-                    let d = dst as *mut __m256i;
-                    let v0 = _mm256_load_si256(s);
-                    let v1 = _mm256_load_si256(s.add(1));
-                    let v2 = _mm256_load_si256(s.add(2));
-                    let v3 = _mm256_load_si256(s.add(3));
-                    let v4 = _mm256_load_si256(s.add(4));
-                    let v5 = _mm256_load_si256(s.add(5));
-                    let v6 = _mm256_load_si256(s.add(6));
-                    let v7 = _mm256_load_si256(s.add(7));
-                    _mm256_stream_si256(d, v0);
-                    _mm256_stream_si256(d.add(1), v1);
-                    _mm256_stream_si256(d.add(2), v2);
-                    _mm256_stream_si256(d.add(3), v3);
-                    _mm256_stream_si256(d.add(4), v4);
-                    _mm256_stream_si256(d.add(5), v5);
-                    _mm256_stream_si256(d.add(6), v6);
-                    _mm256_stream_si256(d.add(7), v7);
-                    _mm_sfence();
-                } else {
-                    let s = record as *const TelemetryRecord as *const __m128i;
-                    let d = dst as *mut __m128i;
-                    for i in 0..16 {
-                        let v = _mm_load_si128(s.add(i));
-                        _mm_stream_si128(d.add(i), v);
-                    }
-                    _mm_sfence();
-                }
-            }
-
-            #[cfg(not(target_arch = "x86_64"))]
-            {
-                std::ptr::copy_nonoverlapping(record as *const TelemetryRecord, dst, 1);
-                std::sync::atomic::fence(Ordering::Release);
-            }
+            stream_write_record(dst, record);
         }
 
         self.producer

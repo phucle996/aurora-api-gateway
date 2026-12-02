@@ -250,7 +250,7 @@ unsafe fn run_ingress_plugins(ctx: &IngressExecCtx<'_>, out: &mut AuroraIngressO
         out.action = AURORA_INGRESS_RESPOND;
         out.respond_kind = AURORA_RESPOND_STATUS;
         out.respond_status = 400;
-        global_metrics_ref().global().ingress_reject();
+        global_metrics_ref().ingress_reject();
         let (cp, cl) =
             unsafe { alloc_and_copy(input.alloc_ctx, input.alloc_fn, b"application/json") };
         out.content_type = cp;
@@ -368,7 +368,7 @@ unsafe fn run_ingress_plugins(ctx: &IngressExecCtx<'_>, out: &mut AuroraIngressO
                     .is_some_and(|v| v == b"HIT")
             {
                 out.respond_kind = AURORA_RESPOND_CACHE_HIT;
-                global_metrics_ref().global().cache_hit();
+                global_metrics_ref().cache_hit();
             } else if (300..400).contains(&status)
                 && let Some(loc) = req.headers.bypass_get("location")
             {
@@ -378,7 +378,7 @@ unsafe fn run_ingress_plugins(ctx: &IngressExecCtx<'_>, out: &mut AuroraIngressO
                 out.location_len = ll;
             } else {
                 out.respond_kind = AURORA_RESPOND_STATUS;
-                global_metrics_ref().global().ingress_reject();
+                global_metrics_ref().ingress_reject();
             }
 
             let body_bytes = resp.body.as_slice();

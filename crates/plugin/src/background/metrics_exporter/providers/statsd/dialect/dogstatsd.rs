@@ -261,22 +261,22 @@ mod tests {
         let snap1 = store.snapshot();
         let delta = snap1.delta_since(&MetricsSnapshot::zero());
 
-        let tpl = DogStatsdTemplate::new("velda");
+        let tpl = DogStatsdTemplate::new("aurora");
         let mut buf = Vec::with_capacity(2048);
         let mut out = String::new();
         let (_pkts, metrics) = tpl.format(&delta, &mut buf, 1432, |pkt| {
             out.push_str(std::str::from_utf8(pkt).unwrap());
         });
         assert!(metrics > 0);
-        assert!(out.contains("velda.ingress.rejected:1|c\n"));
-        assert!(out.contains("velda.cache.hits:1|c\n"));
-        assert!(out.contains("velda.http.requests:1|c|#source:gateway,code:403\n"));
+        assert!(out.contains("aurora.ingress.rejected:1|c\n"));
+        assert!(out.contains("aurora.cache.hits:1|c\n"));
+        assert!(out.contains("aurora.http.requests:1|c|#source:gateway,code:403\n"));
         assert!(!out.contains("internal_status"));
         assert!(!out.contains("status_class"));
-        assert!(out.contains("velda.bytes.in:64|c\n"));
-        assert!(out.contains("velda.bytes.out:128|c\n"));
-        assert!(out.contains("velda.request_duration_ms.bucket:1|c|#le:1\n"));
-        assert!(out.contains("velda.gateway_duration_us.bucket:1|c|#le:500\n"));
-        assert!(out.contains("velda.upstream_duration_ms.bucket:0|c|#le:1\n"));
+        assert!(out.contains("aurora.bytes.in:64|c\n"));
+        assert!(out.contains("aurora.bytes.out:128|c\n"));
+        assert!(out.contains("aurora.request_duration_ms.bucket:1|c|#le:1\n"));
+        assert!(out.contains("aurora.gateway_duration_us.bucket:1|c|#le:500\n"));
+        assert!(out.contains("aurora.upstream_duration_ms.bucket:0|c|#le:1\n"));
     }
 }
