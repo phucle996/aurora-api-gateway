@@ -329,10 +329,10 @@ impl EscalationArena {
     }
 }
 
-/// Returns coarse monotonic `100ms` ticks from `aurora_engine::clock`.
+/// Returns coarse `100ms` ticks from `aurora_engine::clock::coarse_millis()`.
 #[inline(always)]
 pub(crate) fn monotonic_tick_100ms() -> u64 {
-    aurora_engine::clock::now_unix_nanos() / 100_000_000
+    aurora_engine::clock::coarse_millis() / 100
 }
 
 #[inline(always)]

@@ -25,11 +25,11 @@ Every boundary struct uses explicit C padding and `size_of` / `offset_of!` asser
 | Struct | Byte Size | Critical Field Offsets | Purpose |
 |---|---:|---|---|
 | `AuroraHeader` | `40` | `name@0`, `value@8`, `lowcase_name@16`, `name_len@24`, `value_len@28`, `op@32` | Inbound/outbound HTTP header descriptor (`OP_SET=0`, `OP_ADD=1`, `OP_REMOVE=2`) |
-| `AuroraIngressInput` | `152` | `alloc_fn@0`, `alloc_ctx@8`, `in_headers@16`, `now_ms@144` | Zero-copy request metadata + NGINX `r->pool` allocator closure |
-| `AuroraIngressOutcome` | `2720` | `action@0`, `request_id@72`, `ingress_time_nanos@80`, `headers_count@152`, `headers@160` | Ingress verdict (`ALLOW`/`RESPOND`), minted request ID, upstream/rewrite targets, mutations |
-| `AuroraEgressInput` | `264` | `stage@0`, `plan_id@4`, `generation@8`, `req_headers@32`, `resp_headers@48`, `body@216` | Two-stage egress metadata (`STAGE_HEAD=0` or `STAGE_BODY=1`) + contiguous response body |
+| `AuroraIngressInput` | `168` | `alloc_fn@0`, `alloc_ctx@8`, `in_headers@16`, `req_body@136`, `now_unix_nanos@160` | Zero-copy request metadata + NGINX `r->pool` allocator + C-captured ingress nanos |
+| `AuroraIngressOutcome` | `2696` | `action@0`, `request_id@56`, `ingress_time_nanos@64`, `headers_count@128`, `headers@136` | Ingress verdict (`ALLOW`/`RESPOND`), minted request ID, upstream/rewrite targets, mutations |
+| `AuroraEgressInput` | `216` | `stage@0`, `plan_id@4`, `generation@8`, `req_headers@32`, `resp_headers@48`, `body@168`, `now_unix_nanos@208` | Two-stage egress metadata (`STAGE_HEAD=0` or `STAGE_BODY=1`) + C-captured egress nanos |
 | `AuroraEgressOutcome` | `2616` | `action@0`, `compression_algo@4`, `need_body_filter@8`, `headers@24`, `out_body@2600` | Header mutations, body compression state, and pool-allocated transformed payload |
-| `AuroraLogInput` | `120` | `generation@0`, `plan_id@8`, `status@12`, `duration_us@16`, `request_id@104`, `ingress_time_nanos@112` | Request accounting scalars + C-borrowed slices (`method`, `host`, `path`, `client_ip`) |
+| `AuroraLogInput` | `136` | `generation@0`, `plan_id@8`, `status@12`, `duration_ns@16`, `request_id@104`, `ingress_time_nanos@112`, `upstream_duration_ns@120`, `gateway_duration_ns@128` | Request accounting scalars + C-borrowed slices (`method`, `host`, `path`, `client_ip`) |
 
 ### Bounded Header Array
 `AURORA_MAX_HEADERS` is capped at `64` headers (`AuroraHeader headers[64]`) per ingress/egress boundary call to keep `AuroraIngressOutcome` and `AuroraEgressOutcome` purely stack-allocated in C without variable-length heap vectors. Headers beyond slot 64 are ignored at the ABI marshalling boundary (`load_header_store`, `emit_dirty_headers`, `emit_all_headers`).

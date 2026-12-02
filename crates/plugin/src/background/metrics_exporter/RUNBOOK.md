@@ -2,146 +2,180 @@
 
 ## 1. Configuration Parameter Reference (`MetricsExporterConfig`)
 
-`metrics_exporter` is registered in `plugins.json` under `"id": "metrics_exporter"`. It takes a non-empty `targets` array discriminated by `"mode": "pull" | "push"`.
+Registered in `spec.json` (`background_plugins`) with `"kind": "metrics_exporter"`. Requires a non-empty `targets` array discriminated by `"mode": "pull" | "push"`.
 
 ### 1.1 Pull Target Fields (`mode: "pull"` — Prometheus OpenMetrics Server)
 
-| Field | Type | Constraints / Allowed Values | Purpose |
+| Field | Type | Validation / Allowed Values | Behavior |
 | :--- | :--- | :--- | :--- |
-| `mode` | `string` | `"pull"` | Enables local HTTP/HTTPS scrape server (requires zero `etp.json` entry). |
-| `listen` | `string` | Valid `SocketAddr` (`0.0.0.0:9090`) | Bind socket address opened via `acquire_shadow_tcp`. |
-| `path` | `string` | Non-empty, begins with `/` (`"/metrics"`) | Scrape route. `/healthz` is always exposed concurrently without auth checks. |
-| `protocol` | `string` | `"http"`, `"https"` | Must align with `tls.mode` (`"none"` vs `"tls"`/`"mtls"`). |
-| `scrape.timeout_ms` | `u64` | `100..=120_000` | Read/write timeout and `Semaphore` wait deadline per scrape request. |
-| `scrape.max_concurrency` | `usize` | `1..=1024` | Max simultaneous scrape connections and `BufferPool` initial slot count. |
-| `scrape.max_buffer_size_kb` | `usize` | `8..=4096` | Pre-allocated scratch buffer capacity in KB (`buffer_bytes = kb * 1024`). |
-| `tls.mode` | `string` | `"none"`, `"tls"`, `"mtls"` | TLS mode; `"tls"` requires `cert_file`+`key_file`, `"mtls"` adds `client_ca_file`. |
-| `cors.enabled` | `bool` | `true` \| `false` | Enables CORS response headers and `OPTIONS` preflight handling. |
-| `auth.mode` | `string` | `"none"`, `"bearer"`, `"basic"` | Auth guard on `path` (`token` for bearer, `username`+`password` for basic). |
+| `mode` | `string` | `"pull"` | Starts an async HTTP/1.1 or HTTPS scrape server on the singleton shadow worker. |
+| `listen` | `string` | Valid `SocketAddr` (`"0.0.0.0:9090"`) | Bound directly by `TcpListener::bind`. |
+| `path` | `string` | Must begin with `/` (after `.trim()`) | Scrape path (`"/metrics"`). `"/healthz"` is always served without auth. |
+| `protocol` | `string` | `"http"`, `"https"` | Case-insensitive; `"https"` requires `tls.mode` = `"tls"` or `"mtls"`. |
+| `scrape.timeout_ms` | `u64` | `100..=120_000` | Request read/write deadline (`handshake_timeout` clamped to `min(timeout_ms, 2000)` ms). |
+| `scrape.max_concurrency` | `usize` | `1..=1024` | Max concurrent scrape connections (`Semaphore`) and pre-allocated `BufferPool` count. |
+| `scrape.max_buffer_size_kb` | `usize` | `8..=4096` | Max OpenMetrics payload buffer (`BufferPool` pre-sizes `kb.max(32) * 1024` B). Exceeding returns `PluginError::BufferOverflow` (`500`). |
+| `tls.mode` | `string` | `"none"`, `"tls"`, `"mtls"` | `"tls"` requires `cert_file` + `key_file`; `"mtls"` adds `client_ca_file` (TLS 1.2/1.3). |
+| `cors.enabled` | `bool` | `true \| false` | When `true`, `allow_origins` must be non-empty; handles `OPTIONS` preflight (`204`). |
+| `cors.allow_origins` | `string[]` | Non-empty when enabled (`"*"` allowed) | Echoes matching `Origin` + `Vary: Origin`. |
+| `cors.allow_methods` | `string[]` | Defaults to `GET, OPTIONS` when empty | Emitted in `Access-Control-Allow-Methods`. |
+| `cors.allow_headers` | `string[]` | Header list | Emitted in `Access-Control-Allow-Headers`. |
+| `auth.mode` | `string` | `"none"`, `"bearer"`, `"basic"` | `"bearer"` requires `token`; `"basic"` requires `username` + `password`. |
 
 ### 1.2 Push Target Fields (`mode: "push"` — ETP OTLP / StatsD Exporters)
 
-| Field | Type | Default | Constraint / Allowed Values | Purpose |
+| Field | Type | Default | Validation / Allowed Values | Behavior |
 | :--- | :--- | :---: | :--- | :--- |
-| `mode` | `string` | Required | `"push"` | Routes target through `aurora-etp` (`OtlpEtp` or `StatsdEtp`). |
-| `etp_id` | `string` | Required | Trimmed non-empty ID | References an `otlp` or `statsd` pool in `etp.json`. |
-| `etp_kind` | `string \| null` | `null` | Expected backend kind | Optional compile-time assertion enforced during `aurora-control-worker` / attach. |
-| `interval_secs` | `u64 \| null` | `15` (OTLP) / `2` (StatsD) | `1..=3600` | Periodic flush interval on the Shadow Worker. |
-| `request_timeout_ms` | `u64 \| null` | `5000` *(OTLP)* | `100..=60_000` | Per-export HTTP/gRPC client request timeout. |
-| `service_name` | `string \| null` | `"aurora-gateway"` *(OTLP)* | Trimmed non-empty string | Baked into OTLP Resource `service.name` attribute. |
-| `temporality` | `string \| null` | `"delta"` *(OTLP)* | `"delta"` (`1`), `"cumulative"` (`2`) | Sum temporality (`delta` uses `curr.delta_since(&prev)`). |
-| `prefix` | `string \| null` | ETP `prefix` or `"velda"` *(StatsD)* | String | Metric prefix; empty config falls back to ETP `prefix`. |
-| `dialect` | `string \| null` | ETP `flavor` or `"dogstatsd"` *(StatsD)* | `"dogstatsd"`, `"standard"` | `#tag:val` DogStatsD format vs dot-separated Graphite/Standard format. |
-| `max_packet_size` | `usize \| null` | `1432` *(StatsD)* | `256..=65507` | MTU ceiling per UDP datagram packed by `StatsdBatchWriter`. |
+| `mode` | `string` | Required | `"push"` | Attaches via `aurora-etp` (`Otlp` or `Statsd`). |
+| `etp_id` | `string` | Required | Non-empty trimmed string | Matches an entry in `etps[]`. |
+| `etp_kind` | `string \| null` | `null` | Optional string | Verified by control worker against the ETP definition. |
+| `interval_secs` | `u64 \| null` | `15` (OTLP) / `2` (StatsD) | `1..=3600` | Periodic flush tick (`MissedTickBehavior::Skip`). |
+| `request_timeout_ms` | `u64 \| null` | `5000` *(OTLP)* | `100..=60_000` | Per-RPC HTTP/1.1 or gRPC request timeout. |
+| `service_name` | `string \| null` | `"aurora-edge"` *(OTLP)* | Trimmed non-empty string | Baked into OTLP Resource `service.name`. |
+| `temporality` | `string \| null` | `"delta"` *(OTLP)* | `"delta"` (`1`), `"cumulative"` (`2`) | Delta computes `curr.delta_since(&prev)` on each tick. |
+| `prefix` | `string \| null` | ETP `prefix` or `"aurora"` *(StatsD)* | String | Precedence: target `prefix` (if non-empty) -> ETP `prefix` -> `"aurora"`. |
+| `dialect` | `string \| null` | ETP `flavor` or `"standard"` *(StatsD)* | `"dogstatsd"`, `"standard"` | Precedence: explicit target `dialect` -> ETP `flavor` (`DogStatsd`/`Standard`). |
+| `max_packet_size` | `usize \| null` | `1432` *(StatsD)* | `256..=65507` | UDP datagram payload ceiling per packed packet. |
 
 ---
 
-## 2. Supported Metrics Sink Matrix (`aurora-etp`)
+## 2. Exported Metric Catalog (Exact Wire Names & Units)
 
-| Target Kind | Transport & Framing | Temporality / Packaging |
+### 2.1 Prometheus Pull (`GET /metrics`)
+
+- `aurora_http_requests_total{source="gateway|upstream",code="100..599|other"}` (`counter`) — Exact status counts partitioned by response origin; only non-zero active codes from the bitmask appear.
+- `aurora_bytes_in_total` (`counter`), `aurora_bytes_out_total` (`counter`) — Total client request and wire response bytes.
+- `aurora_request_duration_seconds_{bucket,count}` (`histogram`) — Cumulative buckets `le` $\in \{0.001, 0.005, 0.01, 0.05, 0.25, 1.0, +\text{Inf}\}$.
+- `aurora_gateway_duration_seconds_{bucket,count}` (`histogram`) — Cumulative buckets `le` $\in \{0.0001, 0.0005, 0.001, 0.005, 0.01, 0.05, +\text{Inf}\}$.
+- `aurora_upstream_duration_seconds_{bucket,count}` (`histogram`) — Cumulative buckets `le` $\in \{0.001, 0.005, 0.01, 0.05, 0.25, 1.0, +\text{Inf}\}$; increments only when `source == Upstream`.
+- Global gauges/counters: `aurora_requests_in_flight` (`gauge`), `aurora_ingress_rejected_total` (`counter`), `aurora_cache_hits_total` (`counter`), `aurora_config_reloads_total` (`counter`), `aurora_config_reload_errors_total` (`counter`), `aurora_active_generation` (`gauge`).
+
+### 2.2 OTLP (`application/x-protobuf`, `application/json`, `application/grpc`)
+
+- Sparse HTTP requests Sum (`unit: "1"`): `aurora_http_requests_total` with attributes `source` (`"gateway"` | `"upstream"`) and `http.response.status_code` (`"200"`, ..., `"other"`).
+- Scalar Metrics (`unit: "By"` / `"1"`): `aurora.bytes_in_total`, `aurora.bytes_out_total`, `aurora.requests_in_flight` (Gauge), `aurora.ingress_rejected_total`, `aurora.cache_hits_total`, `aurora.config_reloads_total`, `aurora.config_reload_errors_total`, `aurora.active_generation` (Gauge).
+- Disjoint Histograms (`unit: "s"`): `aurora.request_duration_seconds`, `aurora.upstream_duration_seconds` (`explicitBounds: [0.001, 0.005, 0.01, 0.05, 0.25, 1.0]`), `aurora.gateway_duration_seconds` (`explicitBounds: [0.0001, 0.0005, 0.001, 0.005, 0.01, 0.05]`). OTLP histograms omit OpenMetrics `_bucket`/`+Inf` names and emit 7 disjoint `bucket_counts` directly.
+
+### 2.3 StatsD / DogStatsD (`prefix = "aurora"` default)
+
+| Metric Family | DogStatsD Wire Format | Standard StatsD Wire Format |
 | :--- | :--- | :--- |
-| **Prometheus Pull (`mode: "pull"`)** | Direct HTTP/1.1 or HTTPS (`BufferPool` + `acquire_shadow_tcp`) | Cumulative OpenMetrics text + `GET /healthz` probe. |
-| **OTLP HTTP/Protobuf (`etp kind: "otlp"`)** | HTTP/1.1 Keep-Alive `POST /v1/metrics` (`application/x-protobuf`) | Configurable `delta` (`1`) or `cumulative` (`2`). |
-| **OTLP HTTP/JSON (`etp kind: "otlp"`)** | HTTP/1.1 Keep-Alive `POST /v1/metrics` (`application/json`) | Configurable `delta` (`1`) or `cumulative` (`2`). |
-| **OTLP gRPC (`etp kind: "otlp"`)** | Native HTTP/2 `h2c`/TLS `MetricsService/Export` | Configurable `delta` (`1`) or `cumulative` (`2`). |
-| **DogStatsD (`etp kind: "statsd"`)** | UDP batched up to `64` pkts/syscall (`libc::sendmmsg` on Linux) | Delta per interval, `#tag:value` encoding, MTU-packed (`1432 B` default). |
-| **Standard StatsD (`etp kind: "statsd"`)** | UDP batched up to `64` pkts/syscall (`libc::sendmmsg` on Linux) | Delta per interval, dot-hierarchy counters/gauges, MTU-packed. |
+| HTTP Requests | `{pfx}.http.requests:{n}\|c\|#source:{s},code:{c}` | `{pfx}.http.requests.{s}.{c}:{n}\|c` |
+| Bytes In / Out | `{pfx}.bytes.in:{n}\|c`, `{pfx}.bytes.out:{n}\|c` | `{pfx}.bytes.in:{n}\|c`, `{pfx}.bytes.out:{n}\|c` |
+| Request Duration | `{pfx}.request_duration_ms.bucket:{n}\|c\|#le:{b}` | `{pfx}.request_duration_ms.{b}:{n}\|c` |
+| Gateway Duration | `{pfx}.gateway_duration_us.bucket:{n}\|c\|#le:{b}` | `{pfx}.gateway_duration_us.{b}:{n}\|c` |
+| Upstream Duration | `{pfx}.upstream_duration_ms.bucket:{n}\|c\|#le:{b}` | `{pfx}.upstream_duration_ms.{b}:{n}\|c` |
+| Globals | `{pfx}.requests.in_flight\|g`, `{pfx}.ingress.rejected\|c`, `{pfx}.cache.hits\|c`, `{pfx}.config.reloads.total\|c`, `{pfx}.config.reloads.errors\|c`, `{pfx}.config.active_generation\|g` | Same dot names and `\|g` / `\|c` types |
+
+Histogram bucket suffixes `{b}` are `1, 5, 10, 50, 250, 1000, inf` for `request_duration_ms` / `upstream_duration_ms`, and `100, 500, 1000, 5000, 10000, 50000, inf` for `gateway_duration_us`. Both StatsD dialects always emit **deltas per `interval_secs`** (`curr.delta_since(&prev)`).
 
 ---
 
-## 3. Configuration Recipes
-
-### 3.1 `etp.json` Multi-Sink Telemetry Pools
+## 3. Canonical Multi-Target Recipe (`spec.json`)
 
 ```json
 {
-  "schema_version": 1,
   "etps": [
     {
-      "id": "otlp-http-proto",
+      "id": "otlp-http",
       "kind": "otlp",
-      "transport": "http",
-      "encoding": "protobuf",
-      "endpoints": [{ "address": "192.168.122.20:4318", "weight": 1 }],
-      "metrics_path": "/v1/metrics",
-      "pool": { "max_idle_per_endpoint": 8, "idle_timeout_secs": 90 }
+      "config": {
+        "protocol": "http_protobuf",
+        "endpoint": "http://192.168.122.20:4318",
+        "pool_size": 2,
+        "connect_timeout_ms": 2000
+      }
     },
     {
       "id": "otlp-grpc",
       "kind": "otlp",
-      "transport": "grpc",
-      "endpoints": [{ "address": "192.168.122.20:4317", "weight": 1 }],
-      "pool": { "max_idle_per_endpoint": 4, "idle_timeout_secs": 90 }
+      "config": {
+        "protocol": "grpc",
+        "endpoint": "http://192.168.122.20:4317",
+        "pool_size": 2,
+        "connect_timeout_ms": 2000
+      }
     },
     {
       "id": "statsd-dog",
       "kind": "statsd",
-      "flavor": "dogstatsd",
-      "prefix": "velda",
-      "endpoints": [{ "address": "192.168.122.20:8125", "weight": 1 }],
-      "pool": { "size": 4 }
+      "config": {
+        "endpoint": "192.168.122.20:8125",
+        "flavor": "dogstatsd",
+        "prefix": "aurora",
+        "pool_size": 2
+      }
+    }
+  ],
+  "background_plugins": [
+    {
+      "id": "metrics_exporter",
+      "kind": "metrics_exporter",
+      "config": {
+        "targets": [
+          {
+            "mode": "pull",
+            "listen": "0.0.0.0:9090",
+            "path": "/metrics",
+            "protocol": "http",
+            "scrape": { "timeout_ms": 5000, "max_concurrency": 32, "max_buffer_size_kb": 512 },
+            "tls": { "mode": "none", "cert_file": null, "key_file": null, "client_ca_file": null },
+            "cors": { "enabled": false, "allow_origins": [], "allow_methods": [], "allow_headers": [] },
+            "auth": { "mode": "none", "token": null, "username": null, "password": null }
+          },
+          {
+            "mode": "push",
+            "etp_id": "otlp-http",
+            "interval_secs": 15,
+            "request_timeout_ms": 5000,
+            "service_name": "aurora-edge",
+            "temporality": "delta"
+          },
+          {
+            "mode": "push",
+            "etp_id": "otlp-grpc",
+            "interval_secs": 15,
+            "request_timeout_ms": 5000,
+            "service_name": "aurora-edge",
+            "temporality": "cumulative"
+          },
+          {
+            "mode": "push",
+            "etp_id": "statsd-dog",
+            "interval_secs": 2,
+            "prefix": "aurora",
+            "dialect": "dogstatsd",
+            "max_packet_size": 1432
+          }
+        ]
+      }
     }
   ]
 }
 ```
 
-### 3.2 `plugins.json` Hybrid Prometheus + OTLP Proto + DogStatsD
-
-```json
-{
-  "id": "metrics_exporter",
-  "config": {
-    "targets": [
-      {
-        "mode": "pull",
-        "listen": "0.0.0.0:9090",
-        "path": "/metrics",
-        "protocol": "http",
-        "scrape": { "timeout_ms": 5000, "max_concurrency": 32, "max_buffer_size_kb": 512 },
-        "tls": { "mode": "none", "cert_file": null, "key_file": null, "client_ca_file": null },
-        "cors": { "enabled": false, "allow_origins": [], "allow_methods": [], "allow_headers": [] },
-        "auth": { "mode": "none", "token": null, "username": null, "password": null }
-      },
-      {
-        "mode": "push",
-        "etp_id": "otlp-http-proto",
-        "interval_secs": 15,
-        "request_timeout_ms": 5000,
-        "service_name": "aurora-gateway",
-        "temporality": "delta"
-      },
-      {
-        "mode": "push",
-        "etp_id": "statsd-dog",
-        "interval_secs": 2,
-        "dialect": "dogstatsd",
-        "max_packet_size": 1432
-      }
-    ]
-  }
-}
-```
-
 ---
 
-## 4. Resilience, Backoff & Runtime Signals
+## 4. Resilience, Backoff & Failure Semantics
 
-- **OTLP Export Backoff & Circuit Cooldown (`plugin.rs`)**:
-  - Attempts `1..=10` apply exponential sleep `min(100ms << (attempt - 1), 2000ms)`.
-  - On reaching `10` consecutive failures, enters a **30-second cool-down**, logs skip cycles at `debug`, resets failure counter, and retries cleanly.
-  - Because `prev` snapshot is only updated on `Ok(())`, transient OTLP collector restarts accumulate into the next delta without silent counter gaps.
-- **StatsD Socket Recovery (`wire.rs`)**:
-  - Send failures trigger `lease.reconnect().await` on the in-place `Slot[idx]` and retry once before calling `lease.recreate_in_background()`; failed ticks preserve the prior snapshot baseline.
-- **Internal Plugin Counters**: `flushed_count` tracks successful OTLP HTTP/gRPC flushes (or StatsD datagrams sent) and `failed_count` tracks failed export cycles.
+- **Prometheus Pull Scrape Protection**:
+  - `try_acquire_owned()` runs on the accept loop before TLS handshake or task spawn; exhausted permits immediately reply `503 Service Unavailable` (`Retry-After: 1`) without allocating scrape buffers.
+  - Wrong method returns `405 Method Not Allowed`; wrong path returns `404 Not Found`; invalid auth returns `401 Unauthorized`; oversized output (`buf.len() > max_buffer_size_kb * 1024`) returns `500 Internal Server Error` and logs `"Failed to serialize metrics snapshot"`.
+- **OTLP Push Backoff & Cool-Down (`plugin.rs`)**:
+  - Failed `push_tick` preserves `self.prev_snapshot` so delta counts are not lost across transient collector outages.
+  - Attempts `1..=10` apply exponential backoff `min(100 * 2^(attempt - 1), 2000)` ms (skipped if shutting down).
+  - After `> 10` consecutive failures, enters a `30 s` cool-down skipping intermediate interval ticks, then resets failures and retries.
+- **StatsD Push Retry Semantics (`wire.rs`, `plugin.rs`)**:
+  - On send failure, reconnects the pooled `UdpSocket` once (`lease.reconnect().await`); if retry still fails, schedules `lease.recreate_in_background()`, retains `self.prev_snapshot` (so counts roll into the next tick), and waits for the next interval tick.
 
 ---
 
 ## 5. Incident Triage Playbook
 
-| Symptom | Root Cause | Mitigation |
+| Symptom | Root Cause Checklist | Verification / Action |
 | :--- | :--- | :--- |
-| Config error `has no attached ETP for etp_id '...'` | Push `etp_id` absent from `etp.json` or mismatched `aurora-control-worker` artifact. | Add/fix matching ETP entry in `etp.json` and run `aurora-control-worker` before reloading `aurora-gateway`. |
-| Config error `protocol 'https' requires tls.mode != 'none'` | Inconsistent pull TLS settings. | Use `protocol: "http"` + `tls.mode: "none"`, or configure `cert_file` / `key_file` for `"https"`. |
-| StatsD UDP drops across VPN/overlay MTU | `max_packet_size: 1432` exceeds overlay tunnel MTU (WireGuard/GRE/VXLAN). | Reduce `max_packet_size` to `1200` (allowed `256..=65507`). |
-| OTLP warns `OTLP metrics push in 30s cool-down` | Target OTLP collector failed > `10` consecutive export intervals. | Check `aurora-obs` / OTLP receiver `:4317`/`:4318` health; counters continue accumulating safely in RAM until recovery. |
-| Pull scrape timeout under heavy Prometheus fan-in | Low `scrape.max_concurrency` or undersized `scrape.timeout_ms`. | Increase `max_concurrency` (`<= 1024`) and size `max_buffer_size_kb` >= `256` KB. |
+| Scrape returns `503 Max Scrape Concurrency Reached` | Concurrent scrapers exceed `scrape.max_concurrency` or slow scraper holds connections until `timeout_ms`. | Check scraper interval overlap; raise `scrape.max_concurrency` (`<= 1024`) or lower `scrape.timeout_ms`. |
+| Scrape returns `500` during high status-cardinality traffic | Many distinct HTTP codes caused OpenMetrics payload to exceed `scrape.max_buffer_size_kb * 1024`. | With all `501 × 2` codes populated, output is ~`55 KB`; ensure `max_buffer_size_kb` >= `128` (`<= 4096`). |
+| Pull listener logs `Address already in use` | Another host daemon holds the port, OR NGINX master was not initialized via `aurora_master_init`. | Verify NGINX loaded the current `ngx_http_gateway_module.so` calling `aurora_master_init(worker_count)` and check `ss -tulpn`. |
+| OTLP collector missing metrics | Check warning `"Failed to push OTLP metrics payload"` or `"in 30s cool-down"`; verify ETP endpoint, protocol (`http_protobuf` vs `http_json` vs `grpc`), and `metrics_path` (`/v1/metrics`). | Test endpoint directly and inspect `spec.json` ETP definition. |
+| `aurora_gateway_duration_seconds` stuck in wrong bucket | Verify nanosecond adapter build is deployed (`AuroraLogInput.duration_ns`, `aurora_monotonic_ns()`). | Inspect JSONL `log_exporter` records (`duration_ns == gateway_duration_ns + upstream_duration_ns`). |

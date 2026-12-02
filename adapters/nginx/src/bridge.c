@@ -15,6 +15,27 @@
 
 #include "gateway.h"
 
+/* Worker-local CLOCK_MONOTONIC -> CLOCK_REALTIME offset updated on boot and 50ms timer sync. */
+static int64_t    g_aurora_mono_to_unix_ns = 0;
+static ngx_flag_t g_aurora_clock_synced      = 0;
+
+void ngx_http_gateway_sync_clock(void) {
+  uint64_t rt = aurora_realtime_ns();
+  uint64_t mt = aurora_monotonic_ns();
+  if (rt != 0) {
+    g_aurora_mono_to_unix_ns = (int64_t)rt - (int64_t)mt;
+    g_aurora_clock_synced    = 1;
+  }
+}
+
+uint64_t ngx_http_gateway_mono_to_unix_ns(uint64_t mono_ns) {
+  if (AURORA_UNLIKELY(!g_aurora_clock_synced)) {
+    ngx_http_gateway_sync_clock();
+  }
+  int64_t res = (int64_t)mono_ns + g_aurora_mono_to_unix_ns;
+  return (res > 0) ? (uint64_t)res : 0ULL;
+}
+
 void *ngx_http_gateway_pool_alloc(void *alloc_ctx, size_t len) {
   if (alloc_ctx == NULL || len == 0) {
     return NULL;
@@ -60,8 +81,8 @@ ngx_http_gateway_ctx_t *ngx_http_gateway_ensure_ctx(ngx_http_request_t *r) {
   cln->handler = ngx_http_gateway_pool_cleanup;
   cln->data    = ctx;
 
-  ctx->plan_id    = UINT32_MAX;
-  ctx->start_msec = ngx_current_msec;
+  ctx->plan_id  = UINT32_MAX;
+  ctx->start_ns = aurora_monotonic_ns();
   ngx_http_set_ctx(r, ctx, ngx_http_gateway_module);
   return ctx;
 }
@@ -192,6 +213,49 @@ void ngx_http_gateway_collect_headers(ngx_pool_t *pool,
   *out_count = n;
 }
 
+static void invalidate_header_matches(ngx_list_t *list, const u_char *name, uint32_t name_len) {
+  ngx_list_part_t *part = &list->part;
+  ngx_table_elt_t *elts = part->elts;
+  for (ngx_uint_t i = 0; /* void */; i++) {
+    while (i >= part->nelts) {
+      if (part->next == NULL) {
+        return;
+      }
+      part = part->next;
+      elts = part->elts;
+      i    = 0;
+    }
+    if (elts[i].hash != 0 && elts[i].key.len == name_len
+        && ngx_strncasecmp(elts[i].key.data, (u_char *)name, name_len) == 0) {
+      elts[i].hash = 0;
+    }
+  }
+}
+
+static ngx_table_elt_t *push_mutated_header(ngx_pool_t *pool,
+                                            ngx_list_t *list,
+                                            const AuroraHeader *m) {
+  u_char *lc = ngx_pnalloc(pool, m->name_len);
+  if (lc == NULL) {
+    return NULL;
+  }
+  ngx_strlow(lc, (u_char *)m->name, m->name_len);
+
+  ngx_table_elt_t *h = ngx_list_push(list);
+  if (h == NULL) {
+    return NULL;
+  }
+  ngx_memzero(h, sizeof(*h));
+  /* proxy_pass and downstream modules inspect non-zero hash + lowcase_key for header matching. */
+  h->hash        = 1;
+  h->key.len     = m->name_len;
+  h->key.data    = (u_char *)m->name;
+  h->value.len   = m->value_len;
+  h->value.data  = (u_char *)m->value;
+  h->lowcase_key = lc;
+  return h;
+}
+
 void ngx_http_gateway_apply_header_mutations(ngx_pool_t *pool,
                                               ngx_list_t *list,
                                               const AuroraHeader *hdrs,
@@ -211,46 +275,103 @@ void ngx_http_gateway_apply_header_mutations(ngx_pool_t *pool,
      * than stopping at the first node so duplicate client headers cannot survive for smuggling.
      */
     if (m->op == AURORA_HEADER_OP_REMOVE || m->op == AURORA_HEADER_OP_SET) {
-      ngx_list_part_t *part = &list->part;
-      ngx_table_elt_t *elts = part->elts;
-      for (ngx_uint_t i = 0; /* void */; i++) {
-        while (i >= part->nelts) {
-          if (part->next == NULL) {
-            goto done_invalidate;
-          }
-          part = part->next;
-          elts = part->elts;
-          i    = 0;
-        }
-        if (elts[i].hash != 0 && elts[i].key.len == m->name_len
-            && ngx_strncasecmp(elts[i].key.data, (u_char *)m->name, m->name_len) == 0) {
-          elts[i].hash = 0;
-        }
-      }
+      invalidate_header_matches(list, m->name, m->name_len);
     }
-done_invalidate:
-
     if (m->op == AURORA_HEADER_OP_REMOVE) {
       continue;
     }
-
-    u_char *lc = ngx_pnalloc(pool, m->name_len);
-    if (lc == NULL) {
+    if (push_mutated_header(pool, list, m) == NULL) {
       return;
     }
-    ngx_strlow(lc, (u_char *)m->name, m->name_len);
+  }
+}
 
-    ngx_table_elt_t *h = ngx_list_push(list);
-    if (h == NULL) {
-      return;
+void ngx_http_gateway_apply_response_header_mutations(ngx_http_request_t *r,
+                                                       const AuroraHeader *hdrs,
+                                                       uint32_t count) {
+  ngx_list_t *list = &r->headers_out.headers;
+  for (uint32_t k = 0; k < count; k++) {
+    const AuroraHeader *m = &hdrs[k];
+    if (m->name == NULL || m->name_len == 0) {
+      continue;
     }
-    ngx_memzero(h, sizeof(*h));
-    /* proxy_pass and downstream modules inspect non-zero hash + lowcase_key for header matching. */
-    h->hash        = 1;
-    h->key.len     = m->name_len;
-    h->key.data    = (u_char *)m->name;
-    h->value.len   = m->value_len;
-    h->value.data  = (u_char *)m->value;
-    h->lowcase_key = lc;
+    if (m->op != AURORA_HEADER_OP_REMOVE && m->value == NULL && m->value_len > 0) {
+      continue;
+    }
+
+    /* NGINX owns HTTP/1.1 & HTTP/2 wire framing; ignore raw Content-Length / Transfer-Encoding. */
+    if ((m->name_len == sizeof("content-length") - 1
+         && ngx_strncasecmp((u_char *)m->name, (u_char *)"content-length", m->name_len) == 0)
+        || (m->name_len == sizeof("transfer-encoding") - 1
+            && ngx_strncasecmp((u_char *)m->name, (u_char *)"transfer-encoding", m->name_len) == 0)) {
+      continue;
+    }
+
+    /* NGINX emits Content-Type from r->headers_out.content_type rather than headers_out.headers. */
+    if (m->name_len == sizeof("content-type") - 1
+        && ngx_strncasecmp((u_char *)m->name, (u_char *)"content-type", m->name_len) == 0) {
+      invalidate_header_matches(list, m->name, m->name_len);
+      if (m->op == AURORA_HEADER_OP_REMOVE) {
+        ngx_str_null(&r->headers_out.content_type);
+        r->headers_out.content_type_len     = 0;
+        r->headers_out.content_type_lowcase = NULL;
+        r->headers_out.content_type_hash    = 0;
+      } else {
+        r->headers_out.content_type.len     = m->value_len;
+        r->headers_out.content_type.data    = (u_char *)m->value;
+        r->headers_out.content_type_len     = m->value_len;
+        r->headers_out.content_type_lowcase = NULL;
+        r->headers_out.content_type_hash    = 0;
+      }
+      continue;
+    }
+
+    if (m->op == AURORA_HEADER_OP_REMOVE || m->op == AURORA_HEADER_OP_SET) {
+      invalidate_header_matches(list, m->name, m->name_len);
+    }
+
+    ngx_table_elt_t *h = NULL;
+    if (m->op != AURORA_HEADER_OP_REMOVE) {
+      h = push_mutated_header(r->pool, list, m);
+      if (h == NULL) {
+        return;
+      }
+    }
+
+    /* Synchronize NGINX shortcut pointers on r->headers_out for remove/override fidelity. */
+    if (m->name_len == sizeof("content-encoding") - 1
+        && ngx_strncasecmp((u_char *)m->name, (u_char *)"content-encoding", m->name_len) == 0) {
+      r->headers_out.content_encoding = h;
+    } else if (m->name_len == sizeof("server") - 1
+               && ngx_strncasecmp((u_char *)m->name, (u_char *)"server", m->name_len) == 0) {
+      r->headers_out.server = h;
+    } else if (m->name_len == sizeof("date") - 1
+               && ngx_strncasecmp((u_char *)m->name, (u_char *)"date", m->name_len) == 0) {
+      r->headers_out.date = h;
+    } else if (m->name_len == sizeof("location") - 1
+               && ngx_strncasecmp((u_char *)m->name, (u_char *)"location", m->name_len) == 0) {
+      if (h != NULL) {
+        r->headers_out.location = h;
+      } else {
+        ngx_http_clear_location(r);
+      }
+    } else if (m->name_len == sizeof("last-modified") - 1
+               && ngx_strncasecmp((u_char *)m->name, (u_char *)"last-modified", m->name_len) == 0) {
+      if (h != NULL) {
+        r->headers_out.last_modified = h;
+      } else {
+        ngx_http_clear_last_modified(r);
+      }
+    } else if (m->name_len == sizeof("www-authenticate") - 1
+               && ngx_strncasecmp((u_char *)m->name, (u_char *)"www-authenticate", m->name_len) == 0) {
+      r->headers_out.www_authenticate = h;
+    } else if (m->name_len == sizeof("etag") - 1
+               && ngx_strncasecmp((u_char *)m->name, (u_char *)"etag", m->name_len) == 0) {
+      if (h != NULL) {
+        r->headers_out.etag = h;
+      } else {
+        ngx_http_clear_etag(r);
+      }
+    }
   }
 }

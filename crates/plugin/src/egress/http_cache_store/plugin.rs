@@ -384,7 +384,6 @@ mod tests {
 
     #[test]
     fn test_upstream_no_cache_and_non_cacheable_method_bypass() {
-        aurora_engine::clock::init_clock();
         let storage = Arc::new(HttpCacheStorage::new(
             "test_store_rules",
             4 * 1024 * 1024,

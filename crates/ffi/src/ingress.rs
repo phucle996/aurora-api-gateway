@@ -147,8 +147,12 @@ pub unsafe extern "C" fn aurora_phase_ingress(
 }
 
 unsafe fn run_ingress_inner(input: &AuroraIngressInput, out: &mut AuroraIngressOutcome) -> u32 {
-    // Always mint request identity first, before routing or plugin execution.
-    let ingress_ns = aurora_engine::clock::now_unix_nanos();
+    // Always mint request identity first, reusing C-captured ingress Unix nanos when present.
+    let ingress_ns = if input.now_unix_nanos != 0 {
+        input.now_unix_nanos
+    } else {
+        aurora_engine::clock::now_unix_nanos()
+    };
     let (req_id_u128, req_id_hdr) = next_request_id(ingress_ns);
     out.request_id = entropy(req_id_u128);
     out.ingress_time_nanos = timestamp_nanos(req_id_u128);
@@ -359,7 +363,8 @@ unsafe fn run_ingress_plugins(ctx: &IngressExecCtx<'_>, out: &mut AuroraIngressO
             out.action = AURORA_INGRESS_RESPOND;
             let status = resp.status.as_u16();
             out.respond_status = status as u32;
-            out.www_authenticate = u32::from(status == 401);
+            out.www_authenticate =
+                u32::from(status == 401 && req.headers.bypass_get("www-authenticate").is_none());
 
             if status == 200
                 && req
@@ -396,11 +401,20 @@ unsafe fn run_ingress_plugins(ctx: &IngressExecCtx<'_>, out: &mut AuroraIngressO
             out.respond_body = bp;
             out.respond_body_len = bl;
 
+            // NGINX writes Content-Length, Content-Type, Transfer-Encoding, and extracted
+            // Location from dedicated r->headers_out struct fields; filtering them prevents duplicates.
+            let has_extracted_loc = out.location_len > 0;
+            let filtered = req.headers.bypass_directives().filter(|item| {
+                !item.name.eq_ignore_ascii_case(b"content-length")
+                    && !item.name.eq_ignore_ascii_case(b"content-type")
+                    && !item.name.eq_ignore_ascii_case(b"transfer-encoding")
+                    && !(has_extracted_loc && item.name.eq_ignore_ascii_case(b"location"))
+            });
             let emit_ok = unsafe {
                 emit_directives(
                     input.alloc_ctx,
                     input.alloc_fn,
-                    req.headers.bypass_directives(),
+                    filtered,
                     &mut out.headers,
                     &mut out.headers_count,
                 )

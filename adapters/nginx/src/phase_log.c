@@ -1,9 +1,10 @@
 /*
  *  [Phase 3 Telemetry]
  *    NGX_HTTP_LOG_PHASE --> log_handler(r)
- *                             |-- ctx != NULL           -> plan_id, request_id, duration_us
- *                             |-- r->upstream_states    -> from_upstream, upstream_duration_us
- *                             |-- duration - upstream   -> gateway_duration_us
+ *                             |-- clock_gettime(MONOTONIC) - start_ns -> duration_ns
+ *                             |-- gateway_ns (ingress + egress active FFI/filter slices)
+ *                             |-- r->upstream_states                  -> from_upstream
+ *                             |-- duration_ns - gateway_ns            -> upstream_ns (or 0)
  *                             '-- ingress_responded || !from_upstream -> AURORA_LOG_FLAG_GATEWAY_RESPONSE
  *                                   |
  *                                   v
@@ -18,6 +19,7 @@
 #include "gateway.h"
 
 void ngx_http_gateway_policy_sync_timer_handler(ngx_event_t *ev) {
+  ngx_http_gateway_sync_clock();
   aurora_policy_sync();
   /* Stop re-arming during graceful quit/shutdown so worker event loops drain cleanly. */
   if (!ngx_exiting && !ngx_terminate) {
@@ -34,26 +36,41 @@ ngx_int_t ngx_http_gateway_log_handler(ngx_http_request_t *r) {
   ngx_http_gateway_ctx_t *ctx  = ngx_http_get_module_ctx(r, ngx_http_gateway_module);
   ngx_str_t               host = ngx_http_gateway_extract_host(r);
 
-  uint64_t duration_us = 0;
-  ngx_msec_t now_msec = ngx_current_msec;
-  if (ctx != NULL && now_msec >= ctx->start_msec) {
-    duration_us = (uint64_t)(now_msec - ctx->start_msec) * 1000ULL;
+  uint64_t duration_ns = 0;
+  uint64_t now_ns      = aurora_monotonic_ns();
+  if (ctx != NULL && ctx->start_ns != 0 && now_ns >= ctx->start_ns) {
+    duration_ns = now_ns - ctx->start_ns;
+  } else {
+    ngx_time_t    *tp = ngx_timeofday();
+    ngx_msec_int_t ms = (ngx_msec_int_t)(
+        (tp->sec - r->start_sec) * 1000 + (tp->msec - r->start_msec));
+    if (ms > 0) {
+      duration_ns = (uint64_t)ms * 1000000ULL;
+    }
   }
 
   ngx_uint_t from_upstream = 0;
-  uint64_t   upstream_us   = 0;
   if (r->upstream_states != NULL && r->upstream_states->nelts > 0) {
     ngx_http_upstream_state_t *states = r->upstream_states->elts;
-    ngx_uint_t                 i;
-    for (i = 0; i < r->upstream_states->nelts; i++) {
+    for (ngx_uint_t i = 0; i < r->upstream_states->nelts; i++) {
       if (states[i].peer != NULL) {
         from_upstream = 1;
-        if (states[i].response_time != (ngx_msec_t)-1) {
-          upstream_us += (uint64_t)states[i].response_time * 1000ULL;
-        }
+        break;
       }
     }
   }
+
+  ngx_uint_t is_gw = ((ctx != NULL && ctx->ingress_responded) || !from_upstream) ? 1 : 0;
+  uint64_t   gateway_ns  = 0;
+  uint64_t   upstream_ns = 0;
+  if (is_gw) {
+    gateway_ns = duration_ns;
+  } else {
+    gateway_ns  = (ctx != NULL && ctx->gateway_ns <= duration_ns) ? ctx->gateway_ns : duration_ns;
+    upstream_ns = duration_ns - gateway_ns;
+  }
+
+  uint64_t unix_now = (now_ns != 0) ? ngx_http_gateway_mono_to_unix_ns(now_ns) : 0ULL;
 
   AuroraLogInput in;
   /* Every field of AuroraLogInput (136 B, zero padding) is initialized directly below. */
@@ -61,14 +78,14 @@ ngx_int_t ngx_http_gateway_log_handler(ngx_http_request_t *r) {
   in.generation           = (ctx != NULL) ? ctx->generation : aurora_policy_generation();
   in.plan_id              = (ctx != NULL) ? ctx->plan_id : UINT32_MAX;
   in.request_id           = (ctx != NULL) ? ctx->request_id : 0;
-  in.ingress_time_nanos   = (ctx != NULL) ? ctx->ingress_time_nanos : 0;
+  in.ingress_time_nanos   = (ctx != NULL)
+                                ? ctx->ingress_time_nanos
+                                : ((unix_now >= duration_ns) ? (unix_now - duration_ns) : unix_now);
   in.status               = (uint16_t)r->headers_out.status;
-  in.flags                = (uint16_t)(((ctx != NULL && ctx->ingress_responded) || !from_upstream)
-                                           ? AURORA_LOG_FLAG_GATEWAY_RESPONSE
-                                           : 0U);
-  in.duration_us          = duration_us;
-  in.upstream_duration_us = upstream_us;
-  in.gateway_duration_us  = (duration_us >= upstream_us) ? (duration_us - upstream_us) : 0ULL;
+  in.flags                = (uint16_t)(is_gw ? AURORA_LOG_FLAG_GATEWAY_RESPONSE : 0U);
+  in.duration_ns          = duration_ns;
+  in.upstream_duration_ns = upstream_ns;
+  in.gateway_duration_ns  = gateway_ns;
   in.bytes_in             = (uint64_t)r->request_length;
   in.bytes_out            = (uint64_t)r->connection->sent;
   in.method               = r->method_name.data;

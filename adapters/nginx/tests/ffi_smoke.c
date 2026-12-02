@@ -8,22 +8,24 @@
 
 _Static_assert(sizeof(AuroraHeader) == 40, "AuroraHeader ABI mismatch");
 _Static_assert(sizeof(AuroraSha256Ctx) == 256, "AuroraSha256Ctx ABI mismatch");
-_Static_assert(sizeof(AuroraIngressInput) == 160, "AuroraIngressInput ABI mismatch");
+_Static_assert(sizeof(AuroraIngressInput) == 168, "AuroraIngressInput ABI mismatch");
 _Static_assert(sizeof(AuroraIngressOutcome) == 2696, "AuroraIngressOutcome ABI mismatch");
-_Static_assert(sizeof(AuroraEgressInput) == 208, "AuroraEgressInput ABI mismatch");
+_Static_assert(sizeof(AuroraEgressInput) == 216, "AuroraEgressInput ABI mismatch");
 _Static_assert(sizeof(AuroraEgressOutcome) == 2600, "AuroraEgressOutcome ABI mismatch");
 _Static_assert(sizeof(AuroraLogInput) == 136, "AuroraLogInput ABI mismatch");
 _Static_assert(offsetof(AuroraIngressInput, req_body) == 136, "ingress req_body offset mismatch");
 _Static_assert(offsetof(AuroraIngressInput, req_body_sha256) == 152, "ingress req_body_sha256 offset mismatch");
+_Static_assert(offsetof(AuroraIngressInput, now_unix_nanos) == 160, "ingress now_unix_nanos offset mismatch");
 _Static_assert(offsetof(AuroraIngressOutcome, request_id) == 56, "request_id offset mismatch");
 _Static_assert(offsetof(AuroraIngressOutcome, ingress_time_nanos) == 64, "ingress_time_nanos offset mismatch");
 _Static_assert(offsetof(AuroraIngressOutcome, headers) == 136, "ingress headers offset mismatch");
 _Static_assert(offsetof(AuroraEgressInput, body) == 168, "egress body offset mismatch");
+_Static_assert(offsetof(AuroraEgressInput, now_unix_nanos) == 208, "egress now_unix_nanos offset mismatch");
 _Static_assert(offsetof(AuroraEgressOutcome, headers) == 24, "egress headers offset mismatch");
 _Static_assert(offsetof(AuroraLogInput, request_id) == 104, "log request_id offset mismatch");
 _Static_assert(offsetof(AuroraLogInput, ingress_time_nanos) == 112, "log ingress_time_nanos offset mismatch");
-_Static_assert(offsetof(AuroraLogInput, upstream_duration_us) == 120, "log upstream_duration_us offset mismatch");
-_Static_assert(offsetof(AuroraLogInput, gateway_duration_us) == 128, "log gateway_duration_us offset mismatch");
+_Static_assert(offsetof(AuroraLogInput, upstream_duration_ns) == 120, "log upstream_duration_ns offset mismatch");
+_Static_assert(offsetof(AuroraLogInput, gateway_duration_ns) == 128, "log gateway_duration_ns offset mismatch");
 
 static void *smoke_alloc(void *ctx, size_t len) {
   (void)ctx;
@@ -99,6 +101,10 @@ int main(void) {
   assert(aurora_phase_ingress(&in, &out) == 0);
   assert(out.action == AURORA_INGRESS_RESPOND);
   assert(out.respond_status == 403);
+  for (uint32_t i = 0; i < out.headers_count; i++) {
+    assert(!(out.headers[i].name_len == 14 && strncasecmp((const char *)out.headers[i].name, "content-length", 14) == 0));
+    assert(!(out.headers[i].name_len == 12 && strncasecmp((const char *)out.headers[i].name, "content-type", 12) == 0));
+  }
 
   /* Phase 2 Egress HEAD + BODY */
   AuroraEgressInput  ein;
@@ -133,6 +139,9 @@ int main(void) {
   assert(aurora_phase_egress(&ein, &eout) == 0);
   assert(eout.action == AURORA_EGRESS_MUTATED);
   assert(eout.out_body != NULL && eout.out_body_len > 0 && eout.out_body_len < strlen(raw_body));
+  for (uint32_t i = 0; i < eout.headers_count; i++) {
+    assert(!(eout.headers[i].name_len == 14 && strncasecmp((const char *)eout.headers[i].name, "content-length", 14) == 0));
+  }
 
   /* Phase 3 Log */
   aurora_in_flight_enter();
@@ -146,9 +155,9 @@ int main(void) {
   lin.plan_id              = 0;
   lin.status               = 200;
   lin.flags                = 0;
-  lin.duration_us          = 500;
-  lin.upstream_duration_us = 350;
-  lin.gateway_duration_us  = 150;
+  lin.duration_ns          = 500000;
+  lin.upstream_duration_ns = 350000;
+  lin.gateway_duration_ns  = 150000;
   lin.bytes_in             = 100;
   lin.bytes_out            = eout.out_body_len;
   lin.method               = (const uint8_t *)"GET";

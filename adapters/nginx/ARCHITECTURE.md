@@ -39,11 +39,11 @@ Verified against C `_Static_assert`s ([ffi_smoke.c](./tests/ffi_smoke.c#L9-L21))
 | Symbol / Type | Measured Size | Alignment / Stride | Source Proof |
 |---|---|---|---|
 | `AuroraHeader` | **40 B** | 8 B align; stride `5 * 8` (`leaq (%rcx,%rcx,4), %rcx`) | [ffi.h](./include/ffi.h#L39-L47), `bridge.s` |
-| `AuroraIngressInput` | **152 B** | 8 B align | [ffi_smoke.c](./tests/ffi_smoke.c#L10) |
-| `AuroraIngressOutcome` | **2,720 B** | `req_id` @72, `ingress_ns` @80, `headers` @160 (`rep stosq` $\times 340$) | [ffi_smoke.c](./tests/ffi_smoke.c#L11), `phase_ingress.s` |
-| `AuroraEgressInput` | **264 B** | `body` @216 | [ffi_smoke.c](./tests/ffi_smoke.c#L12) |
-| `AuroraEgressOutcome` | **2,616 B** | `headers` @24 (`rep stosq` $\times 327$) | [ffi_smoke.c](./tests/ffi_smoke.c#L13), `phase_egress.s` |
-| `AuroraLogInput` | **120 B** | `req_id` @104, `ingress_ns` @112 (`rep stosq` $\times 15$) | [ffi_smoke.c](./tests/ffi_smoke.c#L14), `phase_log.s` |
+| `AuroraIngressInput` | **168 B** | `req_body` @136, `now_unix_nanos` @160 | [ffi_smoke.c](./tests/ffi_smoke.c#L11) |
+| `AuroraIngressOutcome` | **2,696 B** | `req_id` @56, `ingress_ns` @64, `headers` @136 (`rep stosq` $\times 337$) | [ffi_smoke.c](./tests/ffi_smoke.c#L12), `phase_ingress.s` |
+| `AuroraEgressInput` | **216 B** | `body` @168, `now_unix_nanos` @208 | [ffi_smoke.c](./tests/ffi_smoke.c#L13) |
+| `AuroraEgressOutcome` | **2,600 B** | `headers` @24 (`rep stosq` $\times 325$) | [ffi_smoke.c](./tests/ffi_smoke.c#L14), `phase_egress.s` |
+| `AuroraLogInput` | **136 B** | `req_id` @104, `ingress_ns` @112, `up_ns` @120, `gw_ns` @128 | [ffi_smoke.c](./tests/ffi_smoke.c#L15), `phase_log.s` |
 | `ngx_http_gateway_ctx_t` | **152 B** | 8 B align (`movl $152, %esi`) | [gateway.h](./include/gateway.h#L42-L62), `bridge.s` |
 | `ngx_http_gateway_loc_conf_t` | **24 B** | 8 B align (`movl $24, %esi`) | [gateway.h](./include/gateway.h#L33-L36), `module.s` |
 | Total Adapter `.text` (`-O`) | **8,117 B** | $\approx 7.93\text{ KiB} < 32\text{ KiB}$ L1i cache | `size objs/addon/src/*.o` |
@@ -85,7 +85,7 @@ Let $C_{\max} = \text{max\_compress\_body\_bytes} > 0$ (fallback $2\text{ MiB} =
 ### Proof 4: Resource Lease & Telemetry Soundness Under Aborts ([bridge.c](./src/bridge.c#L38-L80), [phase_log.c](./src/phase_log.c#L35-L45))
 
 1. **Zero Lease Leakage**: Whenever `ngx_http_gateway_ensure_ctx(r)` allocates `ctx`, it attaches `ngx_http_gateway_pool_cleanup` to `r->pool` (shared with `r->main->pool` for subrequests). Because NGINX destroys `r->pool` across every terminal path (normal completion, client reset, timeout, `ngx_http_terminate_request`), `in_flight_active`, `conn_token`, and `cache_pin_ptr` perform compare-and-zero release ($\text{state} \leftarrow 0$), guaranteeing leaked leases $= 0$.
-2. **Duration Monotonicity Guard**: `phase_log.c` checks `(ngx_current_msec >= ctx->start_msec)` before unsigned subtraction, saturating backward clock steps safely to `duration_us = 0`.
+2. **Duration Monotonicity Guard**: `phase_log.c` captures vDSO `clock_gettime(CLOCK_MONOTONIC)` nanoseconds (`aurora_monotonic_ns()`), checks `(now_ns >= ctx->start_ns)` before unsigned subtraction, clamps accumulated active `gateway_ns <= duration_ns` so `upstream_ns = duration_ns - gateway_ns` cannot underflow, and falls back to `(ngx_timeofday() - r->start_sec/start_msec) * 1_000_000` when `ctx == NULL`.
 
 ### Proof 5: `NGX_HTTP_ACCESS_PHASE` Termination Completeness ([phase_ingress.c](./src/phase_ingress.c#L72-L108))
 

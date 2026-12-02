@@ -204,7 +204,6 @@ mod tests {
     use crate::egress::openai_token_quota::providers::dynamodb::schema::ensure_table;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
-    use aurora_engine::clock::init_clock;
     use aurora_etp::{EtpEntryConfig, EtpKind, EtpPoolSettings, EtpTransportSecurity};
 
     use crate::egress::openai_token_quota::local::{SharedUsageArena, fnv1a_64};
@@ -212,7 +211,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_dynamodb_quota_auto_create_table_and_overshoot_refund() {
-        init_clock();
         let arena = Arc::new(SharedUsageArena::new(64, 0, 10));
         let usage = TokenUsage {
             prompt_tokens: 1,

@@ -1,69 +1,67 @@
 # Internal Architecture Specification (`metrics_exporter`)
 
-## 1. Execution & Memory Isolation Model
+## 1. Multi-Process Cross-Worker Architecture
 
-`metrics_exporter` strictly separates **wait-free Frontline recording** (`aurora-observability`) from **Shadow asynchronous serialization and network I/O** (`pbww = 40`):
-
-```text
-  Frontline Core (aurora-worker-{0..N-1}, SCHED_OTHER)
-    └─► MetricsStore (per-core sharded slots, #repr(align(64))):
-          ├─ load-before-or on status_mask: AtomicU64 (skips fetch_or once status bit seen)
-          ├─ status_counts[InternalStatus as usize].fetch_add(1, Relaxed)
-          └─ counters: [AtomicU64; 16] (bytes RX/TX + 7 duration + 6 TTFB + 1 pad = 128B)
-          │
-          ▼ wait-free snapshot() (Relaxed atomic reads, zero mutexes)
-  Shadow Worker (aurora-shadow-{i}, SCHED_IDLE)
-    ├─► JoinSet task per TargetSlot:
-    │     ├─ Pull   ─► BufferPool scratch Vec<u8> -> PrometheusTemplate -> HTTP/HTTPS server
-    │     ├─ OTLP   ─► curr.delta_since(&prev) ─► OtlpProtoTemplate | OtlpJsonTemplate ─► OtlpEtp
-    │     └─ StatsD ─► curr.delta_since(&prev) ─► DogStatsd / Standard MTU chunks ─► sendmmsg(64)
-```
-
-## 2. Pipeline Matrix Geometry & Sparse `status_mask` Scanning
-
-`aurora-observability` partitions telemetry across `64` pipeline slots (`PipeKind::ALL`), each holding `InternalStatus::COUNT = 41` status counters (`41 <= 64`) and `PIPELINE_COUNTERS_LEN = 16` contiguous transport/histogram counters (`128 B`, sized to `4 × 256-bit` AVX2 / `8 × 128-bit` NEON registers):
+`metrics_exporter` strictly separates wait-free per-worker metric recording (`NGX_HTTP_ACCESS_PHASE` / `NGX_HTTP_LOG_PHASE`) from single-owner background serialization and network I/O:
 
 ```text
-  PipelineSlot (per-core shard, zero locks):
-  ┌─────────────────────────────────────────────────────────────────────────────────────┐
-  │ status_mask:    AtomicU64                          [bit s = 1 iff status s > 0]     │
-  │ active_streams: AtomicI64                          [point-in-time UpDownCounter]    │
-  │ status_counts:  [AtomicU64; InternalStatus::COUNT] [41 monotonic request totals]    │
-  │ counters:       [AtomicU64; 16]                    [RX, TX, 7 Dur, 6 TTFB, 1 Pad]   │
-  └─────────────────────────────────────────────────────────────────────────────────────┘
+  [NGINX Master] aurora_master_init(W) -> SharedMetricsArena (MAP_SHARED | MAP_ANON, 192 + W*8576 B)
+        |
+        v (fork workers w = 0..W-1)
+  [Worker w Frontline]
+    '-- aurora_phase_log(&AuroraLogInput [ns]) -> MetricsStore (single_writer=true)
+          '-- GatewaySlot[w] (8,576 B, zero `lock` instructions on hot path):
+                |-- bytes_in/out, request_dur[7], gateway_dur[7], upstream_dur[7]
+                |-- gateway/upstream_status_counts[501]
+                '-- gateway/upstream_status_mask[8] (load-before-store lazy publish)
+
+  [NodeSingleton Owner: Greedy LPT selects 1 worker for pbww = 40]
+    '-- aurora-shadow-{owner} (SCHED_IDLE Tokio current-thread runtime):
+          '-- MetricsExporterPlugin::execute(shutdown) --> JoinSet per TargetSlot:
+                |-- Pull   --> PrometheusExporter -> BufferPool + PrometheusTemplate -> HTTP/HTTPS
+                |-- OTLP   --> snapshot / delta_since -> OtlpProtoTemplate | OtlpJsonTemplate -> OtlpEtp
+                '-- StatsD --> delta_since -> DogStatsdTemplate | StandardTemplate -> sendmmsg(64)
 ```
 
-- **Zero Branchy Zero-Writes (`load-before-or`)**: Frontline workers test `(slot.status_mask.load(Relaxed) & bit) == 0` before calling `fetch_or(bit, Relaxed)`. On steady-state traffic (e.g., `completed` bit already `1`), `fetch_or` is skipped completely, avoiding shared MESI cache-line RFO invalidations.
-- **`O(K)` Sparse Hardware Iteration**: Both `add_status_counts` (`counter.rs`) and all 5 provider template formatters iterate active statuses via CPU bit-scan primitives:
-  ```rust
-  let mut mask = slot.status_mask;
-  while mask != 0 {
-      let idx = mask.trailing_zeros() as usize; // x86 TZCNT / ARM RBIT+CLZ
-      mask &= mask - 1;                         // x86 BLSR (clears lowest set bit)
-      emit_status(slot, idx, slot.status_counts[idx]);
-  }
-  ```
-- **Sparse Complexity Bound**: With $P = 64$ pipeline slots, $S = 41$ status variants, and $K_p \ll S$ actually observed statuses per interval, formatting visits $\sum_{p=0}^{P-1} K_p$ cells instead of $P \cdot S = 2,624$ cells, eliminating empty-series bloat on wire payloads.
+---
 
-## 3. `delta_since` Conservation & Point-in-Time Gauges (`snapshot.rs`)
+## 2. NodeSingleton Scheduling (`coordinator.rs`, `plugin.rs`)
 
-When `Push` targets run in delta mode (`OtlpTemporality::Delta` or StatsD), `MetricsSnapshot::delta_since(&prev)` builds an incremental snapshot without resetting shared Data Plane atomics:
+`MetricsExporterPlugin` declares:
+- `scope(&self) -> BackgroundScope::NodeSingleton`
+- `task_weight(&self) -> 40`
 
-- **Monotonic Counters & Histograms**: Each counter field $C$ emits $\Delta_t = C(t) \mathbin{\dot{-}} C(t-1)$ (`saturating_sub`), conserving cumulative totals across discrete push ticks $\sum_{k=1}^{T} \Delta_k = C(T)$ whenever no tick baseline advances on a failed send.
-- **Selective Delta `status_mask`**: Computes $\Delta_{p,s} = S_{p,s}(t) \mathbin{\dot{-}} S_{p,s}(t-1)$ across `(prev.status_mask | curr.status_mask)` and sets bit `s` in `delta.status_mask` **strictly if $\Delta_{p,s} > 0$**. Statuses observed only in past ticks are omitted automatically.
-- **Gauges Pass-Through**: `active_streams` is copied verbatim as an instantaneous point-in-time `UpDownCounter` rather than differenced.
+In [`reconcile_plugin_tasks_for_worker`](../../coordinator.rs), control-plane sync collects `NodeSingleton` plugins across the node, sorts descending by `(task_weight, id)`, and assigns each singleton to the least-loaded worker lane using Greedy Longest Processing Time First (LPT) over `worker_count` workers. Only the worker whose `worker_id == assigned_worker` spawns `MetricsExporterPlugin`. Because every forked NGINX worker inherits the exact same `SharedMetricsArena` `mmap` region created in `aurora_master_init`, `MetricsExporterPlugin::metrics_store.snapshot()` on the single owning worker reads every frontline worker's `GatewaySlot` directly without IPC or socket duplication.
 
-## 4. Pre-Baked Wire Templates & OS-Specialized Transport (`providers/`)
+---
 
-| Provider Module | Pre-Baked Memory State (`Template::new`) | Steady-State Serialization Path | Network / Kernel Execution |
+## 3. Exact HTTP Status Geometry & Sparse Bitmask Scanning
+
+[`GatewaySlot`](../../../observability/src/metrics/slot.rs) (`8,576 B` = `134` cache lines) tracks:
+- `HTTP_STATUS_SLOTS = 501` discrete status slots (`100..=599` mapped 1:1 to index `code - 100`, plus catch-all index `500` `"other"`), separated into `gateway_status_counts` (`[AtomicU64; 512]`) and `upstream_status_counts` (`[AtomicU64; 512]`).
+- Two 64-byte occupancy bitmasks: `gateway_status_mask` and `upstream_status_mask` (`[AtomicU64; 8]`, `512` bits $\ge 501$).
+- **Load-Before-Store Activation**: Frontline writes increment the count first and check `(masks[word].load(Relaxed) & bit) == 0` before setting the bit (`store(..., Release)` in SWMR mode; `fetch_or(..., Release)` in multi-writer mode). Steady-state requests for already-observed status codes skip bitmask writes completely.
+- **`O(K)` Sparse Provider Iteration**: Both `GatewaySnapshot::for_each_status` and `delta_source_counts` iterate only set bits via `trailing_zeros()` (`tzcnt`) and `m &= m - 1` (`blsr`):
+  $$\text{Visited Slots per Export} = K_{\text{gw}} + K_{\text{up}} \ll 1,002$$
+  where $K_{\text{gw}}, K_{\text{up}}$ are the distinct HTTP status codes observed during the cumulative lifetime (pull/cumulative) or active interval (`delta_since`).
+
+---
+
+## 4. `delta_since` Conservation & Timing Resolution
+
+- **Monotonic Differencing**: On every `OtlpTemporality::Delta` or StatsD push tick, [`MetricsSnapshot::delta_since(&prev)`](../../../observability/src/metrics/snapshot.rs) computes `curr.saturating_sub(prev)` across `bytes_in`, `bytes_out`, cumulative histogram buckets (converted via `disjoint_buckets()` for OTLP/StatsD), active status slots (setting delta bitmask bits **only** when `delta > 0`), and monotonic global counters (`ingress_rejected_total`, `cache_hits_total`, `config_reloads_total`, `config_reload_errors`).
+- **Gauge Pass-Through**: `requests_in_flight` and `active_generation` are copied verbatim from the current snapshot without differencing.
+- **Lost-Tick Conservation**: `self.prev_snapshot` in both `OtlpMetricsProvider` and `StatsdMetricsProvider` advances **only after** `push_metrics` / `flush_snapshot` returns `Ok(...)`, conserving sums across transient network errors:
+  $$\sum_{t \in \text{succeeded}} \Delta_t = C(T_{\text{last\_ok}})$$
+- **Sub-Millisecond Histograms**: `aurora_phase_log` receives true nanosecond durations directly (`AuroraLogInput.duration_ns`, `gateway_duration_ns`, `upstream_duration_ns`), populating all `7` `gateway_duration` buckets (`100 us..50 ms`) and `7` `request/upstream_duration` buckets (`1 ms..1000 ms`) via branchless predicate summation (`setg`/`setb` instructions, zero `jb` branch ladders).
+
+---
+
+## 5. Pre-Baked Wire Templates & Transport Engines
+
+| Provider | Pre-Baked State | Runtime Serialization | Transport & Kernel Path |
 | :--- | :--- | :--- | :--- |
-| **`prometheus` (`template.rs`, `server.rs`)** | `PipelineSlotPrefixes` pre-compiles `[64 × 41]` OpenMetrics metric/label prefixes (`HELP`, `TYPE`, `internal_status="..."`). | `PrometheusTemplate::format_snapshot_into` copies static slices + `fast_write_u64_slice` into reusable `PooledBuffer` (`BufferPool`). | `acquire_shadow_tcp` HTTP/HTTPS server, `Semaphore(scrape.max_concurrency)`, dedicated auth-free `GET /healthz`. |
-| **`otlp/proto` (`template.rs`)** | Pre-allocates `[64 × 41]` protobuf `PrebakedDpFragment` byte templates with baked timestamps (`ts_offset`) & value (`val_offset`) byte offsets. | `OtlpProtoTemplate::update_and_encode` writes 64-bit little-endian integer values in place and patches outer `ScopeMetrics`/`ResourceMetrics` varint lengths (bypasses `prost::encode` per tick). | Dispatches via `aurora-etp::OtlpEtp` (HTTP/1.1 keep-alive `/v1/metrics` or native HTTP/2 gRPC `MetricsService/Export`). |
-| **`otlp/json` (`template.rs`)** | Thread-local `OtlpJsonTemplate` pre-bakes metric envelopes, temporality scalar (`1`\|`2`), and `service.name` JSON object. | `format_into` writes 19-digit nanosecond timestamps via `fast_format_ts_19digits_simd` (SSE2/AVX2/`aarch64` SWAR fallback) and decimal values via `fast_write_u64_slice`. | Dispatches via `aurora-etp::OtlpEtp` (`application/json`). |
-| **`statsd` (`dogstatsd.rs`, `standard.rs`, `wire.rs`)** | `DogStatsdTemplate` (`#tag:val`) and `StandardTemplate` (dot suffixes) pre-bake line prefixes & suffix fragments at TLS init. | `StatsdBatchWriter` packs metric lines tightly into contiguous MTU chunks bounded by `max_packet_size` (`1432` default) with `(start, end)` slice descriptors. | `#[cfg(target_os = "linux")]`: stack `[libc::iovec; 64]` + `[libc::mmsghdr; 64]` via `libc::sendmmsg(64)`; non-Linux falls back to sequential `lease.send().await`. |
-
-## 5. Multi-ETP Attachment Contract (`plugin.rs` & `providers/mod.rs`)
-
-`MetricsExporterPlugin` bridges pull-only and multi-ETP configurations without exposing ETP details to Prometheus pull paths:
-- `etp_ids()` returns only `config.etp_id` values for `TargetSlot::Push` entries (`TargetSlot::Pull` contributes nothing).
-- `attach_etp(instance: &EtpInstance)` scans slots matching `config.etp_id == instance.id`, constructs an `EtpMetricsAttachment` validating `EtpBackend::Otlp` vs `EtpBackend::Statsd` (plus optional `etp_kind`), and stores it lock-free in a slot-local `OnceLock`. Multiple targets sharing the same `etp_id` bind safely from one `attach_etp` pass.
+| **Prometheus Pull** (`providers/prometheus/`) | Static `HELP`/`TYPE` lines + OpenMetrics prefixes (`template.rs`); `BufferPool` of `max_concurrency` pre-sized `Vec<u8>` scratch buffers (`server.rs`). | `format_snapshot_into` writes active status codes, bytes, 3 cumulative histograms, and 6 globals via `fast_write_u64` into a `PooledBuffer` (`0` steady-state heap allocs). | Direct Tokio `TcpListener` (+ optional `rustls` TLS/mTLS), pre-handshake `Semaphore`, CORS + pre-encoded Basic/Bearer `Authorization` header check. |
+| **OTLP Protobuf** (`providers/otlp/proto/`) | Pre-encoded `Resource`, `InstrumentationScope`, `[501 × 2]` `PrebakedDpFragment` status slabs, and pre-encoded static `static_metrics_wire` with fixed `ts_offset`/`val_offset`/`hist_offsets`. | Splices only active status fragments into `sum_dps_buf`, writes `fixed64` timestamps/values/buckets in place, and patches outer varint length prefixes cleanly without invoking `prost::Message::encode`. | `OtlpEtp` lease over HTTP/1.1 keep-alive (`POST {base_path}/v1/metrics`, `httparse::Response`) or native HTTP/2 `h2` (`MetricsService/Export`), with one reconnect-and-retry attempt on transport errors. |
+| **OTLP JSON** (`providers/otlp/json/`) | `root_header`, temporality scalars (`1`/`2`), and histogram `explicitBounds` suffixes. | Uses `fast_format_ts_19digits_simd` (19-digit Unix nanos) and `fast_write_u64` with disjoint histogram bucket arrays. | Same `OtlpEtp` wire layer (`Content-Type: application/json`). |
+| **StatsD / DogStatsD** (`providers/statsd/`) | `DogStatsdTemplate` / `StandardTemplate` pre-baked in thread-local caches per metric prefix. | `StatsdBatchWriter` writes lines directly into a contiguous buffer chunked by `max_packet_size` (`1432 B` default) without intermediate allocations. | `StatsdEtp` UDP lease: on `#[cfg(target_os = "linux")]`, stack `[iovec; 64]` + `[mmsghdr; 64]` sent via `libc::sendmmsg`; non-Linux uses sequential `lease.send().await`. |

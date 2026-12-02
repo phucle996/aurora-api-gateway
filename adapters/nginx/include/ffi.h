@@ -77,6 +77,7 @@ typedef struct {
   const uint8_t      *req_body;
   size_t              req_body_len;
   const uint8_t      *req_body_sha256;
+  uint64_t            now_unix_nanos;
 } AuroraIngressInput;
 
 typedef struct {
@@ -145,6 +146,7 @@ typedef struct {
   uint32_t            _pad3;
   void               *alloc_ctx;
   aurora_alloc_fn     alloc_fn;
+  uint64_t            now_unix_nanos;
 } AuroraEgressInput;
 
 typedef struct {
@@ -164,7 +166,7 @@ typedef struct {
   uint32_t       plan_id;
   uint16_t       status;
   uint16_t       flags;
-  uint64_t       duration_us;
+  uint64_t       duration_ns;
   uint64_t       bytes_in;
   uint64_t       bytes_out;
   const uint8_t *method;
@@ -177,8 +179,8 @@ typedef struct {
   size_t         client_ip_len;
   uint64_t       request_id;
   uint64_t       ingress_time_nanos;
-  uint64_t       upstream_duration_us;
-  uint64_t       gateway_duration_us;
+  uint64_t       upstream_duration_ns;
+  uint64_t       gateway_duration_ns;
 } AuroraLogInput;
 
 uint32_t aurora_abi_version(void);

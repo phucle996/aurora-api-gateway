@@ -328,7 +328,6 @@ mod tests {
 
     #[test]
     fn test_openai_token_quota_emits_4_token_headers_without_cost() {
-        aurora_engine::clock::init_clock();
         let cfg = PluginConfig {
             id: "openai_token_quota".to_string(),
             kind: "openai_token_quota".to_string(),
@@ -358,7 +357,6 @@ mod tests {
 
     #[test]
     fn test_hierarchical_consumer_id_accumulates_and_deducts_local_quota() {
-        aurora_engine::clock::init_clock();
         let cfg = PluginConfig {
             id: "openai_token_quota".to_string(),
             kind: "openai_token_quota".to_string(),

@@ -93,6 +93,7 @@ pub struct AuroraIngressInput {
     pub req_body: *const u8,
     pub req_body_len: usize,
     pub req_body_sha256: *const u8,
+    pub now_unix_nanos: u64,
 }
 
 #[repr(C)]
@@ -163,6 +164,7 @@ pub struct AuroraEgressInput {
     pub _pad3: u32,
     pub alloc_ctx: *mut c_void,
     pub alloc_fn: Option<AuroraAllocFn>,
+    pub now_unix_nanos: u64,
 }
 
 #[repr(C)]
@@ -184,7 +186,7 @@ pub struct AuroraLogInput {
     pub plan_id: u32,
     pub status: u16,
     pub flags: u16,
-    pub duration_us: u64,
+    pub duration_ns: u64,
     pub bytes_in: u64,
     pub bytes_out: u64,
     pub method: *const u8,
@@ -197,8 +199,8 @@ pub struct AuroraLogInput {
     pub client_ip_len: usize,
     pub request_id: u64,
     pub ingress_time_nanos: u64,
-    pub upstream_duration_us: u64,
-    pub gateway_duration_us: u64,
+    pub upstream_duration_ns: u64,
+    pub gateway_duration_ns: u64,
 }
 
 #[inline]
@@ -475,23 +477,25 @@ mod tests {
     fn test_abi_struct_layout() {
         assert_eq!(size_of::<AuroraHeader>(), 40);
         assert_eq!(size_of::<AuroraSha256Ctx>(), 256);
-        assert_eq!(size_of::<AuroraIngressInput>(), 160);
+        assert_eq!(size_of::<AuroraIngressInput>(), 168);
         assert_eq!(size_of::<AuroraIngressOutcome>(), 2696);
-        assert_eq!(size_of::<AuroraEgressInput>(), 208);
+        assert_eq!(size_of::<AuroraEgressInput>(), 216);
         assert_eq!(size_of::<AuroraEgressOutcome>(), 2600);
         assert_eq!(size_of::<AuroraLogInput>(), 136);
 
         assert_eq!(offset_of!(AuroraIngressInput, req_body), 136);
         assert_eq!(offset_of!(AuroraIngressInput, req_body_sha256), 152);
+        assert_eq!(offset_of!(AuroraIngressInput, now_unix_nanos), 160);
         assert_eq!(offset_of!(AuroraIngressOutcome, request_id), 56);
         assert_eq!(offset_of!(AuroraIngressOutcome, ingress_time_nanos), 64);
         assert_eq!(offset_of!(AuroraIngressOutcome, headers), 136);
         assert_eq!(offset_of!(AuroraEgressInput, body), 168);
+        assert_eq!(offset_of!(AuroraEgressInput, now_unix_nanos), 208);
         assert_eq!(offset_of!(AuroraEgressOutcome, headers), 24);
         assert_eq!(offset_of!(AuroraLogInput, request_id), 104);
         assert_eq!(offset_of!(AuroraLogInput, ingress_time_nanos), 112);
-        assert_eq!(offset_of!(AuroraLogInput, upstream_duration_us), 120);
-        assert_eq!(offset_of!(AuroraLogInput, gateway_duration_us), 128);
+        assert_eq!(offset_of!(AuroraLogInput, upstream_duration_ns), 120);
+        assert_eq!(offset_of!(AuroraLogInput, gateway_duration_ns), 128);
     }
 
     unsafe extern "C" fn vec_test_alloc(ctx: *mut c_void, len: usize) -> *mut u8 {

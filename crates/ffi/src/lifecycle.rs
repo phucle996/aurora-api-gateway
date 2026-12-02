@@ -193,7 +193,6 @@ pub extern "C" fn aurora_master_exit() {
 }
 
 pub(crate) fn init_worker_with_shm_path(worker_id: u32, path_str: &str) -> u32 {
-    aurora_engine::clock::init_clock();
     WORKER_ID.store(worker_id, Ordering::Relaxed);
 
     let metrics_ptr = SHARED_METRICS_PTR.load(Ordering::Acquire);

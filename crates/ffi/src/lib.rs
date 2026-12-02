@@ -156,6 +156,7 @@ mod tests {
             req_body: ptr::null(),
             req_body_len: 0,
             req_body_sha256: ptr::null(),
+            now_unix_nanos: 0,
         };
 
         let mut max_sha = 999u64;
@@ -233,7 +234,7 @@ mod tests {
         assert!(emited_names.contains(&"x-request-id"));
         assert!(emited_names.contains(&"x-gateway"));
 
-        // /block short-circuits in straight-through array
+        // /block short-circuits in straight-through array without duplicating NGINX-managed headers
         let block_in = AuroraIngressInput {
             path: b"/block".as_ptr(),
             path_len: 6,
@@ -245,6 +246,20 @@ mod tests {
         );
         assert_eq!(out.action, AURORA_INGRESS_RESPOND);
         assert_eq!(out.respond_status, 418);
+        assert_eq!(out.respond_body_len, 6);
+        assert_ne!(out.content_type_len, 0);
+        for h in &out.headers[..out.headers_count as usize] {
+            let name = unsafe {
+                std::str::from_utf8(std::slice::from_raw_parts(h.name, h.name_len as usize))
+                    .unwrap()
+            };
+            assert!(
+                !name.eq_ignore_ascii_case("content-length")
+                    && !name.eq_ignore_ascii_case("content-type")
+                    && !name.eq_ignore_ascii_case("transfer-encoding"),
+                "Action::Respond must not duplicate NGINX-managed header '{name}'"
+            );
+        }
 
         // /waf inspects 32 KB body prefix (allows clean payload, blocks SQLi in body)
         let clean_body = b"{\"msg\":\"hello safe payload\"}";
@@ -314,6 +329,7 @@ mod tests {
             _pad3: 0,
             alloc_ctx: (&raw mut arena).cast(),
             alloc_fn: Some(test_alloc),
+            now_unix_nanos: 0,
         };
         assert_eq!(unsafe { aurora_phase_egress(&ein, &raw mut eout) }, 0);
         assert_eq!(eout.action, AURORA_EGRESS_MUTATED);
@@ -345,7 +361,7 @@ mod tests {
             plan_id: 0,
             status: 200,
             flags: 0,
-            duration_us: 1200,
+            duration_ns: 1_200_000,
             bytes_in: 128,
             bytes_out: eout.out_body_len as u64,
             method: b"GET".as_ptr(),
@@ -358,8 +374,8 @@ mod tests {
             client_ip_len: 8,
             request_id: req_id_saved,
             ingress_time_nanos: ingress_ns_saved,
-            upstream_duration_us: 900,
-            gateway_duration_us: 300,
+            upstream_duration_ns: 900_000,
+            gateway_duration_ns: 300_000,
         };
         assert_eq!(unsafe { aurora_phase_log(&lin) }, 0);
 
@@ -419,6 +435,226 @@ mod tests {
             head_out.need_body_filter, 0,
             "HEAD requests have no response body in NGINX and must not delay headers"
         );
+
+        // Proof: STAGE_BODY isolates body-capable plugins (append_headers does not re-run)
+        // and never leaks Content-Length into outcome headers.
+        let rhm_append_bundle = serde_json::json!({
+            "version": 5,
+            "generation": 43,
+            "etps": [],
+            "ingress_plugins": [
+                {
+                    "id": "term-418",
+                    "kind": "request_termination",
+                    "config": {
+                        "status_code": 418,
+                        "content_type": "text/plain",
+                        "body": "teapot",
+                        "headers": {"x-why": "tea"}
+                    }
+                },
+                {
+                    "id": "redir",
+                    "kind": "https_redirect",
+                    "config": {"status_code": 308, "https_port": 443}
+                },
+                {
+                    "id": "unauth-custom",
+                    "kind": "request_termination",
+                    "config": {
+                        "status_code": 401,
+                        "content_type": "application/json",
+                        "body": "{\"err\":\"unauth\"}",
+                        "headers": {"www-authenticate": "Basic realm=\"aurora\""}
+                    }
+                }
+            ],
+            "egress_plugins": [
+                {
+                    "id": "rhm-append",
+                    "kind": "response_header_mutation",
+                    "config": {
+                        "remove_headers": [],
+                        "set_headers": {},
+                        "append_headers": {"x-append": "once"},
+                        "set_if_missing": {}
+                    }
+                },
+                {
+                    "id": "comp-gzip",
+                    "kind": "response_compression",
+                    "config": {
+                        "algorithms": ["gzip"],
+                        "min_length_bytes": 64,
+                        "gzip_level": 6,
+                        "brotli_level": 2,
+                        "zstd_level": 1,
+                        "zstd_dict": null,
+                        "content_types": ["application/json"]
+                    }
+                }
+            ],
+            "background_plugins": [],
+            "routes": [
+                {"host": "*", "path_prefix": "/term", "ingress_ids": [0], "egress_ids": [], "upstreams": []},
+                {"host": "*", "path_prefix": "/redir", "ingress_ids": [1], "egress_ids": [], "upstreams": []},
+                {"host": "*", "path_prefix": "/unauth", "ingress_ids": [2], "egress_ids": [], "upstreams": []},
+                {"host": "*", "path_prefix": "/app", "ingress_ids": [], "egress_ids": [0, 1], "upstreams": ["backend-a"]}
+            ]
+        });
+        let snap2: aurora_plugin::CompiledBundleSnapshot =
+            serde_json::from_value(rhm_append_bundle).expect("valid snapshot json");
+        let bytes2 = aurora_plugin::pack_snapshot_to_shm(&snap2).expect("pack ok");
+        assert_eq!(
+            unsafe { aurora_shm_publish_bundle(43, bytes2.as_ptr(), bytes2.len()) },
+            0
+        );
+        aurora_policy_sync();
+        assert_eq!(aurora_policy_generation(), 43);
+
+        // Check redirect (Location extracted, not in out.headers) & custom 401 WWW-Authenticate
+        let redir_in = AuroraIngressInput {
+            is_https: 0,
+            path: b"/redir".as_ptr(),
+            path_len: 6,
+            ..input
+        };
+        assert_eq!(unsafe { aurora_phase_ingress(&redir_in, &raw mut out) }, 0);
+        assert_eq!(out.respond_kind, AURORA_RESPOND_REDIRECT);
+        assert!(out.location_len > 0);
+        for h in &out.headers[..out.headers_count as usize] {
+            let name = unsafe {
+                std::str::from_utf8(std::slice::from_raw_parts(h.name, h.name_len as usize))
+                    .unwrap()
+            };
+            assert!(
+                !name.eq_ignore_ascii_case("location")
+                    && !name.eq_ignore_ascii_case("content-length")
+                    && !name.eq_ignore_ascii_case("content-type"),
+                "redirect Action::Respond must not duplicate '{name}'"
+            );
+        }
+
+        let unauth_in = AuroraIngressInput {
+            path: b"/unauth".as_ptr(),
+            path_len: 7,
+            ..input
+        };
+        assert_eq!(unsafe { aurora_phase_ingress(&unauth_in, &raw mut out) }, 0);
+        assert_eq!(out.respond_status, 401);
+        assert_eq!(
+            out.www_authenticate, 0,
+            "custom WWW-Authenticate from plugin must suppress synthetic Bearer flag"
+        );
+        let wa_count = out.headers[..out.headers_count as usize]
+            .iter()
+            .filter(|h| unsafe {
+                std::slice::from_raw_parts(h.name, h.name_len as usize)
+                    .eq_ignore_ascii_case(b"www-authenticate")
+            })
+            .count();
+        assert_eq!(wa_count, 1);
+
+        // Check STAGE_HEAD vs STAGE_BODY egress plugin isolation and header filtering
+        let mut head_app_out = unsafe { std::mem::zeroed::<AuroraEgressOutcome>() };
+        let ein_app_head = AuroraEgressInput {
+            stage: AURORA_EGRESS_STAGE_HEAD,
+            generation: 43,
+            plan_id: 3,
+            path: b"/app".as_ptr(),
+            path_len: 4,
+            body: ptr::null(),
+            body_len: 0,
+            compression_algo: 0,
+            alloc_ctx: (&raw mut arena).cast(),
+            alloc_fn: Some(test_alloc),
+            ..ein_oom_body
+        };
+        assert_eq!(
+            unsafe { aurora_phase_egress(&ein_app_head, &raw mut head_app_out) },
+            0
+        );
+        assert_eq!(head_app_out.need_body_filter, 1);
+        assert_eq!(
+            head_app_out.headers[..head_app_out.headers_count as usize]
+                .iter()
+                .filter(|h| unsafe {
+                    std::slice::from_raw_parts(h.name, h.name_len as usize)
+                        .eq_ignore_ascii_case(b"x-append")
+                })
+                .count(),
+            1
+        );
+
+        let mut body_app_out = unsafe { std::mem::zeroed::<AuroraEgressOutcome>() };
+        let ein_app_body = AuroraEgressInput {
+            stage: AURORA_EGRESS_STAGE_BODY,
+            body: body.as_ptr(),
+            body_len: body.len(),
+            compression_algo: head_app_out.compression_algo,
+            ..ein_app_head
+        };
+        assert_eq!(
+            unsafe { aurora_phase_egress(&ein_app_body, &raw mut body_app_out) },
+            0
+        );
+        for h in &body_app_out.headers[..body_app_out.headers_count as usize] {
+            let name = unsafe {
+                std::str::from_utf8(std::slice::from_raw_parts(h.name, h.name_len as usize))
+                    .unwrap()
+            };
+            assert!(
+                !name.eq_ignore_ascii_case("x-append"),
+                "header-only plugin must not re-run in STAGE_BODY"
+            );
+            assert!(
+                !name.eq_ignore_ascii_case("content-length")
+                    && !name.eq_ignore_ascii_case("transfer-encoding"),
+                "STAGE_BODY must not emit NGINX-managed '{name}' directive"
+            );
+        }
+
+        // Proof: explicit C-captured now_unix_nanos propagates into request_id / ingress_time_nanos.
+        let fixed_ns = 1_750_000_123_456_789_012u64;
+        let explicit_ts_in = AuroraIngressInput {
+            now_unix_nanos: fixed_ns,
+            ..input
+        };
+        assert_eq!(
+            unsafe { aurora_phase_ingress(&explicit_ts_in, &raw mut out) },
+            0
+        );
+        assert_eq!(out.ingress_time_nanos, fixed_ns);
+
+        // Proof: aurora_phase_log preserves exact nanosecond resolution without * 1000 scaling.
+        let before = aurora_observability::global_metrics_ref().snapshot();
+        let lin_ns = AuroraLogInput {
+            generation: 43,
+            plan_id: 3,
+            status: 200,
+            flags: 0,
+            duration_ns: 45_000,
+            bytes_in: 64,
+            bytes_out: 128,
+            method: b"GET".as_ptr(),
+            method_len: 3,
+            host: b"api.test".as_ptr(),
+            host_len: 8,
+            path: b"/app".as_ptr(),
+            path_len: 4,
+            client_ip: b"10.0.0.1".as_ptr(),
+            client_ip_len: 8,
+            request_id: req_id_saved,
+            ingress_time_nanos: ingress_ns_saved,
+            upstream_duration_ns: 30_000,
+            gateway_duration_ns: 15_000,
+        };
+        assert_eq!(unsafe { aurora_phase_log(&lin_ns) }, 0);
+        let after = aurora_observability::global_metrics_ref().snapshot();
+        let delta = after.delta_since(&before);
+        assert_eq!(delta.gateway.gateway_duration.le_b0, 1);
+        assert_eq!(delta.gateway.upstream_duration.le_b0, 1);
+        assert_eq!(delta.gateway.request_duration.le_b0, 1);
 
         aurora_process_exit();
         let _ = std::fs::remove_file(&shm_path);

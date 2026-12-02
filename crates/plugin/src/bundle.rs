@@ -229,6 +229,7 @@ pub struct CompiledGatewaySpace {
     pub etp_registry: Arc<EtpRegistry>,
     pub ingress: Box<[IngressPlugin]>,
     pub egress: Box<[Arc<dyn EgressPlugin>]>,
+    pub egress_flags_by_id: Box<[u16]>,
     pub upstreams: Box<[Box<str>]>,
     pub plans: Box<[CompiledRoutePlan]>,
     pub route_max_payload_hash: Box<[u64]>,
@@ -273,6 +274,30 @@ impl CompiledGatewaySpace {
         };
         for &pid in plan.egress_slice() {
             if let Some(plugin) = self.egress.get(pid as usize) {
+                plugin.on_response(req_state, req_headers, resp);
+            }
+        }
+    }
+
+    /// Executes only body-capable Phase 2 egress plugins (`EGRESS_FLAG_BODY`) during
+    /// `STAGE_BODY`, avoiding duplicate execution of header-only plugins (e.g. append rules).
+    #[inline]
+    pub fn run_egress_body(
+        &self,
+        plan_id: u32,
+        req_state: &RequestState,
+        req_headers: &HeaderView<'_>,
+        resp: &mut L7Response<'_>,
+    ) {
+        let Some(plan) = self.plans.get(plan_id as usize) else {
+            return;
+        };
+        for &pid in plan.egress_slice() {
+            let idx = pid as usize;
+            if (self.egress_flags_by_id.get(idx).copied().unwrap_or(0) & EGRESS_FLAG_BODY) == 0 {
+                continue;
+            }
+            if let Some(plugin) = self.egress.get(idx) {
                 plugin.on_response(req_state, req_headers, resp);
             }
         }
@@ -549,6 +574,7 @@ fn compile_space_from_parts(
         etp_registry,
         ingress: ingress.into_boxed_slice(),
         egress: egress.into_boxed_slice(),
+        egress_flags_by_id: egress_kind_flags.into_boxed_slice(),
         upstreams: upstreams_table.into_boxed_slice(),
         plans: plans.into_boxed_slice(),
         route_max_payload_hash: route_max_payload_hash.into_boxed_slice(),

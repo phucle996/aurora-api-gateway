@@ -29,8 +29,7 @@ static ngx_int_t send_ingress_response(ngx_http_request_t *r,
   ctx->ingress_responded = 1;
 
   r->headers_out.status = (ngx_uint_t)status;
-  ngx_http_gateway_apply_header_mutations(
-      r->pool, &r->headers_out.headers, out->headers, out->headers_count);
+  ngx_http_gateway_apply_response_header_mutations(r, out->headers, out->headers_count);
 
   if (out->respond_kind == AURORA_RESPOND_REDIRECT && out->location != NULL
       && out->location_len > 0) {
@@ -61,9 +60,14 @@ static ngx_int_t send_ingress_response(ngx_http_request_t *r,
     r->headers_out.content_type.data    = (u_char *)out->content_type;
     r->headers_out.content_type_len     = out->content_type_len;
     r->headers_out.content_type_lowcase = NULL;
+    r->headers_out.content_type_hash    = 0;
   }
 
-  r->headers_out.content_length_n = (off_t)out->respond_body_len;
+  if (status == NGX_HTTP_NO_CONTENT || status == NGX_HTTP_NOT_MODIFIED) {
+    ngx_http_clear_content_length(r);
+  } else {
+    r->headers_out.content_length_n = (off_t)out->respond_body_len;
+  }
   ngx_int_t rc = ngx_http_send_header(r);
 
   /*
@@ -186,6 +190,8 @@ ngx_int_t ngx_http_gateway_request_body_filter(ngx_http_request_t *r, ngx_chain_
 /* Isolated noinline frame avoids 5.5 KiB stack probe when gateway is off or already resolved. */
 static AURORA_NOINLINE ngx_int_t execute_ingress_phase(ngx_http_request_t *r,
                                                        ngx_http_gateway_ctx_t *ctx) {
+  uint64_t t0 =
+      (ctx->gateway_ns == 0 && !ctx->body_read_done) ? ctx->start_ns : aurora_monotonic_ns();
   if (!ctx->in_flight_active) {
     ctx->in_flight_active = 1;
     aurora_in_flight_enter();
@@ -222,7 +228,15 @@ static AURORA_NOINLINE ngx_int_t execute_ingress_phase(ngx_http_request_t *r,
         ctx->capture_body_prefix = 0;
         ctx->capture_body_sha256 = 0;
         ctx->body_wait_pending   = 0;
+        uint64_t t1 = aurora_monotonic_ns();
+        if (t1 > t0) {
+          ctx->gateway_ns += (t1 - t0);
+        }
         return brc;
+      }
+      uint64_t t1 = aurora_monotonic_ns();
+      if (t1 > t0) {
+        ctx->gateway_ns += (t1 - t0);
       }
       ngx_http_finalize_request(r, NGX_DONE);
       return NGX_DONE;
@@ -266,16 +280,22 @@ static AURORA_NOINLINE ngx_int_t execute_ingress_phase(ngx_http_request_t *r,
   in.req_body         = ctx->body_prefix;
   in.req_body_len     = ctx->body_prefix_len;
   in.req_body_sha256  = ctx->has_body_sha256 ? ctx->body_sha256 : NULL;
+  in.now_unix_nanos   = ngx_http_gateway_mono_to_unix_ns(t0);
 
   AuroraIngressOutcome out;
   ngx_memzero(&out, sizeof(out));
 
   if (aurora_phase_ingress(&in, &out) != 0) {
+    uint64_t t1 = aurora_monotonic_ns();
+    if (t1 > t0) {
+      ctx->gateway_ns += (t1 - t0);
+    }
     return NGX_HTTP_INTERNAL_SERVER_ERROR;
   }
 
   ctx->ingress_done       = 1;
   ctx->plan_id            = out.plan_id;
+  ctx->egress_flags       = out.egress_flags;
   ctx->generation         = out.generation;
   ctx->request_id         = out.request_id;
   ctx->ingress_time_nanos = out.ingress_time_nanos;
@@ -310,6 +330,10 @@ static AURORA_NOINLINE ngx_int_t execute_ingress_phase(ngx_http_request_t *r,
         r->pool, &r->headers_in.headers, out.headers, out.headers_count);
   }
 
+  uint64_t t1 = aurora_monotonic_ns();
+  if (t1 > t0) {
+    ctx->gateway_ns += (t1 - t0);
+  }
   return NGX_DECLINED;
 }
 

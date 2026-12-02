@@ -80,7 +80,6 @@ mod tests {
     use crate::egress::openai_token_quota::providers::redis::codec::compute_lease_and_refund;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
-    use aurora_engine::clock::init_clock;
     use aurora_etp::redis::crc16_slot;
     use aurora_etp::{EtpEntryConfig, EtpKind, EtpPoolSettings};
 
@@ -98,7 +97,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_cluster_decrby_moved_redirect_and_compensating_incrby_refund() {
-        init_clock();
         let arena = Arc::new(SharedUsageArena::new(64, 0, 10));
         let usage = TokenUsage {
             prompt_tokens: 1,

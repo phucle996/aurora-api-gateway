@@ -104,7 +104,11 @@ unsafe fn run_egress_plugins(
     let ae_bytes = unsafe { c_slice(input.accept_encoding, input.accept_encoding_len) };
     req_raw.push_synthetic(b"accept-encoding", ae_bytes);
 
-    let egress_nanos = aurora_engine::clock::now_unix_nanos();
+    let egress_nanos = if input.now_unix_nanos != 0 {
+        input.now_unix_nanos
+    } else {
+        aurora_engine::clock::now_unix_nanos()
+    };
     let mut req_hdr_slot = MaybeUninit::<HeaderView<'_>>::uninit();
     unsafe { HeaderView::init_at(req_hdr_slot.as_mut_ptr(), req_raw.as_slice(), egress_nanos) };
     let _req_hdr_guard = DropInPlace(req_hdr_slot.as_mut_ptr());
@@ -179,11 +183,15 @@ unsafe fn run_egress_head(
     ctx.space
         .run_egress(ctx.plan_id, ctx.req_state, ctx.req_headers, resp);
 
+    let filtered = resp.headers.non_bypass_directives().filter(|item| {
+        !item.name.eq_ignore_ascii_case(b"content-length")
+            && !item.name.eq_ignore_ascii_case(b"transfer-encoding")
+    });
     if unsafe {
         emit_directives(
             input.alloc_ctx,
             input.alloc_fn,
-            resp.headers.non_bypass_directives(),
+            filtered,
             &mut out.headers,
             &mut out.headers_count,
         )
@@ -242,7 +250,7 @@ unsafe fn run_egress_body(
     let _resp_guard = DropInPlace(resp_slot.as_mut_ptr());
     let resp = unsafe { resp_slot.assume_init_mut() };
     ctx.space
-        .run_egress(ctx.plan_id, ctx.req_state, ctx.req_headers, resp);
+        .run_egress_body(ctx.plan_id, ctx.req_state, ctx.req_headers, resp);
 
     let new_body = resp.body.as_slice();
     let body_changed = new_body.len() != raw_body.len() || new_body != raw_body;
@@ -267,11 +275,15 @@ unsafe fn run_egress_body(
         mutated = true;
     }
 
+    let filtered = resp.headers.non_bypass_directives().filter(|item| {
+        !item.name.eq_ignore_ascii_case(b"content-length")
+            && !item.name.eq_ignore_ascii_case(b"transfer-encoding")
+    });
     if unsafe {
         emit_directives(
             input.alloc_ctx,
             input.alloc_fn,
-            resp.headers.non_bypass_directives(),
+            filtered,
             &mut out.headers,
             &mut out.headers_count,
         )

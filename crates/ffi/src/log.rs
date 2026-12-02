@@ -6,7 +6,7 @@
 //!
 //!   NGX_HTTP_LOG_PHASE -> aurora_phase_log(&AuroraLogInput)
 //!     |-- flags & GATEWAY_RESPONSE -> ResponseSource::Gateway | Upstream
-//!     |-- duration/gateway/upstream_us * 1000 -> RequestMetricsSample -> MetricsStore (SWMR)
+//!     |-- duration/gateway/upstream_ns -> RequestMetricsSample -> MetricsStore (SWMR)
 //!     '-- if telemetry.has_subscribers() -> emit_telemetry_record() [#[inline(never)]]
 //! ```
 
@@ -98,9 +98,9 @@ pub unsafe extern "C" fn aurora_phase_log(in_ptr: *const AuroraLogInput) -> u32 
             ResponseSource::Upstream
         };
 
-        let duration_ns = input.duration_us.saturating_mul(1000);
-        let gateway_duration_ns = input.gateway_duration_us.saturating_mul(1000);
-        let upstream_duration_ns = input.upstream_duration_us.saturating_mul(1000);
+        let duration_ns = input.duration_ns;
+        let gateway_duration_ns = input.gateway_duration_ns;
+        let upstream_duration_ns = input.upstream_duration_ns;
 
         let sample = RequestMetricsSample {
             http_status: input.status,

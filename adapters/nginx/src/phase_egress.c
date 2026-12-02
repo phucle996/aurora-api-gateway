@@ -1,9 +1,9 @@
 /*
  *  [1. Header Filter]
- *    header_filter(r) --[!enabled | !ctx | ingress_responded]--> tail jmp next_header_filter
+ *    header_filter(r) --[!enabled | !ctx | ingress_responded | egress_flags==0]--> tail jmp next_header_filter
  *         | (0B fast frame)
  *         v
- *    run_egress_head_phase [NOINLINE] --> aurora_phase_egress(HEAD)
+ *    run_egress_head_phase [NOINLINE] --> aurora_phase_egress(HEAD) + gateway_ns
  *         |-- need_body_filter == 0 ----> next_header_filter(r)
  *         '-- need_body_filter == 1 ----> hold (headers_delayed=1, filter_need_in_memory=1)
  *
@@ -15,7 +15,7 @@
  *               |-- !in_memory OR +blen > max_cap --> flush delayed headers + stream raw chain
  *               |-- !last_seen                    --> copy chunk to r->pool -> NGX_OK (buffer)
  *               '--  last_seen                    --> finalize_egress_body_phase [NOINLINE]
- *                                                 --> aurora_phase_egress(BODY)
+ *                                                 --> aurora_phase_egress(BODY) + gateway_ns
  *                                                 --> update Content-Length
  *                                                 --> flush_delayed_headers
  *                                                 --> next_body_filter(out_chain)
@@ -26,6 +26,7 @@
 static void fill_egress_common(ngx_http_request_t *r,
                                const ngx_http_gateway_ctx_t *ctx,
                                uint32_t stage,
+                               uint64_t mono_t0,
                                const AuroraHeader *req_hdrs,
                                uint32_t req_hdrs_cnt,
                                const AuroraHeader *resp_hdrs,
@@ -65,8 +66,9 @@ static void fill_egress_common(ngx_http_request_t *r,
     ein->accept_encoding     = r->headers_in.accept_encoding->value.data;
     ein->accept_encoding_len = r->headers_in.accept_encoding->value.len;
   }
-  ein->alloc_ctx = r->pool;
-  ein->alloc_fn  = ngx_http_gateway_pool_alloc;
+  ein->alloc_ctx      = r->pool;
+  ein->alloc_fn       = ngx_http_gateway_pool_alloc;
+  ein->now_unix_nanos = ngx_http_gateway_mono_to_unix_ns(mono_t0);
 }
 
 static ngx_int_t flush_delayed_headers(ngx_http_request_t *r, ngx_http_gateway_ctx_t *ctx) {
@@ -80,6 +82,8 @@ static ngx_int_t flush_delayed_headers(ngx_http_request_t *r, ngx_http_gateway_c
 /* Isolated noinline frame prevents 8 KiB stack probing when gateway is off/responded. */
 static AURORA_NOINLINE ngx_int_t run_egress_head_phase(ngx_http_request_t *r,
                                                        ngx_http_gateway_ctx_t *ctx) {
+  uint64_t t0 = aurora_monotonic_ns();
+
   AuroraHeader        req_hdrs_stack[AURORA_MAX_HEADERS];
   AuroraHeader        resp_hdrs_stack[AURORA_MAX_HEADERS];
   const AuroraHeader *req_hdrs  = req_hdrs_stack;
@@ -93,18 +97,21 @@ static AURORA_NOINLINE ngx_int_t run_egress_head_phase(ngx_http_request_t *r,
 
   AuroraEgressInput ein;
   fill_egress_common(
-      r, ctx, AURORA_EGRESS_STAGE_HEAD, req_hdrs, req_cnt, resp_hdrs, resp_cnt, &ein);
+      r, ctx, AURORA_EGRESS_STAGE_HEAD, t0, req_hdrs, req_cnt, resp_hdrs, resp_cnt, &ein);
 
   AuroraEgressOutcome out;
   ngx_memzero(&out, sizeof(out));
   /* Fail open on FFI error so downstream clients still receive the raw upstream headers. */
   if (aurora_phase_egress(&ein, &out) != 0) {
+    uint64_t t1 = aurora_monotonic_ns();
+    if (t1 > t0) {
+      ctx->gateway_ns += (t1 - t0);
+    }
     return ngx_http_next_header_filter(r);
   }
 
   if (out.headers_count > 0) {
-    ngx_http_gateway_apply_header_mutations(
-        r->pool, &r->headers_out.headers, out.headers, out.headers_count);
+    ngx_http_gateway_apply_response_header_mutations(r, out.headers, out.headers_count);
   }
 
   ctx->compression_algo        = out.compression_algo;
@@ -117,10 +124,18 @@ static AURORA_NOINLINE ngx_int_t run_egress_head_phase(ngx_http_request_t *r,
   if (ctx->need_body_filter && !r->header_only) {
     ctx->headers_delayed     = 1;
     r->filter_need_in_memory = 1;
+    uint64_t t1 = aurora_monotonic_ns();
+    if (t1 > t0) {
+      ctx->gateway_ns += (t1 - t0);
+    }
     return NGX_OK;
   }
   ctx->need_body_filter = 0;
 
+  uint64_t t1 = aurora_monotonic_ns();
+  if (t1 > t0) {
+    ctx->gateway_ns += (t1 - t0);
+  }
   return ngx_http_next_header_filter(r);
 }
 
@@ -128,7 +143,8 @@ ngx_int_t ngx_http_gateway_header_filter(ngx_http_request_t *r) {
   ngx_http_gateway_loc_conf_t *lcf = ngx_http_get_module_loc_conf(r, ngx_http_gateway_module);
   ngx_http_gateway_ctx_t      *ctx = ngx_http_get_module_ctx(r, ngx_http_gateway_module);
 
-  if (lcf == NULL || !lcf->enabled || ctx == NULL || ctx->ingress_responded) {
+  if (lcf == NULL || !lcf->enabled || ctx == NULL || ctx->ingress_responded
+      || ctx->egress_flags == 0) {
     return ngx_http_next_header_filter(r);
   }
 
@@ -138,12 +154,17 @@ ngx_int_t ngx_http_gateway_header_filter(ngx_http_request_t *r) {
 /* Isolated noinline frame keeps streaming pass-through chunks at < 128 B stack footprint. */
 static AURORA_NOINLINE ngx_int_t finalize_egress_body_phase(ngx_http_request_t *r,
                                                             ngx_http_gateway_ctx_t *ctx) {
+  uint64_t t0    = aurora_monotonic_ns();
   ctx->body_done = 1;
 
   u_char *flat = NULL;
   if (ctx->buffered_bytes > 0) {
     flat = ngx_pnalloc(r->pool, ctx->buffered_bytes);
     if (flat == NULL) {
+      uint64_t t1 = aurora_monotonic_ns();
+      if (t1 > t0) {
+        ctx->gateway_ns += (t1 - t0);
+      }
       return NGX_ERROR;
     }
     size_t pos = 0;
@@ -169,7 +190,7 @@ static AURORA_NOINLINE ngx_int_t finalize_egress_body_phase(ngx_http_request_t *
 
   AuroraEgressInput ein;
   fill_egress_common(
-      r, ctx, AURORA_EGRESS_STAGE_BODY, req_hdrs, req_cnt, resp_hdrs, resp_cnt, &ein);
+      r, ctx, AURORA_EGRESS_STAGE_BODY, t0, req_hdrs, req_cnt, resp_hdrs, resp_cnt, &ein);
   ein.body             = flat;
   ein.body_len         = ctx->buffered_bytes;
   ein.compression_algo = ctx->compression_algo;
@@ -180,8 +201,7 @@ static AURORA_NOINLINE ngx_int_t finalize_egress_body_phase(ngx_http_request_t *
 
   if (aurora_phase_egress(&ein, &out) == 0 && out.action == AURORA_EGRESS_MUTATED) {
     if (out.headers_count > 0) {
-      ngx_http_gateway_apply_header_mutations(
-          r->pool, &r->headers_out.headers, out.headers, out.headers_count);
+      ngx_http_gateway_apply_response_header_mutations(r, out.headers, out.headers_count);
     }
     if (out.out_body != NULL && out.out_body_len > 0) {
       /* Clear upstream Content-Length before writing transformed size so HTTP/1.1 framing stays exact. */
@@ -190,6 +210,10 @@ static AURORA_NOINLINE ngx_int_t finalize_egress_body_phase(ngx_http_request_t *
 
       ngx_buf_t *ob = ngx_calloc_buf(r->pool);
       if (ob == NULL) {
+        uint64_t t1 = aurora_monotonic_ns();
+        if (t1 > t0) {
+          ctx->gateway_ns += (t1 - t0);
+        }
         return NGX_ERROR;
       }
       ob->pos           = out.out_body;
@@ -200,12 +224,21 @@ static AURORA_NOINLINE ngx_int_t finalize_egress_body_phase(ngx_http_request_t *
 
       ngx_chain_t *oc = ngx_alloc_chain_link(r->pool);
       if (oc == NULL) {
+        uint64_t t1 = aurora_monotonic_ns();
+        if (t1 > t0) {
+          ctx->gateway_ns += (t1 - t0);
+        }
         return NGX_ERROR;
       }
       oc->buf   = ob;
       oc->next  = NULL;
       out_chain = oc;
     }
+  }
+
+  uint64_t t1 = aurora_monotonic_ns();
+  if (t1 > t0) {
+    ctx->gateway_ns += (t1 - t0);
   }
 
   ngx_int_t hrc = flush_delayed_headers(r, ctx);

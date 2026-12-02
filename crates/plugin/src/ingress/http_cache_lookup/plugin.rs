@@ -445,7 +445,6 @@ mod tests {
 
     #[test]
     fn test_two_phase_shared_storage_hit_and_variant_priority() {
-        aurora_engine::clock::init_clock();
         let storage = Arc::new(HttpCacheStorage::new(
             "test_two_phase",
             4 * 1024 * 1024,
@@ -562,7 +561,6 @@ mod tests {
 
     #[test]
     fn test_missing_accept_encoding_misses_when_only_compressed_then_fills_raw() {
-        aurora_engine::clock::init_clock();
         let storage = Arc::new(HttpCacheStorage::new(
             "test_raw_fallback",
             4 * 1024 * 1024,

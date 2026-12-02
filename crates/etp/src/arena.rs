@@ -251,7 +251,6 @@ impl<C> EtpPageArena<C> {
     /// Allocates a `(required_pages + 1) * 4096` byte, `4096`-aligned memory arena
     /// sized for `pool_size` baseline connections plus burst spillover slots in the spare page.
     pub fn new(pool_size: usize) -> Self {
-        aurora_engine::clock::init_clock();
         let baseline_slots = pool_size.clamp(1, MAX_BASELINE_SLOTS);
         let slot_size = size_of::<ArenaSlot<C>>();
 

@@ -188,6 +188,8 @@ static ngx_int_t ngx_http_gateway_init_process(ngx_cycle_t *cycle) {
     return NGX_ERROR;
   }
 
+  ngx_http_gateway_sync_clock();
+
   /* Initial sync timer fires quickly so workers converge promptly after reload/spawn. */
   ngx_memzero(&sync_timer, sizeof(sync_timer));
   sync_timer.handler = ngx_http_gateway_policy_sync_timer_handler;

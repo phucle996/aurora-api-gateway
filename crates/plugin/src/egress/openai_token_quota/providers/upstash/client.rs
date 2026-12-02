@@ -233,7 +233,6 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
-    use aurora_engine::clock::init_clock;
     use aurora_etp::{EtpEntryConfig, EtpKind, EtpPoolSettings, EtpTransportSecurity};
 
     use crate::egress::openai_token_quota::local::{SharedUsageArena, fnv1a_64};
@@ -241,7 +240,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_upstash_quota_decrby_and_compensating_incrby_refund() {
-        init_clock();
         let arena = Arc::new(SharedUsageArena::new(64, 0, 10));
         let usage = TokenUsage {
             prompt_tokens: 1,

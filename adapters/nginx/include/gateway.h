@@ -26,8 +26,25 @@
 #include <ngx_config.h>
 #include <ngx_core.h>
 #include <ngx_http.h>
+#include <time.h>
 
 #include "ffi.h"
+
+static ngx_inline uint64_t aurora_monotonic_ns(void) {
+  struct timespec ts;
+  if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+    return 0;
+  }
+  return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+static ngx_inline uint64_t aurora_realtime_ns(void) {
+  struct timespec ts;
+  if (clock_gettime(CLOCK_REALTIME, &ts) != 0) {
+    return 0;
+  }
+  return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
 
 /* Keep heavy multi-kilobyte FFI stack frames out of pass-through fast paths. */
 #if defined(__GNUC__) || defined(__clang__)
@@ -65,6 +82,7 @@ typedef struct {
   ngx_flag_t  body_wait_pending;
 
   uint32_t    plan_id;
+  uint16_t    egress_flags;
   uint64_t    generation;
   uint64_t    request_id;
   uint64_t    ingress_time_nanos;
@@ -85,7 +103,8 @@ typedef struct {
   ngx_chain_t *buffered_tail;
   size_t      buffered_bytes;
 
-  ngx_msec_t  start_msec;
+  uint64_t    start_ns;
+  uint64_t    gateway_ns;
 } ngx_http_gateway_ctx_t;
 
 extern ngx_module_t                    ngx_http_gateway_module;
@@ -94,6 +113,8 @@ extern ngx_http_output_body_filter_pt   ngx_http_next_body_filter;
 extern ngx_http_request_body_filter_pt  ngx_http_next_request_body_filter;
 
 /* Bridge primitives shared across phase translation units (bridge.c) */
+void                    ngx_http_gateway_sync_clock(void);
+uint64_t                ngx_http_gateway_mono_to_unix_ns(uint64_t mono_ns);
 void                   *ngx_http_gateway_pool_alloc(void *alloc_ctx, size_t len);
 ngx_http_gateway_ctx_t *ngx_http_gateway_ensure_ctx(ngx_http_request_t *r);
 ngx_str_t               ngx_http_gateway_extract_host(const ngx_http_request_t *r);
@@ -107,6 +128,9 @@ void                    ngx_http_gateway_apply_header_mutations(ngx_pool_t *pool
                                                                  ngx_list_t *list,
                                                                  const AuroraHeader *hdrs,
                                                                  uint32_t count);
+void                    ngx_http_gateway_apply_response_header_mutations(ngx_http_request_t *r,
+                                                                          const AuroraHeader *hdrs,
+                                                                          uint32_t count);
 
 /* Phase 1: Ingress access checks, optional body prefix filter, & upstream variable (phase_ingress.c) */
 ngx_int_t ngx_http_gateway_ingress_handler(ngx_http_request_t *r);
