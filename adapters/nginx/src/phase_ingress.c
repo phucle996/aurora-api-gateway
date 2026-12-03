@@ -295,7 +295,9 @@ static AURORA_NOINLINE ngx_int_t execute_ingress_phase(ngx_http_request_t *r,
     in.client_ip     = r->connection->addr_text.data;
     in.client_ip_len = r->connection->addr_text.len;
 #if (NGX_HTTP_SSL)
-    in.is_https      = (r->connection->ssl != NULL) ? 1U : 0U;
+    if (r->connection->ssl != NULL) {
+      in.in_flags |= AURORA_INGRESS_IN_HTTPS;
+    }
 #endif
   }
   in.host           = host.data;
@@ -308,8 +310,6 @@ static AURORA_NOINLINE ngx_int_t execute_ingress_phase(ngx_http_request_t *r,
   in.query_len      = r->args.len;
   in.content_length =
       (r->headers_in.content_length_n > 0) ? (uint64_t)r->headers_in.content_length_n : 0ULL;
-  in.header_length  = (r->request_length > 0) ? (uint64_t)r->request_length : 0ULL;
-  in.is_websocket   = (r->headers_in.upgrade != NULL) ? 1U : 0U;
   in.now_unix_nanos = ngx_http_gateway_mono_to_unix_ns(t0);
 
   /* QUIRK: aurora_phase_ingress unconditionally zero-initializes out on entry and on panic. */

@@ -6,7 +6,7 @@ The module is organized into six single-owner C11 units wired in [config](./conf
 
 | Unit | Owns | Memory / State Lifetime |
 |---|---|---|
-| [module.c](./src/module.c) | Module descriptor, directives, master/worker lifecycle, ABI `5` check, hook installation, `50 ms` policy/clock sync timer | Cycle pool (loc conf); worker `.bss` timer (`128 B`) |
+| [module.c](./src/module.c) | Module descriptor, directives, master/worker lifecycle, ABI `6` check, hook installation, `50 ms` policy/clock sync timer | Cycle pool (loc conf); worker `.bss` timer (`128 B`) |
 | [ctx.c](./src/ctx.c) | Per-request `ngx_http_gateway_ctx_t` (`80 B`), lazy cold sidecars (`req_body`, `egress_buf`), `r->pool` bump allocator, pool cleanup lease release, host extraction, monotonic-to-Unix clock anchor | `r->pool` arena; worker `.bss` clock anchor (`24 B`); zero heap `malloc`/`free` |
 | [headers.c](./src/headers.c) | `ngx_list_t -> AuroraHeader` collection, saturating length clamps, overflow spill, anti-smuggling invalidation, response header shortcut sync | Caller stack (`64 x 40 B`), cold aligned `r->pool` spill when `> 64` headers |
 | [phase_ingress.c](./src/phase_ingress.c) | `NGX_HTTP_ACCESS_PHASE`, request body filter (bounded `32 KiB` prefix + streaming SHA-256), short-circuit finalization, URI rewrite, `$gateway_upstream` | Zero-frame entry gates; full FFI outcome isolated in `AURORA_NOINLINE` frame |
@@ -25,15 +25,15 @@ All FFI struct sizes and critical offsets are checked at compile time on `LP64` 
 | `ngx_http_gateway_loc_conf_t` | **24 B** | `enabled` (`ngx_flag_t`) + `default_upstream` (`ngx_str_t`). |
 | `AuroraHeader` | **40 B** | 8-byte aligned; `{name, value, lowcase_name, name_len, value_len, op, _pad[3]}`. |
 | `AuroraSha256Ctx` | **256 B** | Opaque POD allocated lazily in `aurora_req_body_t` only when a route requests payload SHA-256. |
-| `AuroraIngressInput` / `Outcome` | **168 B** / **2,696 B** | `now_unix_nanos` @160; `headers[64]` @136. |
-| `AuroraEgressInput` / `Outcome` | **216 B** / **2,600 B** | `now_unix_nanos` @208; `headers[64]` @24. |
-| `AuroraLogInput` | **136 B** | `gateway_duration_ns` @128. |
+| `AuroraIngressInput` / `Outcome` | **152 B** / **2,688 B** | `now_unix_nanos` @144; `headers[64]` @128 (exact `42 x 64 B` cachelines). |
+| `AuroraEgressInput` / `Outcome` | **168 B** / **2,592 B** | `now_unix_nanos` @160; `headers[64]` @16, `out_body` @2576. |
+| `AuroraLogInput` | **128 B** | Exact `2 x 64 B` cachelines; `gateway_duration_ns` @120. |
 
 ### Why These Trade-Offs
 
 - **80 B context with lazy cold pointers (vs 528 B inline struct)**: 13 boolean flags pack into `uint16_t state_flags`, and body capture (`AuroraSha256Ctx` + SHA-256 digest) and egress buffering live behind nullable pointers allocated only on routes that enable them. Normal pass-through requests zero 80 B instead of 528 B (~9 cache lines).
 - **40 B `AuroraHeader` with unaligned `vmovdqu` (vs padding to 64 B)**: Because `40 mod 16 = 8`, GCC emits 128-bit `vmovdqu` to pair `name` + `value` writes. On modern x86-64, `vmovdqu` has identical throughput to `vmovdqa` except on 64-byte cache-line splits, which occur on only `1/8` of elements (`(40i) mod 64 == 56`). Padding to `64 B` would expand `AuroraHeader[64]` from `2,560 B` to `4,096 B` (+24 cache lines per request) across both C and Rust stacks for a net loss.
-- **Single-side zeroing of FFI outcomes**: Both `aurora_phase_ingress` and `aurora_phase_egress` unconditionally zero `out_ptr` on entry and on panic. C omits redundant `ngx_memzero(&out, sizeof(out))`, avoiding `2,696 B` (ingress) and `2,600 B` (egress) of duplicate stack writes per call.
+- **Single-side zeroing of FFI outcomes**: Both `aurora_phase_ingress` and `aurora_phase_egress` unconditionally zero `out_ptr` on entry and on panic. C omits redundant `ngx_memzero(&out, sizeof(out))`, avoiding `2,688 B` (ingress) and `2,592 B` (egress) of duplicate stack writes per call.
 - **Filter order (`HTTP_AUX_FILTER`)**: NGINX places `ngx_http_gateway_module` ahead of `ngx_http_copy_filter_module`. Setting `r->filter_need_in_memory = 1` in `header_filter` asks NGINX to materialize upstream buffers in RAM before `body_filter`; any non-memory buffer still arriving fails open to raw streaming.
 
 ---

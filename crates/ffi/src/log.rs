@@ -1,22 +1,8 @@
-//! Phase 3 Hook: `aurora_phase_log` & In-Flight Counter (`ffi::log`).
-//!
-//! ```text
-//!   aurora_in_flight_enter/leave() -> MetricsStore.own_slot (SWMR, zero `lock`)
-//!   aurora_in_flight_count()       -> MetricsStore.in_flight_count() (global + all slots)
-//!
-//!   NGX_HTTP_LOG_PHASE -> aurora_phase_log(&AuroraLogInput)
-//!     |-- flags & GATEWAY_RESPONSE -> ResponseSource::Gateway | Upstream
-//!     |-- flags & TLS              -> TelemetryRecord::encode_url(is_tls, ...)
-//!     |-- flags >> 8               -> upstream_retries (u8)
-//!     |-- duration/gateway/upstream_ns -> RequestMetricsSample -> MetricsStore (SWMR)
-//!     '-- if telemetry.has_subscribers() -> emit_telemetry_record() [#[inline(never)]]
-//! ```
-
 use crate::abi::{
     AURORA_LOG_FLAG_GATEWAY_RESPONSE, AURORA_LOG_FLAG_TLS, AURORA_LOG_FLAGS_RETRY_SHIFT,
-    AuroraLogInput, c_slice,
+    AuroraLogInput,
 };
-use aurora_engine::clock::now_unix_nanos;
+use crate::marshal::{c_slice, fallback_unix_nanos, record_ffi_error};
 use aurora_engine::lut::HttpMethod;
 use aurora_observability::{
     RequestMetricsSample, ResponseSource, TelemetryRecord, TelemetryStore, global_metrics_ref,
@@ -38,8 +24,6 @@ pub extern "C" fn aurora_in_flight_count() -> u64 {
     global_metrics_ref().in_flight_count()
 }
 
-/// Outlined telemetry path keeps the 256 B `TelemetryRecord` frame, UTF-8 decoding,
-/// and IP parsing out of `aurora_phase_log` when no log/trace exporters are attached.
 #[inline(never)]
 unsafe fn emit_telemetry_record(
     telemetry: &TelemetryStore,
@@ -52,7 +36,7 @@ unsafe fn emit_telemetry_record(
     let ingress_ns = if input.ingress_time_nanos != 0 {
         input.ingress_time_nanos
     } else {
-        now_unix_nanos()
+        fallback_unix_nanos()
     };
     let method_b = unsafe { c_slice(input.method, input.method_len) };
     let client_b = unsafe { c_slice(input.client_ip, input.client_ip_len) };
@@ -65,7 +49,7 @@ unsafe fn emit_telemetry_record(
     tr.duration_ns = duration_ns;
     tr.bytes_rx = input.bytes_in.min(u32::MAX as u64) as u32;
     tr.bytes_tx = input.bytes_out.min(u32::MAX as u64) as u32;
-    tr.route_id = input.plan_id as u16;
+    tr.route_id = u16::try_from(input.plan_id).unwrap_or(u16::MAX);
     tr.http_status = input.status;
     tr.method = HttpMethod::from_bytes(method_b);
     tr.response_source = source;
@@ -85,14 +69,12 @@ unsafe fn emit_telemetry_record(
     let _ = telemetry.emit(&tr);
 }
 
-/// Phase 3 Log FFI entry point (`NGX_HTTP_LOG_PHASE`).
-///
 /// # Safety
 /// `in_ptr` must be null or point to a valid aligned `AuroraLogInput` struct.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn aurora_phase_log(in_ptr: *const AuroraLogInput) -> u32 {
     if in_ptr.is_null() {
-        global_metrics_ref().ffi_error();
+        record_ffi_error();
         return 1;
     }
 
@@ -106,19 +88,15 @@ pub unsafe extern "C" fn aurora_phase_log(in_ptr: *const AuroraLogInput) -> u32 
         };
         let upstream_retries = (input.flags >> AURORA_LOG_FLAGS_RETRY_SHIFT) as u8;
 
-        let duration_ns = input.duration_ns;
-        let gateway_duration_ns = input.gateway_duration_ns;
-        let upstream_duration_ns = input.upstream_duration_ns;
-
         let sample = RequestMetricsSample {
             http_status: input.status,
             source,
             upstream_retries,
             bytes_in: input.bytes_in,
             bytes_out: input.bytes_out,
-            request_duration_ns: duration_ns,
-            gateway_duration_ns,
-            upstream_duration_ns,
+            request_duration_ns: input.duration_ns,
+            gateway_duration_ns: input.gateway_duration_ns,
+            upstream_duration_ns: input.upstream_duration_ns,
         };
         global_metrics_ref().record_request(&sample);
 
@@ -128,9 +106,9 @@ pub unsafe extern "C" fn aurora_phase_log(in_ptr: *const AuroraLogInput) -> u32 
                 telemetry,
                 input,
                 source,
-                duration_ns,
-                gateway_duration_ns,
-                upstream_duration_ns,
+                input.duration_ns,
+                input.gateway_duration_ns,
+                input.upstream_duration_ns,
             );
         }
     }));
@@ -138,7 +116,7 @@ pub unsafe extern "C" fn aurora_phase_log(in_ptr: *const AuroraLogInput) -> u32 
     if res.is_ok() {
         0
     } else {
-        global_metrics_ref().ffi_error();
+        record_ffi_error();
         1
     }
 }

@@ -1,24 +1,18 @@
-//! Phase 1 Hook: `aurora_phase_ingress` (`ffi::ingress`).
-//!
-//! ```text
-//!   aurora_phase_ingress(in_ptr, out_ptr)
-//!     '-> run_ingress_inner (small stack: ID + space + lookup_plan)
-//!           |-- no space / no route / ingress_len == 0 --> emit X-Request-Id, ALLOW (0)
-//!           '-- ingress_len > 0 --> run_ingress_plugins [#[inline(never)]]
-//!                                     '-> RawHeaderStorage + L7Request + space.run_ingress
-//! ```
-
 use crate::abi::{
-    AURORA_HEADER_OP_SET, AURORA_INGRESS_ALLOW, AURORA_INGRESS_IN_BODY_TRUNCATED,
-    AURORA_INGRESS_MAX_BODY_BYTES, AURORA_INGRESS_RESPOND, AURORA_MAX_HEADERS,
-    AURORA_RESPOND_CACHE_HIT, AURORA_RESPOND_REDIRECT, AURORA_RESPOND_STATUS, AuroraHeader,
-    AuroraIngressInput, AuroraIngressOutcome, AuroraSha256Ctx, DropInPlace, RawHeaderStorage,
-    alloc_and_copy, c_slice, emit_directives,
+    AURORA_INGRESS_ALLOW, AURORA_INGRESS_IN_BODY_TRUNCATED, AURORA_INGRESS_IN_HTTPS,
+    AURORA_INGRESS_MAX_BODY_BYTES, AURORA_INGRESS_RESPOND, AURORA_RESPOND_CACHE_HIT,
+    AURORA_RESPOND_REDIRECT, AURORA_RESPOND_STATUS, AuroraIngressInput, AuroraIngressOutcome,
+    AuroraSha256Ctx,
 };
-use crate::lifecycle::load_active_space;
+use crate::lifecycle::with_active_space;
+use crate::marshal::{
+    DropInPlace, RawHeaderStorage, alloc_and_copy, c_slice, emit_directives, emit_single_header,
+    fallback_unix_nanos, record_ffi_error,
+};
 use aurora_engine::request_id::{entropy, next_request_id, timestamp_nanos};
-use aurora_engine::{Action, Body, L7Request, X_REQUEST_ID};
+use aurora_engine::{Action, Body, L7Request, LocalResponse, X_REQUEST_ID};
 use aurora_observability::global_metrics_ref;
+use aurora_plugin::CompiledGatewaySpace;
 use aurora_plugin::ingress::hmac_auth::canonical::{
     streaming_sha256_finish, streaming_sha256_init, streaming_sha256_update,
 };
@@ -27,15 +21,8 @@ use http::uri::PathAndQuery;
 use http::{Method, Uri, Version};
 use std::mem::MaybeUninit;
 
-/// Returns pre-computed ingress body policy bitmask (`AURORA_INGRESS_FLAG_*`) and maximum
-/// payload size (bytes) eligible for streaming SHA-256 verification on the matched route.
-///
-/// Called by NGINX `ACCESS_PHASE` only when a request carries a body so header-only routes
-/// never touch socket request bodies.
-///
 /// # Safety
-/// `host` and `path` must be null or readable for `host_len` and `path_len` bytes;
-/// `out_max_sha256_bytes` may be null or must point to a valid aligned `u64`.
+/// `host`/`path` must be null or readable for their byte lengths; `out_max_sha256_bytes` must be null or valid aligned.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn aurora_ingress_body_policy(
     host: *const u8,
@@ -45,53 +32,54 @@ pub unsafe extern "C" fn aurora_ingress_body_policy(
     out_max_sha256_bytes: *mut u64,
 ) -> u32 {
     if !out_max_sha256_bytes.is_null() {
+        // SAFETY: Non-null `out_max_sha256_bytes` is valid and aligned per C ABI contract.
         unsafe { *out_max_sha256_bytes = 0 };
     }
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let Some(space) = load_active_space() else {
-            return 0u32;
-        };
-        let host_bytes = unsafe { c_slice(host, host_len) };
-        let path_bytes = unsafe { c_slice(path, path_len) };
-        let Some(plan_id) = space.lookup_plan(host_bytes, path_bytes) else {
-            return 0u32;
-        };
-        let idx = plan_id as usize;
-        if !out_max_sha256_bytes.is_null() {
-            let max_hash = space.route_max_payload_hash.get(idx).copied().unwrap_or(0);
-            unsafe { *out_max_sha256_bytes = max_hash };
-        }
-        space
-            .plans
-            .get(idx)
-            .map(|p| p.ingress_flags as u32)
-            .unwrap_or(0)
+        with_active_space(|space| {
+            let Some(space) = space else {
+                return 0u32;
+            };
+            let host_bytes = unsafe { c_slice(host, host_len) };
+            let path_bytes = unsafe { c_slice(path, path_len) };
+            let Some(plan_id) = space.lookup_plan(host_bytes, path_bytes) else {
+                return 0u32;
+            };
+            let idx = plan_id as usize;
+            if !out_max_sha256_bytes.is_null() {
+                let max_hash = space.route_max_payload_hash.get(idx).copied().unwrap_or(0);
+                // SAFETY: Non-null `out_max_sha256_bytes` is valid and aligned per C ABI contract.
+                unsafe { *out_max_sha256_bytes = max_hash };
+            }
+            space
+                .plans
+                .get(idx)
+                .map(|p| p.ingress_flags as u32)
+                .unwrap_or(0)
+        })
     }));
     match res {
         Ok(rc) => rc,
         Err(_) => {
-            global_metrics_ref().ffi_error();
+            record_ffi_error();
             0
         }
     }
 }
 
-/// Initializes a caller-owned `AuroraSha256Ctx` POD buffer for incremental body hashing.
-///
 /// # Safety
-/// `ctx` must be non-null and suitably aligned for `AuroraSha256Ctx`.
+/// `ctx` must be null or point to valid aligned `AuroraSha256Ctx` storage.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn aurora_sha256_init(ctx: *mut AuroraSha256Ctx) {
     if ctx.is_null() {
         return;
     }
+    // SAFETY: Caller passes valid aligned `AuroraSha256Ctx` storage.
     unsafe { streaming_sha256_init(ctx) };
 }
 
-/// Feeds an incremental chunk into an initialized `AuroraSha256Ctx`.
-///
 /// # Safety
-/// `ctx` must have been initialized via `aurora_sha256_init`; `data` must be readable for `len` bytes.
+/// `ctx` must be initialized via `aurora_sha256_init`; `data` must be null or readable for `len` bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn aurora_sha256_update(
     ctx: *mut AuroraSha256Ctx,
@@ -102,41 +90,39 @@ pub unsafe extern "C" fn aurora_sha256_update(
         return;
     }
     let slice = unsafe { c_slice(data, len) };
+    // SAFETY: `ctx` was initialized via `aurora_sha256_init`.
     unsafe { streaming_sha256_update(ctx, slice) };
 }
 
-/// Finalizes an initialized `AuroraSha256Ctx` into `out32` (32-byte digest).
-///
 /// # Safety
-/// `ctx` must have been initialized via `aurora_sha256_init`; `out32` must be writable for 32 bytes.
+/// `ctx` must be initialized via `aurora_sha256_init`; `out32` must be null or writable for 32 bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn aurora_sha256_finish(ctx: *mut AuroraSha256Ctx, out32: *mut u8) {
     if ctx.is_null() || out32.is_null() {
         return;
     }
+    // SAFETY: `ctx` was initialized via `aurora_sha256_init`; `out32` is writable for 32 bytes.
     let digest = unsafe { streaming_sha256_finish(ctx) };
     unsafe { std::ptr::copy_nonoverlapping(digest.as_ptr(), out32, 32) };
 }
 
-/// Phase 1 Ingress FFI entry point (`NGX_HTTP_ACCESS_PHASE`).
-///
 /// # Safety
-/// `in_ptr` and `out_ptr` must be null or point to valid aligned `AuroraIngressInput` and
-/// `AuroraIngressOutcome` structs for the duration of the call.
+/// `in_ptr` and `out_ptr` must be null or point to valid aligned structs for the call duration.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn aurora_phase_ingress(
     in_ptr: *const AuroraIngressInput,
     out_ptr: *mut AuroraIngressOutcome,
 ) -> u32 {
     if out_ptr.is_null() {
-        global_metrics_ref().ffi_error();
+        record_ffi_error();
         return 1;
     }
+    // SAFETY: `out_ptr` is valid and aligned for `AuroraIngressOutcome`; C relies on unconditional zeroing.
     unsafe {
         std::ptr::write_bytes(out_ptr, 0, 1);
     }
     if in_ptr.is_null() {
-        global_metrics_ref().ffi_error();
+        record_ffi_error();
         return 1;
     }
 
@@ -146,11 +132,12 @@ pub unsafe extern "C" fn aurora_phase_ingress(
     match res {
         Ok(0) => 0,
         Ok(rc) => {
-            global_metrics_ref().ffi_error();
+            record_ffi_error();
             rc
         }
         Err(_) => {
-            global_metrics_ref().ffi_error();
+            record_ffi_error();
+            // SAFETY: Zero outcome so C observes no partial pointers after panic unwind.
             unsafe {
                 std::ptr::write_bytes(out_ptr, 0, 1);
             }
@@ -159,87 +146,75 @@ pub unsafe extern "C" fn aurora_phase_ingress(
     }
 }
 
+#[inline(always)]
+unsafe fn finish_passthrough(
+    input: &AuroraIngressInput,
+    out: &mut AuroraIngressOutcome,
+    plan_id: u32,
+    req_id_hdr: &[u8],
+) -> u32 {
+    out.action = AURORA_INGRESS_ALLOW;
+    out.plan_id = plan_id;
+    unsafe {
+        emit_single_header(
+            input.alloc_ctx,
+            input.alloc_fn,
+            X_REQUEST_ID.as_str().as_bytes(),
+            req_id_hdr,
+            &mut out.headers,
+            &mut out.headers_count,
+        );
+    }
+    0
+}
+
 unsafe fn run_ingress_inner(input: &AuroraIngressInput, out: &mut AuroraIngressOutcome) -> u32 {
-    // Always mint request identity first, reusing C-captured ingress Unix nanos when present.
     let ingress_ns = if input.now_unix_nanos != 0 {
         input.now_unix_nanos
     } else {
-        aurora_engine::clock::now_unix_nanos()
+        fallback_unix_nanos()
     };
     let (req_id_u128, req_id_hdr) = next_request_id(ingress_ns);
     out.request_id = entropy(req_id_u128);
     out.ingress_time_nanos = timestamp_nanos(req_id_u128);
 
-    let Some(space) = load_active_space() else {
-        out.action = AURORA_INGRESS_ALLOW;
-        out.plan_id = u32::MAX;
-        unsafe {
-            emit_single_header(
-                input.alloc_ctx,
-                input.alloc_fn,
-                X_REQUEST_ID.as_str().as_bytes(),
-                req_id_hdr.as_bytes(),
-                &mut out.headers,
-                &mut out.headers_count,
-            );
+    with_active_space(|space| {
+        let Some(space) = space else {
+            return unsafe { finish_passthrough(input, out, u32::MAX, req_id_hdr.as_bytes()) };
+        };
+
+        out.generation = space.generation;
+
+        let host_bytes = unsafe { c_slice(input.host, input.host_len) };
+        let path_bytes = unsafe { c_slice(input.path, input.path_len) };
+        let Some(plan_id) = space.lookup_plan(host_bytes, path_bytes) else {
+            return unsafe { finish_passthrough(input, out, u32::MAX, req_id_hdr.as_bytes()) };
+        };
+
+        let plan = &space.plans[plan_id as usize];
+        out.plan_id = plan_id;
+        out.egress_flags = plan.egress_flags;
+
+        if plan.ingress_len == 0 {
+            return unsafe { finish_passthrough(input, out, plan_id, req_id_hdr.as_bytes()) };
         }
-        return 0;
-    };
 
-    out.generation = space.generation;
-
-    let host_bytes = unsafe { c_slice(input.host, input.host_len) };
-    let path_bytes = unsafe { c_slice(input.path, input.path_len) };
-    let Some(plan_id) = space.lookup_plan(host_bytes, path_bytes) else {
-        out.action = AURORA_INGRESS_ALLOW;
-        out.plan_id = u32::MAX;
-        unsafe {
-            emit_single_header(
-                input.alloc_ctx,
-                input.alloc_fn,
-                X_REQUEST_ID.as_str().as_bytes(),
-                req_id_hdr.as_bytes(),
-                &mut out.headers,
-                &mut out.headers_count,
-            );
-        }
-        return 0;
-    };
-
-    let plan = &space.plans[plan_id as usize];
-    out.plan_id = plan_id;
-    out.egress_flags = plan.egress_flags;
-
-    if plan.ingress_len == 0 {
-        out.action = AURORA_INGRESS_ALLOW;
-        unsafe {
-            emit_single_header(
-                input.alloc_ctx,
-                input.alloc_fn,
-                X_REQUEST_ID.as_str().as_bytes(),
-                req_id_hdr.as_bytes(),
-                &mut out.headers,
-                &mut out.headers_count,
-            );
-        }
-        return 0;
-    }
-
-    let ctx = IngressExecCtx {
-        input,
-        space: &space,
-        plan_id,
-        host_bytes,
-        path_bytes,
-        ingress_ns,
-        req_id_hdr: req_id_hdr.as_bytes(),
-    };
-    unsafe { run_ingress_plugins(&ctx, out) }
+        let ctx = IngressExecCtx {
+            input,
+            space,
+            plan_id,
+            host_bytes,
+            path_bytes,
+            ingress_ns,
+            req_id_hdr: req_id_hdr.as_bytes(),
+        };
+        unsafe { run_ingress_plugins(&ctx, out) }
+    })
 }
 
 struct IngressExecCtx<'a> {
     input: &'a AuroraIngressInput,
-    space: &'a aurora_plugin::CompiledGatewaySpace,
+    space: &'a CompiledGatewaySpace,
     plan_id: u32,
     host_bytes: &'a [u8],
     path_bytes: &'a [u8],
@@ -247,8 +222,124 @@ struct IngressExecCtx<'a> {
     req_id_hdr: &'a [u8],
 }
 
-/// Isolated `#[inline(never)]` slow frame keeps `RawHeaderStorage` and `L7Request`
-/// stack probing out of pass-through `aurora_phase_ingress` fast paths.
+#[cold]
+#[inline(never)]
+unsafe fn emit_bad_request(
+    input: &AuroraIngressInput,
+    out: &mut AuroraIngressOutcome,
+    req_id_hdr: &[u8],
+) -> u32 {
+    out.action = AURORA_INGRESS_RESPOND;
+    out.respond_kind = AURORA_RESPOND_STATUS;
+    out.respond_status = 400;
+    global_metrics_ref().ingress_reject();
+    if let Ok((cp, cl)) = unsafe { alloc_and_copy(input.alloc_ctx, input.alloc_fn, b"application/json") }
+    {
+        out.content_type = cp;
+        out.content_type_len = cl;
+    }
+    if let Ok((bp, bl)) =
+        unsafe { alloc_and_copy(input.alloc_ctx, input.alloc_fn, b"{\"error\":\"bad_request\"}") }
+    {
+        out.respond_body = bp;
+        out.respond_body_len = bl;
+    }
+    unsafe {
+        emit_single_header(
+            input.alloc_ctx,
+            input.alloc_fn,
+            X_REQUEST_ID.as_str().as_bytes(),
+            req_id_hdr,
+            &mut out.headers,
+            &mut out.headers_count,
+        );
+    }
+    0
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn handle_respond_action(
+    input: &AuroraIngressInput,
+    req: &L7Request<'_>,
+    resp: LocalResponse,
+    out: &mut AuroraIngressOutcome,
+) -> u32 {
+    out.action = AURORA_INGRESS_RESPOND;
+    let status = resp.status.as_u16();
+    out.respond_status = status as u32;
+    out.www_authenticate =
+        u8::from(status == 401 && req.headers.bypass_get("www-authenticate").is_none());
+
+    if status == 200
+        && req
+            .headers
+            .bypass_get("x-cache")
+            .is_some_and(|v| v == b"HIT")
+    {
+        out.respond_kind = AURORA_RESPOND_CACHE_HIT;
+        global_metrics_ref().cache_hit();
+    } else if (300..400).contains(&status)
+        && let Some(loc) = req.headers.bypass_get("location")
+    {
+        out.respond_kind = AURORA_RESPOND_REDIRECT;
+        let Ok((lp, ll)) = (unsafe { alloc_and_copy(input.alloc_ctx, input.alloc_fn, loc) }) else {
+            return 1;
+        };
+        out.location = lp;
+        out.location_len = ll;
+    } else {
+        out.respond_kind = AURORA_RESPOND_STATUS;
+        global_metrics_ref().ingress_reject();
+    }
+
+    let body_bytes = resp.body.as_slice();
+    if let Some(ct) = req.headers.bypass_get("content-type") {
+        let Ok((cp, cl)) = (unsafe { alloc_and_copy(input.alloc_ctx, input.alloc_fn, ct) }) else {
+            return 1;
+        };
+        out.content_type = cp;
+        out.content_type_len = cl;
+    } else if !body_bytes.is_empty() {
+        let Ok((cp, cl)) =
+            (unsafe { alloc_and_copy(input.alloc_ctx, input.alloc_fn, b"application/json") })
+        else {
+            return 1;
+        };
+        out.content_type = cp;
+        out.content_type_len = cl;
+    }
+    let Ok((bp, bl)) = (unsafe { alloc_and_copy(input.alloc_ctx, input.alloc_fn, body_bytes) })
+    else {
+        return 1;
+    };
+    out.respond_body = bp;
+    out.respond_body_len = bl;
+
+    // QUIRK: NGINX emits Content-Length, Content-Type, Transfer-Encoding, and extracted Location from dedicated struct fields.
+    let has_extracted_loc = out.location_len > 0;
+    let filtered = req.headers.bypass_directives().filter(|item| {
+        !item.name.eq_ignore_ascii_case(b"content-length")
+            && !item.name.eq_ignore_ascii_case(b"content-type")
+            && !item.name.eq_ignore_ascii_case(b"transfer-encoding")
+            && !(has_extracted_loc && item.name.eq_ignore_ascii_case(b"location"))
+    });
+    if unsafe {
+        emit_directives(
+            input.alloc_ctx,
+            input.alloc_fn,
+            filtered,
+            &mut out.headers,
+            &mut out.headers_count,
+        )
+    }
+    .is_err()
+    {
+        return 1;
+    }
+    0
+}
+
 #[inline(never)]
 unsafe fn run_ingress_plugins(ctx: &IngressExecCtx<'_>, out: &mut AuroraIngressOutcome) -> u32 {
     let input = ctx.input;
@@ -264,29 +355,7 @@ unsafe fn run_ingress_plugins(ctx: &IngressExecCtx<'_>, out: &mut AuroraIngressO
     let query_bytes = unsafe { c_slice(input.query, input.query_len) };
 
     let Ok(uri) = build_ingress_uri(path_bytes, query_bytes) else {
-        out.action = AURORA_INGRESS_RESPOND;
-        out.respond_kind = AURORA_RESPOND_STATUS;
-        out.respond_status = 400;
-        global_metrics_ref().ingress_reject();
-        let (cp, cl) =
-            unsafe { alloc_and_copy(input.alloc_ctx, input.alloc_fn, b"application/json") };
-        out.content_type = cp;
-        out.content_type_len = cl;
-        let msg = b"{\"error\":\"bad_request\"}";
-        let (bp, bl) = unsafe { alloc_and_copy(input.alloc_ctx, input.alloc_fn, msg) };
-        out.respond_body = bp;
-        out.respond_body_len = bl;
-        unsafe {
-            emit_single_header(
-                input.alloc_ctx,
-                input.alloc_fn,
-                X_REQUEST_ID.as_str().as_bytes(),
-                req_id_hdr,
-                &mut out.headers,
-                &mut out.headers_count,
-            );
-        }
-        return 0;
+        return unsafe { emit_bad_request(input, out, req_id_hdr) };
     };
 
     let mut raw_slot = MaybeUninit::<RawHeaderStorage<'_>>::uninit();
@@ -327,14 +396,14 @@ unsafe fn run_ingress_plugins(ctx: &IngressExecCtx<'_>, out: &mut AuroraIngressO
     );
     if !input.req_body_sha256.is_null() {
         let mut digest = [0u8; 32];
+        // SAFETY: Non-null `req_body_sha256` points to a 32-byte digest in C context.
         unsafe { std::ptr::copy_nonoverlapping(input.req_body_sha256, digest.as_mut_ptr(), 32) };
         req.body_sha256 = Some(digest);
     }
-    let client_ip_str = std::str::from_utf8(unsafe { c_slice(input.client_ip, input.client_ip_len) })
-        .unwrap_or("");
-    req.state.client_ip = aurora_engine::lut::ip::parse_ip_u128(client_ip_str.as_bytes()).unwrap_or(0);
-    req.state.is_tls = input.is_https != 0;
-    req.state.route_id = plan_id as u16;
+    let client_ip_bytes = unsafe { c_slice(input.client_ip, input.client_ip_len) };
+    req.state.client_ip = aurora_engine::lut::ip::parse_ip_u128(client_ip_bytes).unwrap_or(0);
+    req.state.is_tls = (input.in_flags & AURORA_INGRESS_IN_HTTPS) != 0;
+    req.state.route_id = u16::try_from(plan_id).unwrap_or(u16::MAX);
 
     let (mut action, chosen_upstream) = space.run_ingress(plan_id, req);
     while let Action::Delay { and_then, .. } = action {
@@ -345,7 +414,11 @@ unsafe fn run_ingress_plugins(ctx: &IngressExecCtx<'_>, out: &mut AuroraIngressO
         Action::Continue => {
             out.action = AURORA_INGRESS_ALLOW;
             if let Some(up) = chosen_upstream {
-                let (p, l) = unsafe { alloc_and_copy(input.alloc_ctx, input.alloc_fn, up.as_bytes()) };
+                let Ok((p, l)) =
+                    (unsafe { alloc_and_copy(input.alloc_ctx, input.alloc_fn, up.as_bytes()) })
+                else {
+                    return 1;
+                };
                 out.target_upstream = p;
                 out.target_upstream_len = l;
             }
@@ -354,11 +427,15 @@ unsafe fn run_ingress_plugins(ctx: &IngressExecCtx<'_>, out: &mut AuroraIngressO
             let uri_changed = req.uri.path().as_bytes() != orig_p
                 || req.uri.query().map(str::as_bytes).unwrap_or(&[]) != query_bytes;
             if uri_changed {
-                let (p, l) = unsafe { alloc_and_copy(input.alloc_ctx, input.alloc_fn, new_pq.as_bytes()) };
+                let Ok((p, l)) =
+                    (unsafe { alloc_and_copy(input.alloc_ctx, input.alloc_fn, new_pq.as_bytes()) })
+                else {
+                    return 1;
+                };
                 out.rewrite_uri = p;
                 out.rewrite_uri_len = l;
             }
-            let emit_ok = unsafe {
+            if unsafe {
                 emit_directives(
                     input.alloc_ctx,
                     input.alloc_fn,
@@ -367,80 +444,15 @@ unsafe fn run_ingress_plugins(ctx: &IngressExecCtx<'_>, out: &mut AuroraIngressO
                     &mut out.headers_count,
                 )
             }
-            .is_ok();
-            if !emit_ok {
+            .is_err()
+            {
                 return 1;
             }
+            0
         }
-        Action::Respond(resp) => {
-            out.action = AURORA_INGRESS_RESPOND;
-            let status = resp.status.as_u16();
-            out.respond_status = status as u32;
-            out.www_authenticate =
-                u32::from(status == 401 && req.headers.bypass_get("www-authenticate").is_none());
-
-            if status == 200
-                && req
-                    .headers
-                    .bypass_get("x-cache")
-                    .is_some_and(|v| v == b"HIT")
-            {
-                out.respond_kind = AURORA_RESPOND_CACHE_HIT;
-                global_metrics_ref().cache_hit();
-            } else if (300..400).contains(&status)
-                && let Some(loc) = req.headers.bypass_get("location")
-            {
-                out.respond_kind = AURORA_RESPOND_REDIRECT;
-                let (lp, ll) = unsafe { alloc_and_copy(input.alloc_ctx, input.alloc_fn, loc) };
-                out.location = lp;
-                out.location_len = ll;
-            } else {
-                out.respond_kind = AURORA_RESPOND_STATUS;
-                global_metrics_ref().ingress_reject();
-            }
-
-            let body_bytes = resp.body.as_slice();
-            if let Some(ct) = req.headers.bypass_get("content-type") {
-                let (cp, cl) = unsafe { alloc_and_copy(input.alloc_ctx, input.alloc_fn, ct) };
-                out.content_type = cp;
-                out.content_type_len = cl;
-            } else if !body_bytes.is_empty() {
-                let (cp, cl) =
-                    unsafe { alloc_and_copy(input.alloc_ctx, input.alloc_fn, b"application/json") };
-                out.content_type = cp;
-                out.content_type_len = cl;
-            }
-            let (bp, bl) = unsafe { alloc_and_copy(input.alloc_ctx, input.alloc_fn, body_bytes) };
-            out.respond_body = bp;
-            out.respond_body_len = bl;
-
-            // NGINX writes Content-Length, Content-Type, Transfer-Encoding, and extracted
-            // Location from dedicated r->headers_out struct fields; filtering them prevents duplicates.
-            let has_extracted_loc = out.location_len > 0;
-            let filtered = req.headers.bypass_directives().filter(|item| {
-                !item.name.eq_ignore_ascii_case(b"content-length")
-                    && !item.name.eq_ignore_ascii_case(b"content-type")
-                    && !item.name.eq_ignore_ascii_case(b"transfer-encoding")
-                    && !(has_extracted_loc && item.name.eq_ignore_ascii_case(b"location"))
-            });
-            let emit_ok = unsafe {
-                emit_directives(
-                    input.alloc_ctx,
-                    input.alloc_fn,
-                    filtered,
-                    &mut out.headers,
-                    &mut out.headers_count,
-                )
-            }
-            .is_ok();
-            if !emit_ok {
-                return 1;
-            }
-        }
-        Action::Delay { .. } => {}
+        Action::Respond(resp) => unsafe { handle_respond_action(input, req, resp, out) },
+        Action::Delay { .. } => 0,
     }
-
-    0
 }
 
 #[inline(always)]
@@ -460,7 +472,15 @@ fn build_ingress_uri(path: &[u8], query: &[u8]) -> Result<Uri, ()> {
     if p_clean == b"/" && query.is_empty() {
         return Ok(Uri::from_static("/"));
     }
-    let cap = p_clean.len() + if query.is_empty() { 0 } else { 1 + query.len() };
+    let cap = if query.is_empty() {
+        p_clean.len()
+    } else {
+        p_clean
+            .len()
+            .checked_add(1)
+            .and_then(|n| n.checked_add(query.len()))
+            .ok_or(())?
+    };
     let mut buf = BytesMut::with_capacity(cap);
     buf.put_slice(p_clean);
     if !query.is_empty() {
@@ -476,44 +496,14 @@ fn build_ingress_uri(path: &[u8], query: &[u8]) -> Result<Uri, ()> {
     Uri::from_parts(parts).map_err(|_| ())
 }
 
-unsafe fn emit_single_header(
-    ctx: *mut libc::c_void,
-    alloc_fn: Option<crate::abi::AuroraAllocFn>,
-    name: &[u8],
-    val: &[u8],
-    dst: &mut [AuroraHeader; AURORA_MAX_HEADERS],
-    count_out: &mut u32,
-) {
-    let (np, nl) = unsafe { alloc_and_copy(ctx, alloc_fn, name) };
-    let (vp, vl) = unsafe { alloc_and_copy(ctx, alloc_fn, val) };
-    if np.is_null() || (!val.is_empty() && vp.is_null()) {
-        return;
-    }
-    dst[0] = AuroraHeader {
-        name: np,
-        value: vp,
-        lowcase_name: np,
-        name_len: nl as u32,
-        value_len: vl as u32,
-        op: AURORA_HEADER_OP_SET,
-        _pad: [0; 3],
-    };
-    *count_out = 1;
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn proof_bug_5_chunked_truncated_32kb_detected() {
-        let chunked_buf_len = AURORA_INGRESS_MAX_BODY_BYTES;
-        assert!(compute_body_truncated(
-            AURORA_INGRESS_IN_BODY_TRUNCATED,
-            chunked_buf_len,
-            0,
-            chunked_buf_len
-        ));
+    fn body_truncation_flags() {
+        let cap = AURORA_INGRESS_MAX_BODY_BYTES;
+        assert!(compute_body_truncated(AURORA_INGRESS_IN_BODY_TRUNCATED, cap, 0, cap));
         assert!(!compute_body_truncated(0, 1024, 1024, 1024));
         assert!(compute_body_truncated(0, 0, 50_000, 0));
     }

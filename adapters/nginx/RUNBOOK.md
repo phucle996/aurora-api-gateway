@@ -58,7 +58,7 @@ server {
 
 | Signal / Log Message | Level | Meaning |
 |---|---|---|
-| `aurora-ffi ABI version mismatch: expected 5, got <N>` | `EMERG` | Header `AURORA_ABI_VERSION` differs from linked `libaurora_ffi.a`. Master or worker refuses to start. |
+| `aurora-ffi ABI version mismatch: expected 6, got <N>` | `EMERG` | Header `AURORA_ABI_VERSION` differs from linked `libaurora_ffi.a`. Master or worker refuses to start. |
 | `aurora_master_init failed` | `EMERG` | Master failed to allocate `MAP_SHARED` metrics/telemetry arenas prior to `fork()`. |
 | `aurora_process_init failed` | `EMERG` | Worker failed to initialize SHM reader or shadow supervisor thread; worker aborts startup. |
 | `generation == 0` / `plan_id == UINT32_MAX` in telemetry | Info | `/dev/shm/aurora_bundle.shm` is empty/unreadable, no route matched, or NGINX rejected the request before `NGX_HTTP_ACCESS_PHASE`. |

@@ -2,7 +2,7 @@
 
 static void fill_egress_common(ngx_http_request_t *r,
                                const ngx_http_gateway_ctx_t *ctx,
-                               uint32_t stage,
+                               uint8_t stage,
                                uint64_t mono_t0,
                                const AuroraHeader *req_hdrs,
                                uint32_t req_hdrs_cnt,
@@ -10,18 +10,23 @@ static void fill_egress_common(ngx_http_request_t *r,
                                uint32_t resp_hdrs_cnt,
                                AuroraEgressInput *ein) {
   ngx_memzero(ein, sizeof(*ein));
-  ein->stage               = stage;
-  ein->plan_id             = ctx->plan_id;
-  ein->generation          = ctx->generation;
-  ein->upstream_status     = (uint32_t)r->headers_out.status;
-  ein->is_websocket        = (r->headers_out.status == NGX_HTTP_SWITCHING_PROTOCOLS) ? 1U : 0U;
-  ein->has_content_encoding =
-      (r->headers_out.content_encoding != NULL && r->headers_out.content_encoding->value.len > 0)
-          ? 1U
-          : 0U;
+  ein->generation      = ctx->generation;
+  ein->plan_id         = ctx->plan_id;
+  ein->upstream_status = (r->headers_out.status <= UINT16_MAX)
+                             ? (uint16_t)r->headers_out.status
+                             : UINT16_MAX;
+  ein->stage           = stage;
+  ein->flags =
+      (uint8_t)(((r->headers_out.status == NGX_HTTP_SWITCHING_PROTOCOLS)
+                     ? AURORA_EGRESS_IN_WEBSOCKET
+                     : 0U)
+                | ((r->headers_out.content_encoding != NULL
+                    && r->headers_out.content_encoding->value.len > 0)
+                       ? AURORA_EGRESS_IN_HAS_CONTENT_ENCODING
+                       : 0U));
   ein->req_headers        = req_hdrs;
-  ein->req_headers_count  = req_hdrs_cnt;
   ein->resp_headers       = resp_hdrs;
+  ein->req_headers_count  = req_hdrs_cnt;
   ein->resp_headers_count = resp_hdrs_cnt;
 
   ngx_str_t host = ngx_http_gateway_extract_host(r);
@@ -32,8 +37,6 @@ static void fill_egress_common(ngx_http_request_t *r,
   ein->path_len         = r->uri.len;
   ein->method           = r->method_name.data;
   ein->method_len       = r->method_name.len;
-  ein->query            = r->args.data;
-  ein->query_len        = r->args.len;
   ein->content_type     = r->headers_out.content_type.data;
   ein->content_type_len = r->headers_out.content_type.len;
   /* QUIRK: Unknown upstream Content-Length (e.g. chunked) crosses FFI as SIZE_MAX, not 0. */
@@ -89,7 +92,6 @@ static AURORA_NOINLINE ngx_int_t run_egress_head_phase(ngx_http_request_t *r,
   if (out.need_body_filter && !r->header_only) {
     aurora_egress_buf_t *eb = ngx_http_gateway_ensure_egress_buf(r, ctx);
     if (AURORA_LIKELY(eb != NULL)) {
-      eb->compression_algo        = out.compression_algo;
       eb->max_compress_body_bytes = out.max_compress_body_bytes
                                         ? out.max_compress_body_bytes
                                         : AURORA_DEFAULT_MAX_COMPRESS_BYTES;
@@ -180,9 +182,8 @@ static AURORA_NOINLINE ngx_int_t finalize_egress_body_phase(ngx_http_request_t *
   AuroraEgressInput ein;
   fill_egress_common(
       r, ctx, AURORA_EGRESS_STAGE_BODY, t0, req_hdrs, req_cnt, resp_hdrs, resp_cnt, &ein);
-  ein.body             = flat;
-  ein.body_len         = eb->buffered_bytes;
-  ein.compression_algo = eb->compression_algo;
+  ein.body     = flat;
+  ein.body_len = eb->buffered_bytes;
 
   /* QUIRK: aurora_phase_egress unconditionally zero-initializes out on entry and on panic. */
   AuroraEgressOutcome out;

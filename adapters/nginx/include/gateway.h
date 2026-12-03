@@ -92,7 +92,6 @@ typedef struct {
   ngx_chain_t *head;
   ngx_chain_t *tail;
   size_t       buffered_bytes;
-  uint32_t     compression_algo;
   uint32_t     max_compress_body_bytes;
 } aurora_egress_buf_t;
 

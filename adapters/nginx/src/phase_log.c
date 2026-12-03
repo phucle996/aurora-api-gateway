@@ -61,13 +61,11 @@ static AURORA_NOINLINE ngx_int_t run_log_phase(ngx_http_request_t *r) {
 
   AuroraLogInput in;
   if (AURORA_LIKELY(ctx != NULL)) {
-    in.generation         = ctx->generation;
     in.plan_id            = ctx->plan_id;
     in.request_id         = ctx->request_id;
     in.ingress_time_nanos = ctx->ingress_time_nanos;
   } else {
     uint64_t unix_now     = (now_ns != 0ULL) ? ngx_http_gateway_mono_to_unix_ns(now_ns) : 0ULL;
-    in.generation         = aurora_policy_generation();
     in.plan_id            = UINT32_MAX;
     in.request_id         = 0ULL;
     in.ingress_time_nanos = (unix_now >= duration_ns) ? (unix_now - duration_ns) : unix_now;

@@ -9,6 +9,10 @@ publish.workspace = true
 [lib]
 crate-type = ["rlib", "cdylib", "staticlib"]
 
+[[bench]]
+name = "ffi_hotpath"
+harness = false
+
 [dependencies]
 aurora-engine = { path = "../engine" }
 aurora-observability = { path = "../observability" }

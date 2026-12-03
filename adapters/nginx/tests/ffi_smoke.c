@@ -9,24 +9,25 @@
 
 _Static_assert(sizeof(AuroraHeader) == 40, "AuroraHeader ABI mismatch");
 _Static_assert(sizeof(AuroraSha256Ctx) == 256, "AuroraSha256Ctx ABI mismatch");
-_Static_assert(sizeof(AuroraIngressInput) == 168, "AuroraIngressInput ABI mismatch");
-_Static_assert(sizeof(AuroraIngressOutcome) == 2696, "AuroraIngressOutcome ABI mismatch");
-_Static_assert(sizeof(AuroraEgressInput) == 216, "AuroraEgressInput ABI mismatch");
-_Static_assert(sizeof(AuroraEgressOutcome) == 2600, "AuroraEgressOutcome ABI mismatch");
-_Static_assert(sizeof(AuroraLogInput) == 136, "AuroraLogInput ABI mismatch");
-_Static_assert(offsetof(AuroraIngressInput, req_body) == 136, "ingress req_body offset mismatch");
-_Static_assert(offsetof(AuroraIngressInput, req_body_sha256) == 152, "ingress req_body_sha256 offset mismatch");
-_Static_assert(offsetof(AuroraIngressInput, now_unix_nanos) == 160, "ingress now_unix_nanos offset mismatch");
+_Static_assert(sizeof(AuroraIngressInput) == 152, "AuroraIngressInput ABI mismatch");
+_Static_assert(sizeof(AuroraIngressOutcome) == 2688, "AuroraIngressOutcome ABI mismatch");
+_Static_assert(sizeof(AuroraEgressInput) == 168, "AuroraEgressInput ABI mismatch");
+_Static_assert(sizeof(AuroraEgressOutcome) == 2592, "AuroraEgressOutcome ABI mismatch");
+_Static_assert(sizeof(AuroraLogInput) == 128, "AuroraLogInput ABI mismatch");
+_Static_assert(offsetof(AuroraIngressInput, req_body) == 120, "ingress req_body offset mismatch");
+_Static_assert(offsetof(AuroraIngressInput, req_body_sha256) == 136, "ingress req_body_sha256 offset mismatch");
+_Static_assert(offsetof(AuroraIngressInput, now_unix_nanos) == 144, "ingress now_unix_nanos offset mismatch");
 _Static_assert(offsetof(AuroraIngressOutcome, request_id) == 56, "request_id offset mismatch");
 _Static_assert(offsetof(AuroraIngressOutcome, ingress_time_nanos) == 64, "ingress_time_nanos offset mismatch");
-_Static_assert(offsetof(AuroraIngressOutcome, headers) == 136, "ingress headers offset mismatch");
-_Static_assert(offsetof(AuroraEgressInput, body) == 168, "egress body offset mismatch");
-_Static_assert(offsetof(AuroraEgressInput, now_unix_nanos) == 208, "egress now_unix_nanos offset mismatch");
-_Static_assert(offsetof(AuroraEgressOutcome, headers) == 24, "egress headers offset mismatch");
-_Static_assert(offsetof(AuroraLogInput, request_id) == 104, "log request_id offset mismatch");
-_Static_assert(offsetof(AuroraLogInput, ingress_time_nanos) == 112, "log ingress_time_nanos offset mismatch");
-_Static_assert(offsetof(AuroraLogInput, upstream_duration_ns) == 120, "log upstream_duration_ns offset mismatch");
-_Static_assert(offsetof(AuroraLogInput, gateway_duration_ns) == 128, "log gateway_duration_ns offset mismatch");
+_Static_assert(offsetof(AuroraIngressOutcome, headers) == 128, "ingress headers offset mismatch");
+_Static_assert(offsetof(AuroraEgressInput, body) == 128, "egress body offset mismatch");
+_Static_assert(offsetof(AuroraEgressInput, now_unix_nanos) == 160, "egress now_unix_nanos offset mismatch");
+_Static_assert(offsetof(AuroraEgressOutcome, headers) == 16, "egress headers offset mismatch");
+_Static_assert(offsetof(AuroraEgressOutcome, out_body) == 2576, "egress out_body offset mismatch");
+_Static_assert(offsetof(AuroraLogInput, request_id) == 96, "log request_id offset mismatch");
+_Static_assert(offsetof(AuroraLogInput, ingress_time_nanos) == 104, "log ingress_time_nanos offset mismatch");
+_Static_assert(offsetof(AuroraLogInput, upstream_duration_ns) == 112, "log upstream_duration_ns offset mismatch");
+_Static_assert(offsetof(AuroraLogInput, gateway_duration_ns) == 120, "log gateway_duration_ns offset mismatch");
 
 static void *smoke_alloc(void *ctx, size_t len) {
   (void)ctx;
@@ -45,7 +46,7 @@ int main(void) {
   aurora_tb_begin_bundle(&tb, 99);
 
   aurora_tb_u64(&tb, 2);
-  aurora_tb_plugin(&tb, "hm0", "header_mutation", "{\"set_headers\":{\"x-smoke\":\"v5\"}}");
+  aurora_tb_plugin(&tb, "hm0", "header_mutation", "{\"set_headers\":{\"x-smoke\":\"v6\"}}");
   aurora_tb_plugin(
       &tb,
       "term1",
@@ -57,7 +58,7 @@ int main(void) {
       &tb,
       "rhm0",
       "response_header_mutation",
-      "{\"remove_headers\":[],\"set_headers\":{\"x-served-by\":\"aurora-v5\"},\"append_headers\":{},\"set_if_missing\":{}}");
+      "{\"remove_headers\":[],\"set_headers\":{\"x-served-by\":\"aurora-v6\"},\"append_headers\":{},\"set_if_missing\":{}}");
   aurora_tb_plugin(
       &tb,
       "comp1",
@@ -80,11 +81,11 @@ int main(void) {
   aurora_policy_sync();
   assert(aurora_policy_generation() == 99);
 
-  /* Phase 1 ALLOW */
-  AuroraIngressInput in;
+  AuroraIngressInput   in;
   AuroraIngressOutcome out;
   memset(&in, 0, sizeof(in));
   in.alloc_fn      = smoke_alloc;
+  in.in_flags      = AURORA_INGRESS_IN_HTTPS;
   in.client_ip     = (const uint8_t *)"127.0.0.1";
   in.client_ip_len = 9;
   in.host          = (const uint8_t *)"demo.local";
@@ -93,7 +94,6 @@ int main(void) {
   in.path_len      = 3;
   in.method        = (const uint8_t *)"GET";
   in.method_len    = 3;
-  in.is_https      = 1;
 
   assert(aurora_phase_ingress(&in, &out) == 0);
   assert(out.action == AURORA_INGRESS_ALLOW);
@@ -101,38 +101,39 @@ int main(void) {
   assert(out.request_id != 0);
   assert(out.ingress_time_nanos != 0);
   assert(out.headers_count >= 2);
-  uint64_t saved_req_id = out.request_id;
+  uint64_t saved_req_id     = out.request_id;
   uint64_t saved_ingress_ns = out.ingress_time_nanos;
-  int saw_req_id_hdr = 0;
+  int      saw_req_id_hdr   = 0;
   for (uint32_t i = 0; i < out.headers_count; i++) {
-    if (out.headers[i].name_len == 12 &&
-        memcmp(out.headers[i].name, "x-request-id", 12) == 0 &&
-        out.headers[i].value_len == 32) {
+    if (out.headers[i].name_len == 12
+        && memcmp(out.headers[i].name, "x-request-id", 12) == 0
+        && out.headers[i].value_len == 32) {
       saw_req_id_hdr = 1;
     }
   }
   assert(saw_req_id_hdr == 1);
 
-  /* Phase 1 RESPOND */
   in.path     = (const uint8_t *)"/deny";
   in.path_len = 5;
   assert(aurora_phase_ingress(&in, &out) == 0);
   assert(out.action == AURORA_INGRESS_RESPOND);
   assert(out.respond_status == 403);
   for (uint32_t i = 0; i < out.headers_count; i++) {
-    assert(!(out.headers[i].name_len == 14 && strncasecmp((const char *)out.headers[i].name, "content-length", 14) == 0));
-    assert(!(out.headers[i].name_len == 12 && strncasecmp((const char *)out.headers[i].name, "content-type", 12) == 0));
+    assert(!(out.headers[i].name_len == 14
+             && strncasecmp((const char *)out.headers[i].name, "content-length", 14) == 0));
+    assert(!(out.headers[i].name_len == 12
+             && strncasecmp((const char *)out.headers[i].name, "content-type", 12) == 0));
   }
 
-  /* Phase 2 Egress HEAD + BODY */
-  AuroraEgressInput  ein;
+  AuroraEgressInput   ein;
   AuroraEgressOutcome eout;
   memset(&ein, 0, sizeof(ein));
-  const char *raw_body = "{\"hello\":\"aurora v5 compressed response body payload repeated repeated aurora v5 compressed response body payload\"}";
-  ein.stage               = AURORA_EGRESS_STAGE_HEAD;
-  ein.plan_id             = 0;
+  const char *raw_body =
+      "{\"hello\":\"aurora v6 compressed response body payload repeated repeated aurora v6 compressed response body payload\"}";
   ein.generation          = 99;
+  ein.plan_id             = 0;
   ein.upstream_status     = 200;
+  ein.stage               = AURORA_EGRESS_STAGE_HEAD;
   ein.host                = (const uint8_t *)"demo.local";
   ein.host_len            = 10;
   ein.path                = (const uint8_t *)"/ok";
@@ -150,18 +151,17 @@ int main(void) {
   assert(eout.action == AURORA_EGRESS_MUTATED);
   assert(eout.need_body_filter == 1);
 
-  ein.stage            = AURORA_EGRESS_STAGE_BODY;
-  ein.body             = (const uint8_t *)raw_body;
-  ein.body_len         = strlen(raw_body);
-  ein.compression_algo = eout.compression_algo;
+  ein.stage    = AURORA_EGRESS_STAGE_BODY;
+  ein.body     = (const uint8_t *)raw_body;
+  ein.body_len = strlen(raw_body);
   assert(aurora_phase_egress(&ein, &eout) == 0);
   assert(eout.action == AURORA_EGRESS_MUTATED);
   assert(eout.out_body != NULL && eout.out_body_len > 0 && eout.out_body_len < strlen(raw_body));
   for (uint32_t i = 0; i < eout.headers_count; i++) {
-    assert(!(eout.headers[i].name_len == 14 && strncasecmp((const char *)eout.headers[i].name, "content-length", 14) == 0));
+    assert(!(eout.headers[i].name_len == 14
+             && strncasecmp((const char *)eout.headers[i].name, "content-length", 14) == 0));
   }
 
-  /* Phase 3 Log */
   aurora_in_flight_enter();
   assert(aurora_in_flight_count() == 1);
   aurora_in_flight_leave();
@@ -169,7 +169,6 @@ int main(void) {
 
   AuroraLogInput lin;
   memset(&lin, 0, sizeof(lin));
-  lin.generation           = 99;
   lin.plan_id              = 0;
   lin.status               = 200;
   lin.flags                = 0;
@@ -192,6 +191,6 @@ int main(void) {
 
   aurora_process_exit();
   unlink("/dev/shm/aurora_bundle.shm");
-  printf("ffi_smoke_v5 PASS\n");
+  printf("ffi_smoke_v6 PASS\n");
   return 0;
 }

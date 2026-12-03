@@ -4,7 +4,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define AURORA_ABI_VERSION 5
+#define AURORA_ABI_VERSION 6
 #define AURORA_MAX_HEADERS 64
 
 #define AURORA_INGRESS_ALLOW 0
@@ -20,10 +20,8 @@
 #define AURORA_EGRESS_PASSTHROUGH 0
 #define AURORA_EGRESS_MUTATED 1
 
-#define AURORA_COMP_NONE 0
-#define AURORA_COMP_ZSTD 1
-#define AURORA_COMP_BR 2
-#define AURORA_COMP_GZIP 3
+#define AURORA_EGRESS_IN_WEBSOCKET (1U << 0)
+#define AURORA_EGRESS_IN_HAS_CONTENT_ENCODING (1U << 1)
 
 #define AURORA_HEADER_OP_SET 0
 #define AURORA_HEADER_OP_ADD 1
@@ -32,6 +30,7 @@
 #define AURORA_INGRESS_FLAG_BODY (1U << 0)
 #define AURORA_INGRESS_FLAG_BODY_SHA256 (1U << 1)
 #define AURORA_INGRESS_IN_BODY_TRUNCATED (1U << 0)
+#define AURORA_INGRESS_IN_HTTPS (1U << 1)
 #define AURORA_INGRESS_MAX_BODY_BYTES (32U * 1024U)
 #define AURORA_LOG_FLAG_GATEWAY_RESPONSE (1U << 0)
 #define AURORA_LOG_FLAG_TLS (1U << 1)
@@ -74,9 +73,6 @@ typedef struct {
   const uint8_t      *query;
   size_t              query_len;
   uint64_t            content_length;
-  uint64_t            header_length;
-  uint32_t            is_https;
-  uint32_t            is_websocket;
   const uint8_t      *req_body;
   size_t              req_body_len;
   const uint8_t      *req_body_sha256;
@@ -87,8 +83,7 @@ typedef struct {
   uint32_t       action;
   uint32_t       respond_kind;
   uint32_t       plan_id;
-  uint16_t       egress_flags;
-  uint16_t       _pad0;
+  uint32_t       headers_count;
   uint64_t       generation;
 
   const uint8_t *target_upstream;
@@ -99,7 +94,9 @@ typedef struct {
   uint64_t       ingress_time_nanos;
 
   uint32_t       respond_status;
-  uint32_t       www_authenticate;
+  uint16_t       egress_flags;
+  uint8_t        www_authenticate;
+  uint8_t        _pad0;
   const uint8_t *content_type;
   size_t         content_type_len;
   const uint8_t *respond_body;
@@ -107,26 +104,20 @@ typedef struct {
   const uint8_t *location;
   size_t         location_len;
 
-  uint32_t       headers_count;
-  uint32_t       _pad1;
   AuroraHeader   headers[AURORA_MAX_HEADERS];
 } AuroraIngressOutcome;
 
 typedef struct {
-  uint32_t            stage;
-  uint32_t            plan_id;
   uint64_t            generation;
-  uint32_t            upstream_status;
-  uint32_t            is_websocket;
-  uint32_t            has_content_encoding;
-  uint32_t            _pad0;
+  uint32_t            plan_id;
+  uint16_t            upstream_status;
+  uint8_t             stage;
+  uint8_t             flags;
 
   const AuroraHeader *req_headers;
-  uint32_t            req_headers_count;
-  uint32_t            _pad1;
   const AuroraHeader *resp_headers;
+  uint32_t            req_headers_count;
   uint32_t            resp_headers_count;
-  uint32_t            _pad2;
 
   const uint8_t      *host;
   size_t              host_len;
@@ -134,8 +125,6 @@ typedef struct {
   size_t              path_len;
   const uint8_t      *method;
   size_t              method_len;
-  const uint8_t      *query;
-  size_t              query_len;
 
   const uint8_t      *content_type;
   size_t              content_type_len;
@@ -145,8 +134,6 @@ typedef struct {
 
   const uint8_t      *body;
   size_t              body_len;
-  uint32_t            compression_algo;
-  uint32_t            _pad3;
   void               *alloc_ctx;
   aurora_alloc_fn     alloc_fn;
   uint64_t            now_unix_nanos;
@@ -154,18 +141,15 @@ typedef struct {
 
 typedef struct {
   uint32_t       action;
-  uint32_t       compression_algo;
   uint32_t       need_body_filter;
   uint32_t       max_compress_body_bytes;
   uint32_t       headers_count;
-  uint32_t       _pad0;
   AuroraHeader   headers[AURORA_MAX_HEADERS];
   uint8_t       *out_body;
   size_t         out_body_len;
 } AuroraEgressOutcome;
 
 typedef struct {
-  uint64_t       generation;
   uint32_t       plan_id;
   uint16_t       status;
   uint16_t       flags;
@@ -189,16 +173,19 @@ typedef struct {
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L && defined(__LP64__)
 _Static_assert(sizeof(AuroraHeader) == 40, "AuroraHeader ABI size mismatch");
 _Static_assert(sizeof(AuroraSha256Ctx) == 256, "AuroraSha256Ctx ABI size mismatch");
-_Static_assert(sizeof(AuroraIngressInput) == 168, "AuroraIngressInput ABI size mismatch");
-_Static_assert(sizeof(AuroraIngressOutcome) == 2696, "AuroraIngressOutcome ABI size mismatch");
-_Static_assert(sizeof(AuroraEgressInput) == 216, "AuroraEgressInput ABI size mismatch");
-_Static_assert(sizeof(AuroraEgressOutcome) == 2600, "AuroraEgressOutcome ABI size mismatch");
-_Static_assert(sizeof(AuroraLogInput) == 136, "AuroraLogInput ABI size mismatch");
-_Static_assert(offsetof(AuroraIngressInput, now_unix_nanos) == 160, "AuroraIngressInput offset mismatch");
-_Static_assert(offsetof(AuroraIngressOutcome, headers) == 136, "AuroraIngressOutcome offset mismatch");
-_Static_assert(offsetof(AuroraEgressInput, now_unix_nanos) == 208, "AuroraEgressInput offset mismatch");
-_Static_assert(offsetof(AuroraEgressOutcome, headers) == 24, "AuroraEgressOutcome offset mismatch");
-_Static_assert(offsetof(AuroraLogInput, gateway_duration_ns) == 128, "AuroraLogInput offset mismatch");
+_Static_assert(sizeof(AuroraIngressInput) == 152, "AuroraIngressInput ABI size mismatch");
+_Static_assert(sizeof(AuroraIngressOutcome) == 2688, "AuroraIngressOutcome ABI size mismatch");
+_Static_assert(sizeof(AuroraEgressInput) == 168, "AuroraEgressInput ABI size mismatch");
+_Static_assert(sizeof(AuroraEgressOutcome) == 2592, "AuroraEgressOutcome ABI size mismatch");
+_Static_assert(sizeof(AuroraLogInput) == 128, "AuroraLogInput ABI size mismatch");
+_Static_assert(offsetof(AuroraIngressInput, req_body) == 120, "AuroraIngressInput req_body offset mismatch");
+_Static_assert(offsetof(AuroraIngressInput, now_unix_nanos) == 144, "AuroraIngressInput offset mismatch");
+_Static_assert(offsetof(AuroraIngressOutcome, headers) == 128, "AuroraIngressOutcome offset mismatch");
+_Static_assert(offsetof(AuroraEgressInput, body) == 128, "AuroraEgressInput body offset mismatch");
+_Static_assert(offsetof(AuroraEgressInput, now_unix_nanos) == 160, "AuroraEgressInput offset mismatch");
+_Static_assert(offsetof(AuroraEgressOutcome, headers) == 16, "AuroraEgressOutcome headers offset mismatch");
+_Static_assert(offsetof(AuroraEgressOutcome, out_body) == 2576, "AuroraEgressOutcome out_body offset mismatch");
+_Static_assert(offsetof(AuroraLogInput, gateway_duration_ns) == 120, "AuroraLogInput offset mismatch");
 #endif
 
 uint32_t aurora_abi_version(void);
