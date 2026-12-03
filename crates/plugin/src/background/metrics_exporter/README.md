@@ -1,53 +1,38 @@
-# Background Metrics Exporter Plugin (`metrics_exporter`)
+# Metrics Exporter (`metrics_exporter`)
 
-## Architecture Overview
+Node-singleton metrics exporter (`BackgroundScope::NodeSingleton`, `task_weight = 40`) serving Prometheus pull scrapes and pushing OTLP / StatsD metrics from `SharedMetricsArena` on `SCHED_IDLE`.
 
 ```text
-  NGINX Frontline Workers (w = 0..W-1, SCHED_OTHER, zero socket I/O)
-    '-- NGX_HTTP_LOG_PHASE --> aurora_phase_log(&AuroraLogInput [ns])
-          '-- MetricsStore (SWMR SharedMetricsArena, single_writer = true, 0 lock)
-                '-- GatewaySlot[w] (8,576 B, 134 CLs):
-                      |-- gateway/upstream_status_mask ([AtomicU64; 8], load-before-store)
-                      |-- gateway/upstream_status_counts (100..=599 + other)
-                      '-- counters[24] (bytes_in/out, compression_bytes_saved + 3x 7-bucket ns histograms) + CL 5 sums/retries/ffi_errors
-
-  NodeSingleton Owner (1 worker selected by Greedy LPT, task_weight = 40, SCHED_IDLE):
-    '-- MetricsExporterPlugin::execute(shutdown) --> JoinSet per TargetSlot:
-          |-- mode == "pull" --> PrometheusExporter (HTTP/1.1 or HTTPS GET /metrics, /healthz)
-          '-- mode == "push" --> attach_etp(etp_id)
-                |-- EtpKind::Otlp   --> OtlpMetricsProvider (HTTP Proto/JSON, gRPC h2c/TLS)
-                '-- EtpKind::Statsd --> StatsdMetricsProvider (DogStatsD / Standard UDP)
+NGINX Frontline (SCHED_OTHER, 0 locks)
+  '-- aurora_phase_log --> GatewaySlot[w] in SharedMetricsArena (status_mask + nanosecond histograms)
+        |
+        v (Greedy LPT picks 1 owning worker)
+Shadow Worker (SCHED_IDLE, JoinSet per target)
+  '-- MetricsExporterPlugin::execute --> Pull (Prometheus HTTP/HTTPS) | Push (OTLP HTTP/gRPC, StatsD UDP)
 ```
 
----
+## 1. Architecture Invariants
 
-## 1. What This Plugin Does
+- **Cross-Worker Aggregation Without IPC**: `reconcile_plugin_tasks_for_worker` assigns `metrics_exporter` to one worker process; every forked NGINX worker inherits the same `SharedMetricsArena` `mmap`, so `MetricsStore::snapshot()` aggregates all workers lock-free without duplicate pull binds or duplicate pushes.
+- **Sparse `O(K)` Status Bitmask Scanning**: `HTTP_STATUS_SLOTS = 501` (`100..=599` + catch-all `other`) per source (`gateway` / `upstream`) backed by an 8-word bitmask so exporters emit only active status codes.
+- **`delta_since` Lost-Tick Conservation**: `OtlpMetricsProvider` (when `temporality = "delta"`) and `StatsdMetricsProvider` advance their previous `Box<MetricsSnapshot>` only after transport succeeds, preserving cumulative deltas across transient outages.
+- **Contiguous Wire Slabs & Pooled Buffers**: Prometheus pre-allocates `max_concurrency` response buffers gated by a pre-handshake `Semaphore`; OTLP/StatsD store status fragments in flat byte slabs (`Box<[u8]>`) operated via static enum dispatch (Linux StatsD batches up to 64 packets via `libc::sendmmsg` with `try_io(Interest::WRITABLE)` `WouldBlock` recovery).
 
-`metrics_exporter` exports Aurora Dataplane v5 L7 gateway metrics from `aurora_observability::MetricsStore` over both local Prometheus pull scraping and outbound OTLP/StatsD push pipelines without blocking request serving:
+## 2. Configuration Contract (`MetricsExporterConfig`)
 
-- **Cross-Process Single-Node Singleton (`BackgroundScope::NodeSingleton`)**: In multi-worker NGINX deployments (`worker_processes > 1`), `reconcile_plugin_tasks_for_worker` assigns `metrics_exporter` (`task_weight = 40`) to a single worker shadow thread via deterministic Greedy LPT bin-packing, preventing `EADDRINUSE` port conflicts on pull listeners and duplicate pushes on remote sinks while still aggregating every worker's `GatewaySlot` via the inherited `MAP_SHARED | MAP_ANON` [`SharedMetricsArena`](../../../observability/src/metrics/shm.rs).
-- **Exact HTTP Status Sparse Scanning**: Tracks exact HTTP codes `100..=599` (plus `other` catch-all slot `500`) partitioned by `ResponseSource` (`gateway` vs `upstream`), using an 8-word bitmask (`TZCNT` / `BLSR`) so wire serializers only emit status codes that actually received traffic.
-- **True Nanosecond 3-Layer Latency Histograms**: Records end-to-end `aurora_request_duration_nanoseconds`, gateway-only `aurora_gateway_duration_nanoseconds` (`100_000..50_000_000 ns` sub-millisecond scale), and `aurora_upstream_duration_nanoseconds` (including exact `_sum` / `sum` / `.sum` accumulators) directly from `clock_gettime(CLOCK_MONOTONIC)` nanoseconds in `aurora_phase_log`.
-- **Pre-Baked Wire Serialization**: Uses pre-baked OpenMetrics headers + pooled buffers (`BufferPool`), OTLP protobuf `PrebakedDpFragment` binary skeletons, SIMD-formatted OTLP JSON timestamps, and MTU-packed StatsD datagrams batched up to `64` packets per `libc::sendmmsg` syscall on Linux.
+Requires a non-empty `targets` array discriminated by `"mode": "pull" | "push"`.
 
----
+### Pull Targets (`mode: "pull"`)
+- `listen`: valid `SocketAddr` | `path`: must start with `/` (`/healthz` is always unauthenticated).
+- `protocol`: `"http"` (requires `tls.mode = "none"`) or `"https"` (requires `tls.mode = "tls"` with `cert_file`+`key_file`, or `"mtls"` + `client_ca_file`).
+- `scrape`: `timeout_ms` `100..=120_000`, `max_concurrency` `1..=1024`, `max_buffer_size_kb` `8..=4096`.
+- `cors`: `enabled` requires non-empty `allow_origins` (`"*"` permitted) | `auth.mode`: `"none"`, `"bearer"` (`token`), or `"basic"` (`username`, `password`).
 
-## 2. Where It Sits in Aurora
-
-- **Phase & Scope**: Background plugin (`BackgroundScope::NodeSingleton`, `task_weight = 40`, `Direction::Background`), executed on the winning worker's companion runtime thread `aurora-shadow-{worker_id}` (`SCHED_IDLE`).
-- **Frontline Recording Path**: Executed inline during `NGX_HTTP_ACCESS_PHASE` (`aurora_in_flight_enter`, `ingress_reject`, `cache_hit`) and `NGX_HTTP_LOG_PHASE` (`aurora_phase_log`), writing wait-free into the worker's own cacheline-aligned `GatewaySlot`.
-- **Supported Protocols**: `SupportedProtocols::empty()` (aggregates all HTTP traffic processed by `ngx_http_gateway_module.so`).
-
----
-
-## 3. Prerequisites
-
-- **Pull Mode (`mode: "pull"`)**: No `etp.json` entry required. Binds `listen` directly inside the owning shadow worker's Tokio runtime (`PrometheusExporter::run_server`).
-- **Push Mode (`mode: "push"`)**: Requires matching entries in `spec.json` `etps[]` whose `kind` is `otlp` (`HttpJson`, `HttpProtobuf`, `Grpc`) or `statsd` (`Standard`, `DogStatsd`). Non-metrics ETP kinds fail fast in [`EtpMetricsAttachment::from_etp_instance`](./providers/mod.rs).
-
----
-
-## 4. Quick Start Configuration
+### Push Targets (`mode: "push"`)
+Requires non-empty `etp_id` pointing to `Otlp` or `Statsd` (`etp_kind`, if set, must match `"otlp"` or `"statsd"`):
+- Shared: `interval_secs` `1..=3600` (defaults: OTLP `15`, StatsD `2`).
+- OTLP: `request_timeout_ms` `100..=60_000` (`5000`), `service_name` non-empty (`"aurora-edge"`), `temporality` `"delta"` | `"cumulative"` (`"delta"`).
+- StatsD: `prefix` (target override -> ETP `prefix` -> `"aurora"`), `dialect` `"dogstatsd"` | `"standard"` (target override -> ETP flavor), `max_packet_size` `256..=65507` (`1432`).
 
 ```json
 {
@@ -65,28 +50,29 @@
         "cors": { "enabled": false, "allow_origins": [], "allow_methods": [], "allow_headers": [] },
         "auth": { "mode": "none", "token": null, "username": null, "password": null }
       },
-      {
-        "mode": "push",
-        "etp_id": "otlp-http-proto",
-        "interval_secs": 15,
-        "request_timeout_ms": 5000,
-        "service_name": "aurora-edge",
-        "temporality": "delta"
-      }
+      { "mode": "push", "etp_id": "otlp-http", "interval_secs": 15, "service_name": "aurora-edge", "temporality": "delta" }
     ]
   }
 }
 ```
 
----
+## 3. Operational Behavior, Triage & Verification
 
-## 5. Documentation Directory
+- **Prometheus HTTP responses**: Saturated `Semaphore` rejects before TLS handshake with `503` (`Retry-After: 1`); non-`GET`/`HEAD`/`OPTIONS` returns `405`; unknown paths return `404`; invalid auth returns `401`; serialized output exceeding `max_buffer_size_kb * 1024` returns `500`.
+- **Push retry & cool-down**: OTLP retries failed ticks with exponential backoff `100..2000 ms` up to 10 attempts, then cools down `30 s` without discarding unacknowledged deltas. StatsD reconnects once on UDP send errors and rolls unpushed deltas into the next interval.
 
-- [RUNBOOK.md](./RUNBOOK.md) — Exact `targets` schema, validation ranges, ETP recipes, exported metric catalog per dialect, backoff rules, and incident triage.
-- [ARCHITECTURE.md](./ARCHITECTURE.md) — Cross-process `SharedMetricsArena`, `GatewaySlot` cache geometry, `NodeSingleton` LPT placement, sparse `status_mask`, `delta_since`, and provider wire templates.
-- [BENCHMARK.md](./BENCHMARK.md) — 2-KVM `tc netem` evaluation against NGINX/HAProxy/APISIX/Kong/Envoy, isolated/chaotic collector ceilings, scrape storm stability, and `x86-64-v3` ASM verification.
-- [providers/prometheus/COMPARE.md](./providers/prometheus/COMPARE.md) — Zero-commentary 3-phase empirical Prometheus comparison dataset (Phase 1 raw baseline, Phase 2 10-route normal prod, Phase 3 500-route cardinality stress & scrape storm) across Aurora, HAProxy, APISIX, Kong, and Envoy.
-- [providers/otlp/json/COMPARE.md](./providers/otlp/json/COMPARE.md) — Source-verified OTLP/HTTP JSON native support audit and 3-phase empirical comparison dataset (Phase 1 raw baseline, Phase 2 10-route `1s` push, Phase 3A 500-route stress, Phase 3B collector stall) for Aurora (`http/json`) vs Aurora (`http` protobuf reference).
-- [providers/otlp/proto/COMPARE.md](./providers/otlp/proto/COMPARE.md) — Native OTLP Protobuf support audit and 3-phase empirical comparison dataset covering OTLP/HTTP Protobuf (`:4318`, Aurora, Kong, Traefik, Envoy, KrakenD) and OTLP/gRPC Protobuf (`:4317`, Aurora, Traefik, Envoy, KrakenD).
-- [providers/statsd/COMPARE.md](./providers/statsd/COMPARE.md) — Native Standard StatsD (`:8126`, Aurora, Kong, Traefik, Envoy) and DogStatsD (`:8125`, Aurora, APISIX, Kong, Traefik, Envoy) 3-phase empirical comparison dataset covering Phase 1 raw baseline, Phase 2 10-route push, Phase 3A 500-route stress, and Phase 3B UDP collector blackhole (`ICMP Port Unreachable`).
-- [TEST.md](./TEST.md) — Executed Cargo tests, live NGINX wire & nanosecond histogram checks, and 4-collector KVM integration ledger.
+| Symptom | Likely Cause | Action |
+| :--- | :--- | :--- |
+| Scrape returns `503` / `500` | Saturated `max_concurrency` or output > `max_buffer_size_kb` | Raise `max_concurrency` (`<= 1024`) or set `max_buffer_size_kb >= 128` under high status cardinality. |
+| Pull bind `Address already in use` | Port already bound or NGINX missing `aurora_master_init` | Verify active `ngx_http_gateway_module.so` initialized `SharedMetricsArena` and check `ss -tulpn`. |
+| Config error on `http` + `tls` | `protocol: "http"` paired with `tls.mode: "tls"\|"mtls"` | Switch `protocol` to `"https"` or set `tls.mode: "none"`. |
+
+```bash
+cargo test -p aurora-plugin --lib metrics_exporter
+```
+
+## 4. Metric Catalog, Benchmarks & Comparisons
+
+- [METRICS.md](./METRICS.md) — Exact wire names, units, nanosecond histogram bounds, and StatsD dialects.
+- [BENCHMARK.md](./BENCHMARK.md) — 2-KVM collector ceilings, scrape storm stability, and `x86-64-v3` ASM audit.
+- [Prometheus COMPARE.md](./providers/prometheus/COMPARE.md) | [OTLP-JSON COMPARE.md](./providers/otlp/json/COMPARE.md) | [OTLP-Proto COMPARE.md](./providers/otlp/proto/COMPARE.md) | [StatsD COMPARE.md](./providers/statsd/COMPARE.md)

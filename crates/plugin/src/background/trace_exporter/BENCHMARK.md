@@ -139,7 +139,7 @@ Measured **Aurora `trace_exporter` (`OTLP HTTP/Proto`, `flush_interval_ms: 50`, 
 
 ## 4. Verified Release Assembly (`x86-64-v3`) & Symbol Audit
 
-Emitted from `RUSTFLAGS="-C target-cpu=x86-64-v3" cargo rustc -p aurora-plugin --release --lib -- --emit=asm` (`target/release/deps/aurora_plugin-88301338369b0442.s`) and audited via [`audit_asm.py`](../../../../.agent/skills/aurora-benchmark/scripts/audit_asm.py):
+Emitted from `RUSTFLAGS="-C target-cpu=x86-64-v3" cargo rustc -p aurora-plugin --release --lib -- --emit=asm` (`target/release/deps/aurora_plugin-88301338369b0442.s`) and audited via [`audit_asm.py`](../../../../../.agent/skills/benchmark/scripts/audit_asm.py):
 
 | Audited Formatting Symbol | Total Insns | `__rust_alloc` / `core::fmt` | Cold Growth / ArcSwap Matches (`audit_asm.py`) | Indirect Jumps (`jmpq *%reg`) | Direct Syscalls | Unaligned Vector Stores |
 | :--- | :---: | :---: | :--- | :---: | :---: | :---: |

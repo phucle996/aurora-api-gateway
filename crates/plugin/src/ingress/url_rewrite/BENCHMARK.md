@@ -132,7 +132,7 @@ When all 4 removed keys appear inside a 32-parameter, `2 KiB` query (`remove_ac.
 Build and audit command:
 ```bash
 RUSTFLAGS="-C target-cpu=x86-64-v3" cargo rustc -p aurora-plugin --lib --release -- --emit=asm
-python3 .agent/skills/aurora-benchmark/scripts/audit_asm.py \
+python3 .agent/skills/benchmark/scripts/audit_asm.py \
   target/release/deps/aurora_plugin-435d52d5c98ba3f1.s \
   --symbol "UrlRewritePluginNtB8_17PreUpstreamPlugin19on_upstream_request" --markdown
 ```

@@ -95,7 +95,7 @@ Explaining why Aurora (`41,712 req/s`), Nginx (`41,570 req/s`), and HAProxy (`41
 Generated using:
 ```bash
 RUSTFLAGS="-C target-cpu=x86-64-v3" cargo rustc -p aurora-plugin --lib --release -- --emit=asm
-python3 .agent/skills/aurora-benchmark/scripts/audit_asm.py target/release/deps/aurora_plugin-*.s \
+python3 .agent/skills/benchmark/scripts/audit_asm.py target/release/deps/aurora_plugin-*.s \
   --symbol "RequestTerminationPlugin.*on_upstream_request" --markdown
 ```
 

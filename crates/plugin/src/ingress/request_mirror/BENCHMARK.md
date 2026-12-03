@@ -136,7 +136,7 @@ Let $C = 128$ concurrent clients (`RM 03a`), primary RTT $T_p \approx 8.03\text{
 
 ## 4. Verified `x86-64-v3` Release Assembly & Emit Listing
 
-Audited via `RUSTFLAGS="-C target-cpu=x86-64-v3" cargo rustc -p aurora-plugin --lib --release -- --emit=asm` (`target/release/deps/aurora_plugin-435d52d5c98ba3f1.s`) + [`audit_asm.py`](file:///home/phucle/.gemini/antigravity/worktrees/aurora-gateway/background_plugin_development/.agent/skills/aurora-benchmark/scripts/audit_asm.py):
+Audited via `RUSTFLAGS="-C target-cpu=x86-64-v3" cargo rustc -p aurora-plugin --lib --release -- --emit=asm` (`target/release/deps/aurora_plugin-435d52d5c98ba3f1.s`) + [`audit_asm.py`](../../../../../.agent/skills/benchmark/scripts/audit_asm.py):
 
 | Micro-Architectural Criterion | Observed Result in `.s` | Explanation |
 | :--- | :---: | :--- |

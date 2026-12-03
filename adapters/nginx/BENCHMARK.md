@@ -13,7 +13,7 @@ This report pairs **Tier-1 C/FFI microbenchmarks**, **Tier-2 single-host pinned-
   - Physical Core 1 (`cpu1`): Vanilla NGINX upstream static responder (`worker_cpu_affinity 000000000010`)
   - Physical Cores 2–5 (`taskset -c 2-5`): `oha` HTTP/1.1 keep-alive load generator
 - **Kernel PMU Limitation**: Host `/proc/sys/kernel/perf_event_paranoid` is `4` (unprivileged PMU access disabled), so hardware `perf stat` / `perf record` PMU counters are omitted here; per-op cycles and wall time are measured directly via `__rdtsc()` + `CLOCK_MONOTONIC_RAW`, heap churn via `mallinfo2()`, and worker RAM via `/proc/<pid>/status` (`VmRSS`).
-- **Multi-Node Dual-VM KVM Suite**: Not executed on this single workstation; pattern and snapshot runner live at [references/KVM_DUAL_VM_PATTERN.md](../../.agent/skills/aurora-benchmark/references/KVM_DUAL_VM_PATTERN.md) and [scripts/run_kvm_ab.py](../../.agent/skills/aurora-benchmark/scripts/run_kvm_ab.py).
+- **Multi-Node Dual-VM KVM Suite**: Not executed on this single workstation; pattern and snapshot runner live at [references/KVM_DUAL_VM_PATTERN.md](../../.agent/skills/benchmark/references/KVM_DUAL_VM_PATTERN.md) and [scripts/run_kvm_ab.py](../../.agent/skills/benchmark/scripts/run_kvm_ab.py).
 
 ---
 

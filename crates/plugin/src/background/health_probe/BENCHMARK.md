@@ -198,7 +198,7 @@ Measures frontline `:8080 -> :8081` proxy performance (`wrk -t4 -c256 -d10s` ove
 Build & audit command:
 ```bash
 RUSTFLAGS="-C target-cpu=x86-64-v3" cargo rustc -p aurora-plugin --lib --release -- --emit=asm
-python3 .agent/skills/aurora-benchmark/scripts/audit_asm.py \
+python3 .agent/skills/benchmark/scripts/audit_asm.py \
   target/release/deps/aurora_plugin-435d52d5c98ba3f1.s \
   --symbol "HealthProbePlugin.*evaluate_request" --markdown
 ```

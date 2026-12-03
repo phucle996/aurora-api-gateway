@@ -183,7 +183,7 @@ Measured via `/proc/self/status` (`VmRSS` / `VmHWM`) in `--release`:
 ### 5.1 `perf record -F 997` Distribution on `AM 02` (`3-Level`, `15K` samples, `32.14B` cycles)
 ```bash
 perf record -F 997 -p $(pidof aurora-gateway) -g -- sleep 8
-python3 .agent/skills/aurora-benchmark/scripts/analyze_perf.py /tmp/velda_perf_full.txt --markdown
+python3 .agent/skills/benchmark/scripts/analyze_perf.py /tmp/velda_perf_full.txt --markdown
 ```
 
 | Execution Layer | Share | Symbol Breakdown |
@@ -197,7 +197,7 @@ python3 .agent/skills/aurora-benchmark/scripts/analyze_perf.py /tmp/velda_perf_f
 ### 5.2 Release Machine-Code Audit (`audit_asm.py`, `x86-64-v3`)
 ```bash
 RUSTFLAGS="-C target-cpu=x86-64-v3" cargo rustc -p aurora-plugin --release --lib -- --emit=asm
-python3 .agent/skills/aurora-benchmark/scripts/audit_asm.py --symbol "ApiMeteringPlugin.*on_upstream_request" target/release/deps/aurora_plugin-*.s
+python3 .agent/skills/benchmark/scripts/audit_asm.py --symbol "ApiMeteringPlugin.*on_upstream_request" target/release/deps/aurora_plugin-*.s
 ```
 
 | Symbol | Instructions | Heap Escapes (`alloc::*`) | Stack Spills | Unaligned Vectors | Indirect Jumps | `ud2` Traps |

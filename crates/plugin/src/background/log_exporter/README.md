@@ -1,86 +1,80 @@
-# Background Access Log Exporter Plugin (`log_exporter`)
+# Access Log Exporter (`log_exporter`)
 
-## Architecture Overview
+Asynchronous multi-sink access log exporter consuming `TelemetryStore` batches on shadow worker threads (`SCHED_IDLE`, `BackgroundScope::NodeSingleton`, `task_weight = 80`) without blocking frontline workers.
 
 ```text
-  Frontline Traffic Workers (aurora-worker-{0..N-1}, SCHED_OTHER, Zero IO / Zero Locks)
-    └─► Request Completion ─► StatusSampling (3-ALU Weyl Gate: add/shr/cmp)
-          │
-          └─► keep == true ─► TelemetryRecord (256B, 4 Cache Lines, 0 heap ptrs)
-                │               └─ non-temporal store (_mm256_stream) -> SpscTelemetryRing (2MB HugePage/core)
-                ▼
-  TelemetryBatchPool -> SubPool[0..N-1] (64 × 512-Record Slots/Core, 64B Bitmap & BatchSummary)
-                │
-                ▼ wait-free fan-out (leases = K subscribers, wake at flush_interval_ms or >= 32 batches)
-  Shadow Logistics Worker (aurora-shadow-{i}, SCHED_IDLE, pbww = 80):
-  ┌────────────────────────────────────────────────────────────────────────────────────────┐
-  │ LogExporterPlugin::run(shutdown) ──► JoinSet per LogTargetConfig:                      │
-  │   ├─► mode == "local" ─► StdLogSink (stdout | stderr | persistent File, text|json|clf) │
-  │   └─► mode == "etp"   ─► attach_etp(etp_id) ─► static EtpBackend dispatch:             │
-  │         ├─ ClickHouse    (HTTP RowBinary / JSONEachRow + auto DDL ensure_table)        │
-  │         ├─ Elasticsearch (HTTP _bulk NDJSON + gzip/none, Create Data Streams / Index)  │
-  │         ├─ Loki          (HTTP JSON / gRPC Snappy Protobuf)                            │
-  │         ├─ S3            (AWS SigV4 PUT .jsonl[.zst|.gz], daily kSigning cache)        │
-  │         ├─ Kafka         (Native RecordBatch v2 Binary TCP + Zstd/Gzip + CRC32C)       │
-  │         └─ Otlp          (OTLP Logs HTTP/Protobuf, HTTP/JSON, gRPC h2c/TLS)            │
-  └────────────────────────────────────────────────────────────────────────────────────────┘
+Frontline Workers (SCHED_OTHER, 0 locks / 0 socket IO)
+  '-- StatusSampling --> SpscTelemetryRing --> SubPool (512-rec slots)
+        |
+        v (flush_interval_ms or batch threshold)
+Shadow Worker (SCHED_IDLE, JoinSet per target)
+  '-- LogExporterPlugin::execute --> Local (stdout|stderr|file) | ETP (ClickHouse, ES, Loki, S3, Kafka, OTLP)
 ```
 
-## 1. What This Plugin Does
+## 1. Configuration Contract (`LogExporterConfig`)
 
-`log_exporter` replaces legacy per-sink access log shippers with one unified multi-target exporter built on top of `aurora-observability::TelemetryStore` and `aurora-etp`:
-- **Hybrid `local` + `etp` Multi-Sink Fan-Out (`targets`)**: A single `"log_exporter"` entry can simultaneously stream formatted logs to local files (`stdout`/`stderr`/`/abs/path`) and fan out in parallel across **6 remote storage/collector backends** (`ClickHouse`, `Elasticsearch`, `Grafana Loki`, `S3`, `Apache Kafka`, `OTLP Logs`) over isolated `JoinSet` tasks with zero redundant Frontline allocations.
-- **Direct Wire Pointer Stamping & Hardware Streaming**: Binary/text formatters (`ClickHouse RowBinary`, `ES _bulk`, `Loki`, `Kafka RecordBatch v2`, `S3 NDJSON`) reserve capacity up front, prefetch upcoming `256 B` `TelemetryRecord` structs into L2 via `_MM_HINT_T1`, and write packed primitives directly with zero `core::fmt` calls on the steady-state loop.
-- **Isolated Failure Domains per Target**: Each target owns its own subscriber queue (`drain_batches(max_drain_batches)`), exponential backoff (`100ms..2000ms`), and `30s` cool-down RAM guard. An outage in one backend (e.g., ClickHouse stopped) never blocks sibling sinks (`Elasticsearch`, `Kafka`, `Loki`, `S3`, `OTLP`, `Local`) or Frontline proxy latency.
+Requires a non-empty `targets` array discriminated by `"mode": "local" | "etp"`.
 
-## 2. Where It Sits in Aurora Edge
+### Local Targets (`mode: "local"`)
+- `target`: `"stdout"`, `"stderr"`, or an `/abs/path` file opened append-only once in `prepare()`.
+- `format`: `"text"`, `"json"`, or `"clf"`.
+- `flush_interval_ms`: `50..=60_000` | `max_batch_size`: `1..=10_000`.
 
-- **Pipeline Stage**: `background` (`BackgroundPlugin`, scheduled onto `aurora-shadow-{i}` under `SCHED_IDLE` via static LPT bin-packing with `pbww = 80`).
-- **Worker Placement**:
-  - Sampling (`StatusSampling`) and ring appends execute strictly lock-free on **Frontline Traffic Workers**.
-  - Formatting, optional compression (`zstd` / `gzip`), AWS SigV4 signing, and HTTP/gRPC/TCP network transmission run strictly asynchronously inside **Shadow Logistics Workers**.
-- **Supported Protocols**: `SupportedProtocols::empty()` (aggregates unified `TelemetryRecord` events across all L7 ingress pipelines).
+### ETP Targets (`mode: "etp"`)
+Requires non-empty `etp_id` (validated against `EtpKind` at `attach_etp()`). Optional `etp_kind` checks expected backend kind.
 
-## 3. Requirements & Prerequisites
-
-- **Local Stream Mode (`mode: "local"`)**: Zero `aurora-etp` dependencies. Writes to `"stdout"`, `"stderr"`, or a writable filesystem path.
-- **External ETP Mode (`mode: "etp"`)**: Each entry requires a non-empty `etp_id` pointing to a `clickhouse`, `elasticsearch`, `loki`, `s3`, `kafka`, or `otlp` pool defined in `etp.json`. Non-log ETPs are rejected during `attach_etp()`.
-
-## 4. Quick Start Configuration
+| Parameter | Backends | Default | Allowed / Bounds |
+| :--- | :--- | :---: | :--- |
+| `flush_interval_ms` | All `etp` | `1000` *(S3: `10_000`)* | CH/Loki/Kafka/OTLP: `100..=60_000`; ES: `10..=60_000`; S3: `100..=600_000` |
+| `request_timeout_ms` | All `etp` | `5000` *(S3: `10_000`)* | CH/Kafka/Loki/OTLP: `100..=60_000`; ES/S3: `100..=120_000` |
+| `max_batch_size` | CH, Loki, Kafka, OTLP | CH/Kafka: `8000`; Loki/OTLP: `1000` | CH/Kafka: `1..=50_000`; Loki/OTLP: `1..=10_000` |
+| `max_drain_batches` | ES, S3 | ES: `64`; S3: `256` | `1..=4096` |
+| `database` | ClickHouse | ETP `database` | ASCII alphanumeric or `_`; writes to `aurora_access_logs` |
+| `format` | ClickHouse, Kafka | CH: `"row_binary"`; Kafka: `"json"` | CH: `"row_binary"` \| `"json"`; Kafka: `"json"` \| `"text"` \| `"binary"` |
+| `compression` | ES, Kafka, S3 | ES: `"gzip"`; Kafka/S3: `"zstd"` | ES: `"gzip"` \| `"none"`; Kafka/S3: `"zstd"` \| `"gzip"` \| `"none"` |
+| `index` / `op_type` / `pipeline` | Elasticsearch | ETP `index` or `"velda-logs"` / `"create"` | `op_type`: `"create"` \| `"index"` (`"create"` required for Data Streams) |
+| `service_name` / `labels` | Loki, OTLP *(svc)* | `"aurora-edge"` / `{}` | Non-empty `service_name`; Prometheus `[a-zA-Z_][a-zA-Z0-9_]*` label keys |
+| `prefix` | S3 | `"velda-logs"` | Object prefix (`..` rejected) |
+| `topic` / `acks` / `partitioner` / `metadata_refresh_ms` | Kafka | `acks="leader"`, `partitioner="round_robin"`, `300_000` | Topic `<=249` `[A-Za-z0-9._-]`; `acks`: `none\|0\|leader\|1\|all\|-1`; `partitioner`: `round_robin\|route_id\|peer_ip`; refresh `1_000..=3_600_000` |
 
 ```json
 {
   "id": "log_exporter",
   "config": {
     "targets": [
-      {
-        "mode": "local",
-        "target": "/var/log/velda/access.log",
-        "format": "json",
-        "flush_interval_ms": 100,
-        "max_batch_size": 2000
-      },
-      {
-        "mode": "etp",
-        "etp_id": "ch-main",
-        "format": "row_binary",
-        "flush_interval_ms": 200,
-        "max_batch_size": 8000
-      }
+      { "mode": "local", "target": "/var/log/aurora/access.log", "format": "json", "flush_interval_ms": 100, "max_batch_size": 2000 },
+      { "mode": "etp", "etp_id": "ch-main", "format": "row_binary", "flush_interval_ms": 200, "max_batch_size": 8000 }
     ]
   }
 }
 ```
 
-## 5. Documentation Directory
+## 2. Design Invariants & Failure Semantics
 
-- [providers/stdout/COMPARE.md](./providers/stdout/COMPARE.md) — Empirical 2-KVM `tc netem` local stream/file (`providers/stdout`) comparison against Vanilla NGINX, APISIX 3.21.0, Kong 3.16.0.4, Envoy 1.40.2, and Traefik 3.8.0 (including `ENOSPC` disk-full resilience).
-- [providers/otlp/json/COMPARE.md](./providers/otlp/json/COMPARE.md) — OTLP/HTTP JSON (`:4318`) candidate support audit + empirical 2-KVM `tc netem` benchmark (`http/json` vs `http/protobuf` reference and collector blackhole resilience).
-- [providers/otlp/proto/COMPARE.md](./providers/otlp/proto/COMPARE.md) — Empirical 2-KVM `tc netem` comparison for OTLP/HTTP Protobuf (`:4318` vs Kong 3.16.0.4, Traefik 3.8.0) and OTLP/gRPC Protobuf (`:4317` vs Envoy 1.40.2, Traefik 3.8.0).
-- [providers/loki/json/COMPARE.md](./providers/loki/json/COMPARE.md) — Grafana Loki `3.3.2` HTTP JSON (`:3100/loki/api/v1/push`) candidate support audit and empirical 2-KVM `tc netem` comparison against Apache APISIX `3.21.0` (`loki-logger`).
-- [providers/loki/proto/COMPARE.md](./providers/loki/proto/COMPARE.md) — Grafana Loki `3.3.2` gRPC Protobuf (`/logproto.Pusher/Push`, `:9096`) candidate support audit and empirical 2-KVM `tc netem` benchmark (`grpc` vs `http` JSON reference).
-- [providers/clickhouse/COMPARE.md](./providers/clickhouse/COMPARE.md) — ClickHouse `24.8` HTTP (`:8123`) candidate support audit and empirical 2-KVM `tc netem` comparison (`RowBinary` vs `JSONEachRow` vs Apache APISIX `3.21.0` `clickhouse-logger`).
-- [RUNBOOK.md](./RUNBOOK.md) — Complete `LocalLogTargetConfig` / `EtpLogTargetConfig` schema, `etp.json` recipes across all 6 backends, backoff/cooldown guards, and triage playbook.
-- [ARCHITECTURE.md](./ARCHITECTURE.md) — `TelemetryRecord` 256B layout, `SpscTelemetryRing` + `TelemetryBatchPool`, ClickHouse `RowBinary` pointer stamping, Kafka RecordBatch v2, SigV4 daily key caching, and `JoinSet` isolation.
-- [BENCHMARK.md](./BENCHMARK.md) — 2-KVM `tc netem` 5-tier comparison against Nginx, APISIX, Kong, and Envoy pushing to **6 real containerized backends** (`ClickHouse 24.8`, `Elasticsearch 8.17`, `Loki 3.3.2`, `Redpanda`, `SeaweedFS S3`, `OTel Collector v0.166.0`), isolated 10% sampling verification, partial-outage isolation, and `x86-64-v3` release ASM audit.
-- [TEST.md](./TEST.md) — Executed 29+ unit test suites (`aurora-plugin` + `aurora-observability`) and end-to-end storage backend verification report.
+- **Full-Record Wire Encoding**: Unlike trace export (Cache Line 0 only), log formatters read all 4 cache lines (`256 B` `TelemetryRecord`) with L2 prefetching and direct buffer serialization.
+- **Shared Transport Primitives (`background::wire`)**: HTTP/1.1 (`ClickHouse`, `Elasticsearch`, `Loki HTTP`, `S3`, `OTLP HTTP`) and HTTP/2 gRPC (`Loki gRPC`, `OTLP gRPC`) share CRLF header validation, keep-alive response draining (`httparse`), reconnect-once retry, and explicit H2 flow-control window release; gRPC payloads reuse per-provider `BytesMut` framing buffers.
+- **Backend Specifics**:
+  - `ClickHouse`: Ensures `aurora_access_logs` once via on-demand DDL inside `prepare()` without retaining permanent request buffers.
+  - `Elasticsearch`: JSON-escapes `_index` at startup and scans streamed response bodies for `"errors":true` without building a response DOM.
+  - `S3`: Percent-encodes canonical URI identically in `CanonicalRequest` and wire `PUT`, caches daily SigV4 signing keys, and reuses `zstd::bulk::Compressor` + compression buffer.
+  - `Kafka`: Frames RecordBatch v2 with CRC32C and routes per broker partition leader with metadata refresh.
+- **Target Isolation & Cool-Down**: Multi-target configs fan out over independent `JoinSet` tasks with private subscriber queues. Consecutive failures trigger up to 10 attempts (`OTLP` uses exponential backoff `100..2000 ms`), then enter a `30 s` cool-down that drains and drops queued batches to cap pool RAM without stalling sibling targets.
+
+## 3. Triage & Verification
+
+| Symptom | Likely Cause | Action |
+| :--- | :--- | :--- |
+| `has no attached ETP for etp_id '...'` | Missing ETP in `etp.json` or wrong `EtpKind` | Verify `etp_id` and `kind` match (`clickhouse\|elasticsearch\|loki\|s3\|kafka\|otlp`). |
+| ClickHouse HTTP 500 schema error | Existing `{db}.aurora_access_logs` column mismatch | Inspect `DESCRIBE TABLE {db}.aurora_access_logs` or drop stale table before startup DDL. |
+| S3 `403` / signature mismatch | Missing `force_path_style: true` on IP/MinIO/SeaweedFS | Set `force_path_style: true` in S3 ETP settings. |
+| Loki HTTP 429 drops | Collector `ingestion_rate_mb` exceeded | Raise Loki ingestion limits or enable frontline Weyl sampling. |
+| Elasticsearch `_bulk` item errors | Using `"create"` on non-datastream existing index | Switch `op_type` to `"index"` (keep `"create"` for Data Streams). |
+
+```bash
+cargo test -p aurora-plugin --lib log_exporter
+```
+
+## 4. Benchmarks & Comparisons
+
+- [BENCHMARK.md](./BENCHMARK.md) — 2-KVM multi-sink suite and `x86-64-v3` ASM audit.
+- [ClickHouse COMPARE.md](./providers/clickhouse/COMPARE.md) | [OTLP-JSON COMPARE.md](./providers/otlp/json/COMPARE.md) | [OTLP-Proto COMPARE.md](./providers/otlp/proto/COMPARE.md) | [Loki-JSON COMPARE.md](./providers/loki/json/COMPARE.md) | [Loki-Proto COMPARE.md](./providers/loki/proto/COMPARE.md) | [Stdout COMPARE.md](./providers/stdout/COMPARE.md)

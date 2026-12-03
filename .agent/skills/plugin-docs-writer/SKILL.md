@@ -1,45 +1,64 @@
 ---
 name: plugin-docs-writer
 description: >-
-  First-principles, reasoning-driven documentation writer for Aurora API Gateway
-  components and plugins (README.md, RUNBOOK.md, ARCHITECTURE.md, BENCHMARK.md, TEST.md).
-  Use when authoring, refactoring, or auditing docs across ingress, egress, background,
-  FFI/engine crates, or the NGINX C adapter. Adapts depth dynamically based on actual
-  execution paths, memory layout, hardware mechanics, and verified tests.
+  Lean, first-principles documentation writer for Aurora API Gateway components
+  and plugins. Defaults to a concise README.md and splits extra markdown files
+  only when context genuinely requires them, choosing natural filenames over a
+  fixed taxonomy. Forbids TEST.md ledgers and doc rot.
 ---
 
 # Aurora Documentation Writer (`plugin-docs-writer`)
 
-This skill guides authoring cohesive, factual, first-principles documentation for **Aurora API Gateway** modules (`crates/plugin/src/<phase>/<plugin_id>/`, `crates/ffi/`, `crates/engine/`, `crates/observability/`, `adapters/nginx/`).
+Write factual, anti-rot documentation for **Aurora API Gateway** modules (`crates/plugin/`, `crates/ffi/`, `crates/engine/`, `crates/observability/`, `crates/etp/`, `adapters/nginx/`).
 
-**Core Rule: Read actual source files before writing any doc.** Never invent enum variants, config fields, file paths, or benchmark numbers.
-
----
-
-## 1. 5-File Documentation Taxonomy
-
-1. **`README.md`** — Concise overview: scannable ASCII flow diagram, what it does, where it sits (NGINX hook / FFI / worker phase), prerequisites, quick start/build snippet, links to the remaining 4 docs.
-2. **`RUNBOOK.md`** — Operations & config: exact directives/schema fields, canonical config recipes, observable logs/metrics/signals, incident triage playbook.
-3. **`ARCHITECTURE.md`** — Deep internals: C↔Rust ABI / cacheline / struct layouts, mathematical proofs of bounds & invariants, anti-smuggling / fail-open mechanics, and proven hazard/trap analyses.
-4. **`BENCHMARK.md`** — Performance & ASM verification (use `.agent/skills/aurora-benchmark/SKILL.md`): real C/Rust microbenchmark metrics or pinned-core delta tests, verified `.s` / `.o` ASM audit via `audit_asm.py`, pending multi-node specs marked `*[TBD]*`.
-5. **`TEST.md`** — Verification ledger: exact commands (`cargo test`, `cargo clippy`, `bash scripts/test-nginx-live.sh`, `ffi_smoke`) actually executed and observed passing after the final edit.
-6. **`COMPARE.md` (component or provider-scoped)**: Neutral cross-gateway empirical comparison generated deterministically from isolated Linux-native KVM JSON using transposed metric-row tables, primary-dataplane vs domain-workload separation, Phase 1 baseline `(±%)` deltas, and explicit measurement-variance notes with zero commentary; tailor Phase 2/3 workloads and domain metrics dynamically per component/provider (follow `aurora-benchmark` [COMPARE_BENCHMARK_STANDARD.md](../aurora-benchmark/references/COMPARE_BENCHMARK_STANDARD.md)).
+**Core Rule: Read actual source files before writing any doc.** Never invent enum variants, config fields, file paths, symbol names, or measurements.
 
 ---
 
-## 2. First-Principles Code Audit Checklist
+## 1. Context-Driven Files & Filenames (No Fixed Taxonomy)
 
-Before drafting documentation, inspect the module source and verify:
+Do **not** stamp out a fixed 5-file tree per module. Match file count and filenames to actual complexity:
 
-### 2.1 Execution Context & Phase
-- **Phase 1 (`ingress`)**: Runs inline on NGINX worker (`NGX_HTTP_ACCESS_PHASE` -> `aurora_phase_ingress`). Outcomes map via `aurora_engine::Action`: `Action::Continue`, `Action::Respond(L7Response)`, `Action::Status(InternalStatus)`. Track stack footprint, `r->pool` zero-free return ownership, and `CompiledRoutePlan` fast paths (`ingress_len == 0`).
-- **Phase 2 (`egress`)**: Runs inline in NGINX output filters (`header_filter` `STAGE_HEAD`, optional `body_filter` `STAGE_BODY`). Document delayed headers, `max_compress_body_bytes` (default `2 MiB`) fail-open streaming, and `egress_len == 0` zero-alloc pass-through.
-- **Phase 3 (`log` / Telemetry)**: Runs unconditionally in `NGX_HTTP_LOG_PHASE` (`aurora_phase_log`), propagating `request_id` + `ingress_time_nanos` into `GlobalMetrics` and `TelemetryStore` SPSC rings.
-- **Background (`background`)**: Runs on per-worker companion thread `aurora-shadow-{worker_id}` (`SCHED_IDLE`), flushing telemetry lanes and running exporters/probes asynchronously without stealing frontline worker CPU.
+- **Default: a single concise `README.md`** covering:
+  - What the module owns and where it runs (NGINX phase / FFI / worker thread).
+  - Public config/API contract and failure/operational semantics.
+  - Non-obvious integration or live test commands (2–3 lines if needed).
+- **Split extra `.md` files only when a topic would otherwise bloat `README.md` or has an independent audience**, naming files after their actual topic in context—for example:
+  - `ARCHITECTURE.md` / `MEMORY_LAYOUT.md` / `WIRE_FORMAT.md` — deep C↔Rust ABI, SHM/lock-free invariants, cacheline geometry, or protocol framing.
+  - `RUNBOOK.md` — heavy operational components (`adapters/nginx`, control plane, multi-sink clusters) needing detailed recipes and triage.
+  - `BENCHMARK.md` — recorded local microbenchmark, `perf`, or `.s`/`.o` ASM audits (never empty or `*[TBD]*` scaffolds).
+  - `COMPARE.md` — empirical cross-gateway comparison data per [COMPARE_BENCHMARK_STANDARD.md](../benchmark/references/COMPARE_BENCHMARK_STANDARD.md).
+- **Forbidden**:
+  - `TEST.md` ledgers listing unit-test counts or test function names (`cargo test` is the single source of truth).
+  - Empty or `*[TBD]*` placeholder files created in advance of real data.
+
+---
+
+## 2. Anti-Rot & Signal-Only Content
+
+Focus on durable boundaries rather than implementation trivia that breaks on the next refactor:
+
+- **Document**: public contracts, dataflow, ownership/lifetimes, concurrency & memory invariants, security/fail-open bounds, failure behavior, and *why* a design trade-off exists.
+- **Omit**: private helper names, internal buffer capacities, line-by-line code narration, and speculative future promises ("will support later", "guaranteed zero latency").
+- **Zero duplication**: Never repeat the same architecture overview or ASCII diagram across sibling `.md` files; explain once and link relative paths.
+
+---
+
+## 3. Aurora Execution-Context Reference
+
+Verify which phase(s) the module touches and reflect exact invariants:
+
+- **Phase 1 (`ingress`)**: Runs inline on NGINX worker (`NGX_HTTP_ACCESS_PHASE` -> `aurora_phase_ingress`). Outcomes map via `aurora_engine::Action` (`Continue`, `Respond(L7Response)`, `Status(InternalStatus)`). Track stack footprint, `r->pool` zero-free ownership, and `ingress_len == 0` bypass.
+- **Phase 2 (`egress`)**: Runs inline in NGINX output filters (`header_filter` `STAGE_HEAD`, optional `body_filter` `STAGE_BODY`). Note delayed headers, `max_compress_body_bytes` fail-open streaming, and `egress_len == 0` pass-through.
+- **Phase 3 (`log` / Telemetry)**: Runs in `NGX_HTTP_LOG_PHASE` (`aurora_phase_log`), propagating `request_id` + `ingress_time_nanos` into `GlobalMetrics` and `TelemetryStore` SPSC rings.
+- **Background (`background`)**: Runs on companion thread `aurora-shadow-{worker_id}` (`SCHED_IDLE`), flushing telemetry asynchronously without blocking frontline workers.
 - **Worker Sync (`50 ms` timer)**: Polls `/dev/shm/aurora_bundle.shm` A/B seqlock (`aurora_policy_sync()`).
 
-### 2.2 Formatting & Factual Rules
-- Use clean visual ASCII flowcharts (`-->`, `|--`, `'->`), byte rulers, or state graphs rather than cramming paragraphs into giant outer boxes.
-- Cite only verified symbol names, offsets (`_Static_assert` / unit tests), and directly observed command outputs.
-- Zero forward-looking promises ("will support later", "guaranteed zero latency").
-- Delegate benchmark specs, ASM checks (`cargo rustc ... -- --emit asm` / `cc -S`), and `perf` analysis to [aurora-benchmark](../aurora-benchmark/SKILL.md).
+---
+
+## 4. Style & Benchmark Delegation
+
+- Write terse, direct engineering prose—no marketing tone.
+- Use lightweight ASCII flow lines (`-->`, `|--`, `'->`) or compact tables only when they clarify dataflow faster than prose; avoid giant outer box art.
+- Cite only verified symbol names, checked offsets (`_Static_assert` / unit tests), and directly observed measurements.
+- Delegate microbenchmarks, ASM audits (`--emit=asm` / `cc -S`), Linux `perf` analysis, and `COMPARE.md` table rules to [benchmark](../benchmark/SKILL.md).

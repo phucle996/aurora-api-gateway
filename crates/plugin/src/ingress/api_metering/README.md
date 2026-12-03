@@ -87,5 +87,5 @@ In steady state, almost every request is checked and billed **in-memory on the l
 
 - **[ARCHITECTURE.md](ARCHITECTURE.md)** — Visual guide to the 3-tier escrow model, 2-phase hierarchical Check-Then-Commit, cache-line memory layout, and Redis reconciliation.
 - **[RUNBOOK.md](RUNBOOK.md)** — Configuration parameters, practical recipes, response/header signals, and incident troubleshooting.
-- **[BENCHMARK.md](BENCHMARK.md)** — `aurora-benchmark` 5-tier performance spec, KVM `aurora-gateway` $\leftrightarrow$ `aurora-obs` results, 304k-account memory probe, and `x86-64-v3` ASM audit.
+- **[BENCHMARK.md](BENCHMARK.md)** — `benchmark` 5-tier performance spec, KVM `aurora-gateway` $\leftrightarrow$ `aurora-obs` results, 304k-account memory probe, and `x86-64-v3` ASM audit.
 - **[TEST.md](TEST.md)** — Automated test suite (`16` integration + `3` distributed sync) and live KVM verification results.

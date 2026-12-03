@@ -145,7 +145,7 @@ Call graph data will be collected via `perf record -F 500 -p $(pidof aurora-gate
 
 ## 6. Verified Release Assembly & Symbol Audit (`x86-64-v3`)
 
-Audited via `.agents/skills/aurora-benchmark/scripts/audit_asm.py` on `target/release/deps/aurora_plugin-*.s` (`RUSTFLAGS="-C target-cpu=x86-64-v3"`):
+Audited via `.agent/skills/benchmark/scripts/audit_asm.py` on `target/release/deps/aurora_plugin-*.s` (`RUSTFLAGS="-C target-cpu=x86-64-v3"`):
 
 | Hardware / Compiler Criterion | Measured Value (`IpFilterPlugin::on_request`) | Threshold / Target | Audit Verdict |
 | :--- | :---: | :---: | :--- |

@@ -74,4 +74,3 @@
 - [RUNBOOK.md](./RUNBOOK.md) — Configuration schema (`TraceTargetConfig`), ETP transport recipes, high-RPS `flush_interval_ms` sizing math, backoff/cooldown behavior, and incident triage.
 - [ARCHITECTURE.md](./ARCHITECTURE.md) — `TelemetryRecord` Cache Line 0 geometry, `SpscTelemetryRing` + `TelemetryBatchPool` multi-buffer rotation, Weyl sampling, and pre-baked protobuf/gRPC framing.
 - [BENCHMARK.md](./BENCHMARK.md) — 2-KVM `tc netem` 5-tier comparison against APISIX, Kong, and Envoy feeding an **official `otel/opentelemetry-collector-contrib` (`v0.166.0`)** collector, sampling scaling, outage recovery, and `x86-64-v3` ASM audit.
-- [TEST.md](./TEST.md) — Executed unit test suites (`aurora-plugin`, `aurora-observability`) and real `otelcol-contrib` wire verification report.
