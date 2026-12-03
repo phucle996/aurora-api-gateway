@@ -4,18 +4,8 @@ pub const fn timestamp_nanos(id: u128) -> u64 {
 }
 
 #[inline(always)]
-pub const fn timestamp_secs(id: u128) -> u64 {
-    ((id >> 64) as u64) / 1_000_000_000
-}
-
-#[inline(always)]
 pub const fn entropy(id: u128) -> u64 {
     id as u64
-}
-
-#[inline(always)]
-pub fn to_hex_bytes(id: u128) -> [u8; 32] {
-    format_hex32_bytes(timestamp_nanos(id), entropy(id))
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -99,22 +89,6 @@ pub fn fast_write_hex32(buf: &mut Vec<u8>, hi: u64, lo: u64) {
     buf.extend_from_slice(&bytes);
 }
 
-#[inline(always)]
-pub fn stamp_hex32_at(slice: &mut [u8], offset: usize, hi: u64, lo: u64) {
-    let hex = format_hex32_bytes(hi, lo);
-    assert!(offset + 32 <= slice.len());
-    slice[offset..offset + 32].copy_from_slice(&hex);
-}
-
-#[inline(always)]
-pub const fn mix_entropy(worker_id: u16, seq: u64) -> u64 {
-    let w = ((worker_id as u64) ^ 0x517c_c1b7_2722_0a95).rotate_left(17);
-    let mut z = seq.wrapping_add(w).wrapping_add(0x9e37_79b9_7f4a_7c15);
-    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    z ^ (z >> 31)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -132,13 +106,8 @@ mod tests {
         }
 
         let hi = 0x4bf9_2f35_77b3_4da6_u64;
-        let lo = mix_entropy(3, 1);
+        let lo = 0x1122_3344_5566_7788_u64;
         let hex32 = format_hex32_bytes(hi, lo);
-        let expected = format!("{hi:016x}{lo:016x}");
-        assert_eq!(&hex32, expected.as_bytes());
-
-        let mut slice = [0u8; 40];
-        stamp_hex32_at(&mut slice, 4, hi, lo);
-        assert_eq!(&slice[4..36], expected.as_bytes());
+        assert_eq!(&hex32, format!("{hi:016x}{lo:016x}").as_bytes());
     }
 }

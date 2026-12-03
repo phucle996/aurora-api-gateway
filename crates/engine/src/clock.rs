@@ -1,17 +1,3 @@
-//! Threadless Dual-Tier Clock Subsystem for Aurora Data Plane (`crate::clock`).
-//!
-//! ```text
-//!   crate::clock (zero background threads; Linux vDSO with non-Linux fallback)
-//!     |-- coarse_sec() / coarse_millis() -> CLOCK_REALTIME_COARSE (logistics, TTL, pool idle)
-//!     '-- now_unix_nanos()               -> CLOCK_REALTIME (fallback when C doesn't pre-stamp)
-//! ```
-//!
-//! # Architectural Invariants
-//! - Strict domain separation: coarse timestamps own infrastructure logistics (cache TTL,
-//!   connection pool reaping, key rotation intervals); precise Unix nanoseconds serve request IDs,
-//!   rate-limit windows, watchdog heartbeats, and OTLP timestamps when C did not inject `now_unix_nanos`.
-//! - Coarse seconds are never scaled or multiplied to represent high-resolution nanoseconds.
-
 #[cfg(target_os = "linux")]
 #[inline(always)]
 fn linux_clock_gettime(clock_id: libc::clockid_t) -> Option<libc::timespec> {
@@ -25,8 +11,6 @@ fn linux_clock_gettime(clock_id: libc::clockid_t) -> Option<libc::timespec> {
     }
 }
 
-/// Returns current Unix epoch time in integer seconds via `CLOCK_REALTIME_COARSE` on Linux
-/// (user-space vDSO read, zero background threads) or `SystemTime` fallback on non-Linux hosts.
 #[inline(always)]
 pub fn coarse_sec() -> u64 {
     #[cfg(target_os = "linux")]
@@ -40,8 +24,6 @@ pub fn coarse_sec() -> u64 {
         .unwrap_or(0)
 }
 
-/// Returns current Unix epoch time in milliseconds via `CLOCK_REALTIME_COARSE` on Linux
-/// (kernel tick granularity, zero background threads) or `SystemTime` fallback on non-Linux hosts.
 #[inline(always)]
 pub fn coarse_millis() -> u64 {
     #[cfg(target_os = "linux")]
@@ -57,8 +39,6 @@ pub fn coarse_millis() -> u64 {
         .unwrap_or(0)
 }
 
-/// Returns current Unix epoch time in nanoseconds directly from `CLOCK_REALTIME` on Linux
-/// (user-space vDSO without static anchor NTP drift) or `SystemTime` on non-Linux hosts.
 #[inline(always)]
 pub fn now_unix_nanos() -> u64 {
     #[cfg(target_os = "linux")]
@@ -80,22 +60,17 @@ mod tests {
     use std::time::Duration;
 
     #[test]
-    fn test_coarse_sec() {
+    fn clock_reads() {
         let sec = coarse_sec();
         assert!(sec > 1_700_000_000);
-        let ms = coarse_millis();
-        assert!(ms >= sec * 1_000);
-    }
+        assert!(coarse_millis() >= sec * 1_000);
 
-    #[test]
-    fn test_now_unix_nanos() {
         let n1 = now_unix_nanos();
         std::thread::sleep(Duration::from_millis(2));
         let n2 = now_unix_nanos();
         assert!(n1 > 1_700_000_000_000_000_000);
         assert!(n2 > n1);
         assert!(n2 - n1 >= 1_000_000);
-        let coarse = coarse_sec();
-        assert!((n2 / 1_000_000_000).abs_diff(coarse) <= 1);
+        assert!((n2 / 1_000_000_000).abs_diff(coarse_sec()) <= 1);
     }
 }

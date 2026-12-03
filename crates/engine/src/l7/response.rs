@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 
 use super::request::HttpVersion;
-use crate::header::{HeaderLookupKey, HeaderView, RawHeader};
+use crate::header::{HeaderView, RawHeader};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalResponse {
@@ -32,11 +32,6 @@ impl LocalResponse {
             status,
             body: Cow::Owned(body),
         }
-    }
-
-    #[inline(always)]
-    pub fn body_slice(&self) -> &[u8] {
-        self.body.as_ref()
     }
 }
 
@@ -74,16 +69,6 @@ impl<'a> L7Response<'a> {
         }
     }
 
-    #[inline]
-    pub fn from_slice(status: u16, body: &'a [u8]) -> Self {
-        Self {
-            status,
-            version: HttpVersion::Http11,
-            headers: HeaderView::empty(),
-            body: Cow::Borrowed(body),
-        }
-    }
-
     /// # Safety
     /// `dst` must point to valid writable storage aligned for `L7Response<'a>`.
     #[inline]
@@ -101,17 +86,5 @@ impl<'a> L7Response<'a> {
             HeaderView::init_at(std::ptr::addr_of_mut!((*dst).headers), base_headers);
             std::ptr::addr_of_mut!((*dst).body).write(Cow::Borrowed(body));
         }
-    }
-
-    #[inline]
-    pub fn with_headers(mut self, headers: impl Into<HeaderView<'a>>) -> Self {
-        self.headers = headers.into();
-        self
-    }
-
-    #[inline]
-    pub fn with_header<K: HeaderLookupKey>(mut self, name: K, value: &[u8]) -> Self {
-        self.headers.insert(name, value);
-        self
     }
 }

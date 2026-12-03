@@ -94,7 +94,7 @@ fn ensure_shadow_started(worker_id: u32, topology: WorkerTopology) {
     let thread = std::thread::Builder::new()
         .name(format!("aurora-shadow-{worker_id}"))
         .spawn(move || {
-            let _ = aurora_engine::sys::set_thread_idle_priority();
+            aurora_engine::sys::set_thread_idle_priority();
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()

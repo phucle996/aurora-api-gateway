@@ -82,11 +82,11 @@ pub fn parse_ip_u128(bytes: &[u8]) -> Option<u128> {
     Some(encode_ip_u128(ip))
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 #[repr(C, align(4))]
-pub struct OctetEntry {
-    pub bytes: [u8; 3],
-    pub len: u8,
+struct OctetEntry {
+    bytes: [u8; 3],
+    len: u8,
 }
 
 const fn make_octet_table() -> [OctetEntry; 256] {
@@ -121,14 +121,12 @@ const fn make_octet_table() -> [OctetEntry; 256] {
     table
 }
 
-pub const OCTET_TABLE: [OctetEntry; 256] = make_octet_table();
+const OCTET_TABLE: [OctetEntry; 256] = make_octet_table();
 const _: () = assert!(std::mem::size_of::<[OctetEntry; 256]>() == 1024);
 
-/// # Safety
-/// `ptr` must point to at least 15 contiguous writable bytes.
 #[inline(always)]
-pub unsafe fn fast_write_ipv4_ptr(mut ptr: *mut u8, ip: u32) -> usize {
-    // SAFETY: Caller guarantees >= 15 writable bytes; octet indices are masked to 0..=255.
+unsafe fn fast_write_ipv4_ptr(mut ptr: *mut u8, ip: u32) -> usize {
+    // SAFETY: Caller guarantees >= 15 writable bytes (max prefix "255.255.255." is 12 B + 3 B copy == 15 B).
     unsafe {
         let start = ptr;
         let e0 = OCTET_TABLE.get_unchecked((ip >> 24) as usize);
@@ -157,7 +155,7 @@ pub unsafe fn fast_write_ipv4_ptr(mut ptr: *mut u8, ip: u32) -> usize {
 #[inline(always)]
 pub fn format_ipv4_bytes(ip: u32) -> ([u8; 15], usize) {
     let mut buf = [0u8; 15];
-    // SAFETY: `buf` has 15 writable bytes.
+    // SAFETY: `buf` provides 15 writable bytes.
     let len = unsafe { fast_write_ipv4_ptr(buf.as_mut_ptr(), ip) };
     (buf, len)
 }
@@ -173,12 +171,12 @@ const fn make_hex_octet_table() -> [[u8; 2]; 256] {
     table
 }
 
-pub const HEX_OCTET_TABLE: [[u8; 2]; 256] = make_hex_octet_table();
+const HEX_OCTET_TABLE: [[u8; 2]; 256] = make_hex_octet_table();
 const _: () = assert!(std::mem::size_of::<[[u8; 2]; 256]>() == 512);
 
 #[inline(always)]
 unsafe fn fast_write_hextet_ptr(ptr: *mut u8, w: u16) -> usize {
-    // SAFETY: Caller guarantees >= 4 writable bytes; indices are 0..=255.
+    // SAFETY: Caller guarantees >= 4 writable bytes; table indices are in `0..=255`.
     unsafe {
         if w < 16 {
             *ptr = HEX_OCTET_TABLE.get_unchecked(w as usize)[1];
@@ -203,11 +201,9 @@ unsafe fn fast_write_hextet_ptr(ptr: *mut u8, w: u16) -> usize {
     }
 }
 
-/// # Safety
-/// `ptr` must point to at least 39 contiguous writable bytes.
 #[inline(always)]
-pub unsafe fn fast_write_ipv6_ptr(mut ptr: *mut u8, ip: u128) -> usize {
-    // SAFETY: Caller guarantees >= 39 writable bytes.
+unsafe fn fast_write_ipv6_ptr(mut ptr: *mut u8, ip: u128) -> usize {
+    // SAFETY: Caller guarantees >= 39 writable bytes (max 8x4 hex + 7 colons == 39 B).
     unsafe {
         let start = ptr;
         let words = [
@@ -276,7 +272,7 @@ pub unsafe fn fast_write_ipv6_ptr(mut ptr: *mut u8, ip: u128) -> usize {
 #[inline(always)]
 pub fn format_ipv6_bytes(ip: u128) -> ([u8; 39], usize) {
     let mut buf = [0u8; 39];
-    // SAFETY: `buf` has 39 writable bytes.
+    // SAFETY: `buf` provides 39 writable bytes.
     let len = unsafe { fast_write_ipv6_ptr(buf.as_mut_ptr(), ip) };
     (buf, len)
 }
@@ -304,7 +300,7 @@ pub unsafe fn fast_write_ip_ptr(ptr: *mut u8, ip: u128) -> usize {
 #[inline(always)]
 pub fn format_ip_bytes(ip: u128) -> ([u8; 45], usize) {
     let mut buf = [0u8; 45];
-    // SAFETY: `buf` has 45 writable bytes.
+    // SAFETY: `buf` provides 45 writable bytes.
     let len = unsafe { fast_write_ip_ptr(buf.as_mut_ptr(), ip) };
     (buf, len)
 }
@@ -325,7 +321,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ip_codec_and_format() {
+    fn ip_format() {
         let v4 = parse_ip_u128(b"192.168.1.42").unwrap();
         assert!(is_v4_u128(v4));
         assert_eq!(is_ipv4_mapped_u128(v4), Some(0xC0A8_012A));

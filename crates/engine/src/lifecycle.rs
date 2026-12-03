@@ -2,7 +2,6 @@ use std::time::Duration;
 
 use crate::l7::response::LocalResponse;
 
-#[allow(clippy::large_enum_variant)]
 #[derive(Debug)]
 pub enum Action {
     Continue,
@@ -31,16 +30,6 @@ impl Action {
     pub fn is_continue(&self) -> bool {
         matches!(self, Self::Continue)
     }
-
-    #[inline]
-    pub fn is_terminal(&self) -> bool {
-        matches!(self, Self::Respond(_))
-    }
-
-    #[inline]
-    pub fn is_delay(&self) -> bool {
-        matches!(self, Self::Delay { .. })
-    }
 }
 
 #[cfg(test)]
@@ -48,11 +37,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn action_variants() {
+    fn action() {
         assert!(Action::Continue.is_continue());
-        let resp = Action::respond(LocalResponse::empty(403));
-        assert!(resp.is_terminal());
-        let delayed = Action::delay(Duration::from_millis(50), Action::Continue);
-        assert!(delayed.is_delay());
+        assert!(!Action::respond(LocalResponse::empty(403)).is_continue());
+        assert!(!Action::delay(Duration::from_millis(50), Action::Continue).is_continue());
     }
 }

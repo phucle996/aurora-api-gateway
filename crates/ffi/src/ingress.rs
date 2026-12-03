@@ -291,7 +291,7 @@ unsafe fn handle_respond_action(
         global_metrics_ref().ingress_reject();
     }
 
-    let body_bytes = resp.body_slice();
+    let body_bytes = resp.body.as_ref();
     if let Some(ct) = req.headers.bypass_get("content-type") {
         let Ok((cp, cl)) = (unsafe { alloc_and_copy(input.alloc_ctx, input.alloc_fn, ct) }) else {
             return 1;

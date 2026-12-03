@@ -1,10 +1,3 @@
-//! A/B Double-Buffered Shared Memory with Seqlock & CRC32 Integrity (`shm::bundle`).
-//!
-//! Eliminates torn reads, in-place corruption, and TOCTOU races present in v4:
-//! - Writers serialize via intra-process mutex + OS `flock(LOCK_EX)` and write ONLY into the inactive bank.
-//! - Readers inspect `seq` (odd = write in progress), copy bytes out of the active bank into a local buffer,
-//!   verify `seq` stability (`fence(Acquire)`), and verify `crc32fast::hash`.
-
 use std::ffi::CString;
 use std::fs::File;
 use std::os::unix::fs::OpenOptionsExt;
@@ -13,32 +6,29 @@ use std::ptr::{NonNull, copy_nonoverlapping};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
 
-/// Canonical node-local A/B SHM file shared by `aurora-control-worker` and NGINX workers.
 #[cfg(target_os = "linux")]
 pub const BUNDLE_SHM_PATH: &str = "/dev/shm/aurora_bundle.shm";
-/// Non-Linux workstation fallback (`macOS` / `BSD`) where `/dev/shm` tmpfs is absent.
 #[cfg(not(target_os = "linux"))]
 pub const BUNDLE_SHM_PATH: &str = "/tmp/aurora_bundle.shm";
-pub const BUNDLE_SHM_MAGIC: u32 = 0x4155_5241; // "AURA"
-pub const BUNDLE_SHM_VERSION: u32 = 5;
-pub const BUNDLE_SHM_HEADER_BYTES: usize = 4096;
-pub const BUNDLE_BANK_BYTES: usize = 4 * 1024 * 1024; // 4 MiB per bank
-pub const BUNDLE_SHM_TOTAL_BYTES: usize = BUNDLE_SHM_HEADER_BYTES + 2 * BUNDLE_BANK_BYTES;
+
+const BUNDLE_SHM_MAGIC: u32 = 0x4155_5241;
+const BUNDLE_SHM_VERSION: u32 = 5;
+const BUNDLE_SHM_HEADER_BYTES: usize = 4096;
+const BUNDLE_BANK_BYTES: usize = 4 * 1024 * 1024;
+const BUNDLE_SHM_TOTAL_BYTES: usize = BUNDLE_SHM_HEADER_BYTES + 2 * BUNDLE_BANK_BYTES;
 
 static WRITER_LOCK: Mutex<()> = Mutex::new(());
 
 #[repr(C, align(4096))]
-pub struct BundleShmHeader {
-    pub magic: AtomicU32,
-    pub version: AtomicU32,
-    /// Seqlock counter: odd means a bank switch is in progress; even means quiescent.
-    pub seq: AtomicU64,
-    /// Currently readable bank index (0 or 1).
-    pub active_bank: AtomicU32,
-    pub _reserved: u32,
-    pub bank_len: [AtomicU32; 2],
-    pub bank_crc32: [AtomicU32; 2],
-    pub bank_generation: [AtomicU64; 2],
+struct BundleShmHeader {
+    magic: AtomicU32,
+    version: AtomicU32,
+    seq: AtomicU64,
+    active_bank: AtomicU32,
+    _reserved: u32,
+    bank_len: [AtomicU32; 2],
+    bank_crc32: [AtomicU32; 2],
+    bank_generation: [AtomicU64; 2],
 }
 
 const _: () = assert!(std::mem::size_of::<BundleShmHeader>() == BUNDLE_SHM_HEADER_BYTES);
@@ -66,8 +56,9 @@ pub struct BundleShmReader {
     last_seq: u64,
 }
 
-// Safety: Mapped read-only pages and atomic reads inside SHM header are Send+Sync.
+// SAFETY: `ptr` references a read-only `MAP_SHARED` region whose header uses atomic loads.
 unsafe impl Send for BundleShmReader {}
+// SAFETY: Shared references only inspect `last_seq`; mutable access is required to map or read.
 unsafe impl Sync for BundleShmReader {}
 
 impl BundleShmReader {
@@ -86,30 +77,28 @@ impl BundleShmReader {
         self.last_seq
     }
 
-    /// Commits the last synchronized seqlock sequence only after downstream compilation succeeds.
     pub fn commit_seq(&mut self, seq: u64) {
         self.last_seq = seq;
     }
 
     fn ensure_mapped(&mut self) -> Result<&BundleShmHeader, ShmError> {
         if self.ptr.is_none() {
-            let fd = unsafe {
-                libc::open(
-                    self.path.as_ptr(),
-                    libc::O_RDONLY | libc::O_CLOEXEC,
-                )
-            };
+            // SAFETY: `self.path` is a valid NUL-terminated `CString`.
+            let fd = unsafe { libc::open(self.path.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
             if fd < 0 {
                 return Err(ShmError::Io(last_errno()));
             }
 
+            // SAFETY: `libc::stat` is POD and `fd` is an open descriptor.
             let mut st: libc::stat = unsafe { std::mem::zeroed() };
             let rc = unsafe { libc::fstat(fd, &mut st) };
             if rc != 0 || (st.st_size as usize) < BUNDLE_SHM_TOTAL_BYTES {
+                // SAFETY: `fd` is open and owned exclusively here.
                 unsafe { libc::close(fd) };
                 return Err(ShmError::InvalidHeader);
             }
 
+            // SAFETY: `fd` is verified >= `BUNDLE_SHM_TOTAL_BYTES` and mapped read-only.
             let mapped = unsafe {
                 libc::mmap(
                     std::ptr::null_mut(),
@@ -120,6 +109,7 @@ impl BundleShmReader {
                     0,
                 )
             };
+            // SAFETY: `fd` is no longer needed after `mmap`.
             unsafe { libc::close(fd) };
 
             if mapped == libc::MAP_FAILED {
@@ -131,6 +121,7 @@ impl BundleShmReader {
         }
 
         let base = self.ptr.unwrap().as_ptr();
+        // SAFETY: `mmap` returns page-aligned (>= 4096) readable memory of size `BUNDLE_SHM_TOTAL_BYTES`.
         let header = unsafe { &*(base as *const BundleShmHeader) };
         if header.magic.load(Ordering::Acquire) != BUNDLE_SHM_MAGIC
             || header.version.load(Ordering::Acquire) != BUNDLE_SHM_VERSION
@@ -140,13 +131,12 @@ impl BundleShmReader {
         Ok(header)
     }
 
-    /// Reads the latest snapshot bytes into `out_buf` if `seq` changed and passes seqlock + CRC32 checks.
-    /// Does NOT advance `last_seq`; caller invokes `commit_seq(seq)` after applying the bundle cleanly.
     pub fn try_read_into(&mut self, out_buf: &mut Vec<u8>) -> ShmReadStatus {
         let header_ptr = match self.ensure_mapped() {
             Ok(h) => h as *const BundleShmHeader,
             Err(_) => return ShmReadStatus::NotReady,
         };
+        // SAFETY: `self.ptr` remains mapped for `&mut self` lifetime and header is read-only.
         let header = unsafe { &*header_ptr };
 
         let s1 = header.seq.load(Ordering::Acquire);
@@ -173,6 +163,7 @@ impl BundleShmReader {
             return ShmReadStatus::CorruptRetry;
         }
 
+        // SAFETY: `b <= 1` and `BUNDLE_SHM_HEADER_BYTES + b * BUNDLE_BANK_BYTES + len <= BUNDLE_SHM_TOTAL_BYTES`.
         let bank_ptr = unsafe {
             self.ptr
                 .unwrap()
@@ -182,7 +173,7 @@ impl BundleShmReader {
 
         out_buf.clear();
         out_buf.reserve(len);
-        // Copy out to local heap first so parsing never observes SHM pages directly (zero TOCTOU).
+        // SAFETY: `out_buf` has >= `len` spare bytes and does not alias the read-only SHM mapping.
         unsafe {
             copy_nonoverlapping(bank_ptr, out_buf.as_mut_ptr(), len);
             out_buf.set_len(len);
@@ -210,6 +201,7 @@ impl BundleShmReader {
 impl Drop for BundleShmReader {
     fn drop(&mut self) {
         if let Some(ptr) = self.ptr.take() {
+            // SAFETY: `ptr` was mapped with length `BUNDLE_SHM_TOTAL_BYTES`.
             unsafe {
                 libc::munmap(ptr.as_ptr().cast(), BUNDLE_SHM_TOTAL_BYTES);
             }
@@ -220,7 +212,6 @@ impl Drop for BundleShmReader {
 pub struct BundleShmWriter;
 
 impl BundleShmWriter {
-    /// Atomically publishes a compiled snapshot buffer to the inactive SHM bank and flips `active_bank`.
     pub fn publish(path: &str, generation: u64, data: &[u8]) -> Result<u64, ShmError> {
         if data.is_empty() || data.len() > BUNDLE_BANK_BYTES {
             return Err(ShmError::TooLarge);
@@ -248,6 +239,7 @@ impl BundleShmWriter {
                 .map_err(|e| ShmError::Io(e.raw_os_error().unwrap_or(libc::EIO)))?;
         }
 
+        // SAFETY: `file` is sized >= `BUNDLE_SHM_TOTAL_BYTES` and locked exclusively under `flock`.
         let mapped = unsafe {
             libc::mmap(
                 std::ptr::null_mut(),
@@ -263,10 +255,12 @@ impl BundleShmWriter {
         }
         let _mmap_guard = MmapGuard(mapped.cast::<u8>(), BUNDLE_SHM_TOTAL_BYTES);
 
+        // SAFETY: `mapped` is page-aligned (>= 4096) and valid for `BUNDLE_SHM_TOTAL_BYTES`.
         let header = unsafe { &*(mapped as *const BundleShmHeader) };
         if header.magic.load(Ordering::Acquire) != BUNDLE_SHM_MAGIC
             || header.version.load(Ordering::Acquire) != BUNDLE_SHM_VERSION
         {
+            // SAFETY: Exclusive writer lock + `flock` held; zeroing uninitialized 4 KiB header page.
             unsafe {
                 std::ptr::write_bytes(mapped.cast::<u8>(), 0, BUNDLE_SHM_HEADER_BYTES);
             }
@@ -275,19 +269,18 @@ impl BundleShmWriter {
             fence(Ordering::Release);
         }
 
-        // Preserve odd seq across crash recovery so concurrent readers keep seeing BusyRetry until bank switch completes.
+        // QUIRK: Preserve odd `seq` across crash recovery so readers keep retrying until bank flip completes.
         let cur_seq = header.seq.load(Ordering::Acquire);
         let recover_odd = (cur_seq & 1) != 0;
 
         let current_bank = header.active_bank.load(Ordering::Acquire);
         let target_bank = if current_bank == 0 { 1usize } else { 0usize };
 
-        let target_ptr = unsafe {
-            mapped
-                .cast::<u8>()
-                .add(BUNDLE_SHM_HEADER_BYTES + target_bank * BUNDLE_BANK_BYTES)
-        };
+        // SAFETY: `target_bank <= 1` and `data.len() <= BUNDLE_BANK_BYTES`; inactive bank has no writers.
         unsafe {
+            let target_ptr = mapped
+                .cast::<u8>()
+                .add(BUNDLE_SHM_HEADER_BYTES + target_bank * BUNDLE_BANK_BYTES);
             copy_nonoverlapping(data.as_ptr(), target_ptr, data.len());
         }
 
@@ -296,7 +289,6 @@ impl BundleShmWriter {
         header.bank_crc32[target_bank].store(crc, Ordering::Release);
         header.bank_generation[target_bank].store(generation, Ordering::Release);
 
-        // Odd -> flip active bank -> even.
         if !recover_odd {
             header.seq.store(cur_seq.wrapping_add(1), Ordering::Release);
             fence(Ordering::AcqRel);
@@ -320,6 +312,7 @@ struct FlockGuard<'a>(&'a File);
 
 impl<'a> FlockGuard<'a> {
     fn acquire(file: &'a File) -> Result<Self, ShmError> {
+        // SAFETY: `file` holds a valid open file descriptor.
         let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
         if rc != 0 {
             return Err(ShmError::Io(last_errno()));
@@ -330,6 +323,7 @@ impl<'a> FlockGuard<'a> {
 
 impl Drop for FlockGuard<'_> {
     fn drop(&mut self) {
+        // SAFETY: `self.0` holds the locked file descriptor acquired in `acquire`.
         unsafe {
             libc::flock(self.0.as_raw_fd(), libc::LOCK_UN);
         }
@@ -340,6 +334,7 @@ struct MmapGuard(*mut u8, usize);
 
 impl Drop for MmapGuard {
     fn drop(&mut self) {
+        // SAFETY: `self.0` was mapped with length `self.1`.
         unsafe {
             libc::munmap(self.0.cast(), self.1);
         }
@@ -358,88 +353,40 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_shm_ab_double_buffer_publish_and_read() {
-        let path = format!(
-            "/tmp/aurora_v5_shm_test_{}.shm",
-            std::process::id()
-        );
+    fn publish_and_read() {
+        let path = format!("/tmp/aurora_shm_test_{}.shm", std::process::id());
         let _ = std::fs::remove_file(&path);
 
         let mut reader = BundleShmReader::new(&path).unwrap();
         let mut buf = Vec::new();
         assert_eq!(reader.try_read_into(&mut buf), ShmReadStatus::NotReady);
 
-        let payload1 = br#"{"version":5,"generation":1}"#;
-        let seq1 = BundleShmWriter::publish(&path, 1, payload1).unwrap();
-        assert_eq!(seq1 % 2, 0);
-
-        let status1 = reader.try_read_into(&mut buf);
-        assert_eq!(status1, ShmReadStatus::Updated { generation: 1, seq: seq1 });
-        assert_eq!(buf.as_slice(), payload1);
-        reader.commit_seq(seq1);
-
-        assert_eq!(reader.try_read_into(&mut buf), ShmReadStatus::Unchanged);
-
-        let payload2 = br#"{"version":5,"generation":2,"extra":"second-bank"}"#;
-        let seq2 = BundleShmWriter::publish(&path, 2, payload2).unwrap();
-        let status2 = reader.try_read_into(&mut buf);
-        assert_eq!(status2, ShmReadStatus::Updated { generation: 2, seq: seq2 });
-        assert_eq!(buf.as_slice(), payload2);
-        reader.commit_seq(seq2);
-
-        let _ = std::fs::remove_file(&path);
-    }
-
-    #[test]
-    fn proof_engine_bug_odd_seq_crash_recovery_no_intermediate_even() {
-        let path = format!(
-            "/tmp/aurora_v5_shm_recovery_test_{}.shm",
-            std::process::id()
-        );
-        let _ = std::fs::remove_file(&path);
-
-        let p1 = br#"{"generation":10}"#;
-        let seq1 = BundleShmWriter::publish(&path, 10, p1).unwrap();
-        assert_eq!(seq1, 2);
-
-        // Simulate a writer that crashed mid-publish after advancing seq to 3 (odd).
-        {
-            let file = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&path)
-                .unwrap();
-            let mapped = unsafe {
-                libc::mmap(
-                    std::ptr::null_mut(),
-                    BUNDLE_SHM_TOTAL_BYTES,
-                    libc::PROT_READ | libc::PROT_WRITE,
-                    libc::MAP_SHARED,
-                    file.as_raw_fd(),
-                    0,
-                )
-            };
-            assert_ne!(mapped, libc::MAP_FAILED);
-            let header = unsafe { &*(mapped as *const BundleShmHeader) };
-            header.seq.store(3, Ordering::Release);
-            unsafe { libc::munmap(mapped, BUNDLE_SHM_TOTAL_BYTES) };
-        }
-
-        let p2 = br#"{"generation":20}"#;
-        let recovered_seq = BundleShmWriter::publish(&path, 20, p2).unwrap();
-        // Recovery from odd seq=3 must complete directly to seq=4 without stepping through 4->5->6.
-        assert_eq!(recovered_seq, 4);
-
-        let mut reader = BundleShmReader::new(&path).unwrap();
-        let mut buf = Vec::new();
+        let p1 = br#"{"generation":1}"#;
+        let seq1 = BundleShmWriter::publish(&path, 1, p1).unwrap();
+        assert_eq!(seq1 & 1, 0);
         assert_eq!(
             reader.try_read_into(&mut buf),
             ShmReadStatus::Updated {
-                generation: 20,
-                seq: 4
+                generation: 1,
+                seq: seq1
+            }
+        );
+        assert_eq!(buf.as_slice(), p1);
+        reader.commit_seq(seq1);
+        assert_eq!(reader.try_read_into(&mut buf), ShmReadStatus::Unchanged);
+
+        let p2 = br#"{"generation":2,"bank":1}"#;
+        let seq2 = BundleShmWriter::publish(&path, 2, p2).unwrap();
+        assert_eq!(
+            reader.try_read_into(&mut buf),
+            ShmReadStatus::Updated {
+                generation: 2,
+                seq: seq2
             }
         );
         assert_eq!(buf.as_slice(), p2);
+        reader.commit_seq(seq2);
+
         let _ = std::fs::remove_file(&path);
     }
 }

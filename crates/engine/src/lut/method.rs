@@ -20,26 +20,27 @@ pub static HTTP_METHOD_NAMES: [&str; 10] = [
     "NONE", "GET", "POST", "PUT", "DELETE", "HEAD", "OPTIONS", "PATCH", "CONNECT", "TRACE",
 ];
 
+const METHOD_ALL: [HttpMethod; 10] = [
+    HttpMethod::Unknown,
+    HttpMethod::Get,
+    HttpMethod::Post,
+    HttpMethod::Put,
+    HttpMethod::Delete,
+    HttpMethod::Head,
+    HttpMethod::Options,
+    HttpMethod::Patch,
+    HttpMethod::Connect,
+    HttpMethod::Trace,
+];
+
+const _: () = assert!(METHOD_ALL.len() == HTTP_METHOD_NAMES.len());
+const _: () = assert!(std::mem::size_of::<HttpMethod>() == 1);
+
 impl HttpMethod {
-    pub const COUNT: usize = 10;
-
-    pub const ALL: [Self; 10] = [
-        Self::Unknown,
-        Self::Get,
-        Self::Post,
-        Self::Put,
-        Self::Delete,
-        Self::Head,
-        Self::Options,
-        Self::Patch,
-        Self::Connect,
-        Self::Trace,
-    ];
-
     #[inline(always)]
     pub const fn from_u8(v: u8) -> Self {
-        if (v as usize) < Self::COUNT {
-            Self::ALL[v as usize]
+        if (v as usize) < METHOD_ALL.len() {
+            METHOD_ALL[v as usize]
         } else {
             Self::Unknown
         }
@@ -47,8 +48,8 @@ impl HttpMethod {
 
     #[inline(always)]
     pub const fn try_from_u8(v: u8) -> Option<Self> {
-        if (v as usize) < Self::COUNT {
-            Some(Self::ALL[v as usize])
+        if (v as usize) < METHOD_ALL.len() {
+            Some(METHOD_ALL[v as usize])
         } else {
             None
         }
@@ -88,19 +89,17 @@ impl HttpMethod {
                 }
                 _ => Self::Unknown,
             },
-            7 => match (b[0], b[1], b[2], b[3]) {
-                (b'O', b'P', b'T', b'I') | (b'o', b'p', b't', b'i') => Self::Options,
-                (b'C', b'O', b'N', b'N') | (b'c', b'o', b'n', b'n') => Self::Connect,
+            7 => match (b[0], b[1], b[2], b[3], b[4], b[5], b[6]) {
+                (b'O', b'P', b'T', b'I', b'O', b'N', b'S')
+                | (b'o', b'p', b't', b'i', b'o', b'n', b's') => Self::Options,
+                (b'C', b'O', b'N', b'N', b'E', b'C', b'T')
+                | (b'c', b'o', b'n', b'n', b'e', b'c', b't') => Self::Connect,
                 _ => Self::Unknown,
             },
             _ => Self::Unknown,
         }
     }
 }
-
-const _: () = assert!(HttpMethod::COUNT == HTTP_METHOD_NAMES.len());
-const _: () = assert!(HttpMethod::COUNT == HttpMethod::ALL.len());
-const _: () = assert!(std::mem::size_of::<HttpMethod>() == 1);
 
 impl TryFrom<u8> for HttpMethod {
     type Error = u8;
@@ -116,7 +115,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn method_roundtrip_and_parse() {
+    fn parse_method() {
         for i in 0..10u8 {
             let m = HttpMethod::from_u8(i);
             assert_eq!(m as u8, i);
@@ -129,6 +128,8 @@ mod tests {
         assert_eq!(HttpMethod::from_bytes(b"post"), HttpMethod::Post);
         assert_eq!(HttpMethod::from_bytes(b"DELETE"), HttpMethod::Delete);
         assert_eq!(HttpMethod::from_bytes(b"OPTIONS"), HttpMethod::Options);
-        assert_eq!(HttpMethod::from_bytes(b"CUSTOM"), HttpMethod::Unknown);
+        assert_eq!(HttpMethod::from_bytes(b"OPTIXYZ"), HttpMethod::Unknown);
+        assert_eq!(HttpMethod::from_bytes(b"CONNECT"), HttpMethod::Connect);
+        assert_eq!(HttpMethod::from_bytes(b"CONN123"), HttpMethod::Unknown);
     }
 }

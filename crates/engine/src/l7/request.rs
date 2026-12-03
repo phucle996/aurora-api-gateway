@@ -59,6 +59,8 @@ impl<'a> L7Request<'a> {
         headers: impl Into<HeaderView<'a>>,
         body: &'a [u8],
     ) -> Self {
+        let mut state = RequestState::new(0);
+        state.method = method;
         Self {
             method,
             version,
@@ -70,7 +72,7 @@ impl<'a> L7Request<'a> {
             body,
             body_truncated: false,
             body_sha256: None,
-            state: RequestState::default().with_method(method),
+            state,
         }
     }
 
@@ -92,15 +94,5 @@ impl<'a> L7Request<'a> {
             std::ptr::addr_of_mut!((*dst).body_sha256).write(None);
             std::ptr::addr_of_mut!((*dst).state).write(init.state);
         }
-    }
-
-    #[inline(always)]
-    pub fn ingress_time_nanos(&self) -> u64 {
-        self.state.ingress_time_nanos
-    }
-
-    #[inline(always)]
-    pub fn ingress_time_sec(&self) -> u64 {
-        self.state.ingress_time_sec()
     }
 }

@@ -12,7 +12,6 @@ pub mod sys;
 
 pub use context::{
     RequestState, UNASSIGNED_UPSTREAM_ID, UNMATCHED_ROUTE_ID, ja4_fingerprint_id,
-    ja4_fingerprint_id_bytes,
 };
 pub use header::{
     HEADER_FLAG_BYPASS, HEADER_OP_ADD, HEADER_OP_REMOVE, HEADER_OP_SET, HeaderDirectiveItem,
@@ -21,5 +20,5 @@ pub use header::{
 pub use l7::{HttpVersion, L7Request, L7RequestInit, L7Response, LocalResponse};
 pub use lifecycle::Action;
 pub use lut::HttpMethod;
-pub use radix::*;
-pub use shm::*;
+pub use radix::FlatHostRouter;
+pub use shm::{BUNDLE_SHM_PATH, BundleShmReader, BundleShmWriter, ShmError, ShmReadStatus};

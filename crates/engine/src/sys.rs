@@ -117,23 +117,16 @@ pub fn memory_limit_bytes() -> usize {
     *MEMORY_LIMIT_BYTES.get_or_init(probe_memory_limit_bytes)
 }
 
-pub fn set_thread_idle_priority() -> bool {
+pub fn set_thread_idle_priority() {
     #[cfg(target_os = "linux")]
     {
         // SAFETY: `sched_setscheduler(0, ...)` and `nice(19)` operate on the calling thread with valid params.
         unsafe {
             let param = libc::sched_param { sched_priority: 0 };
-            if libc::sched_setscheduler(0, libc::SCHED_IDLE, &param) == 0 {
-                return true;
+            if libc::sched_setscheduler(0, libc::SCHED_IDLE, &param) != 0 {
+                libc::nice(19);
             }
-            libc::nice(19);
-            true
         }
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    {
-        true
     }
 }
 

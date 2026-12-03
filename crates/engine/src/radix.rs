@@ -1,46 +1,34 @@
-//! Data-Oriented Contiguous Host + Path Radix Router (`radix`).
-//!
-//! Zero heap pointer-chasing and zero `HashMap` lookups on the request hot path:
-//! - All host strings are compacted lowercase in `host_bytes: Box<[u8]>`.
-//! - `exact_hosts` is lexicographically sorted for cache-friendly binary search.
-//! - `wildcard_hosts` is sorted by descending domain specificity (`a.b.c` > `*.b.c` > `*.c`).
-//! - All path radix trees for every host are packed into one contiguous `FlatRadixArena`:
-//!   `radix_nodes: Box<[FlatRadixNode]>` (16 bytes/node = 4 nodes per cacheline),
-//!   `radix_edges: Box<[RadixEdge]>` (8 bytes/edge),
-//!   `radix_bytes: Box<[u8]>`.
-
 use std::cmp::Ordering;
 
-pub const INVALID_NODE_ID: u32 = u32::MAX;
-pub const INVALID_PLAN_ID: u32 = u32::MAX;
+const INVALID_NODE_ID: u32 = u32::MAX;
+const INVALID_PLAN_ID: u32 = u32::MAX;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct HostEntry {
-    pub host_off: u32,
-    pub host_len: u16,
-    /// 0 = exact, 1 = wildcard suffix (`*.example.com`)
-    pub match_kind: u8,
-    pub _pad: u8,
-    pub radix_root: u32,
+struct HostEntry {
+    host_off: u32,
+    host_len: u16,
+    match_kind: u8,
+    _pad: u8,
+    radix_root: u32,
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct RadixEdge {
-    pub first_byte: u8,
-    pub _pad: [u8; 3],
-    pub child_node: u32,
+struct RadixEdge {
+    first_byte: u8,
+    _pad: [u8; 3],
+    child_node: u32,
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct FlatRadixNode {
-    pub prefix_off: u32,
-    pub children_off: u32,
-    pub plan_id: u32,
-    pub prefix_len: u16,
-    pub children_len: u16,
+struct FlatRadixNode {
+    prefix_off: u32,
+    children_off: u32,
+    plan_id: u32,
+    prefix_len: u16,
+    children_len: u16,
 }
 
 const _: () = assert!(std::mem::size_of::<FlatRadixNode>() == 16);
@@ -66,9 +54,6 @@ impl Default for FlatHostRouter {
 type HostRouteGroup = (String, Vec<(Vec<u8>, u32)>);
 
 impl FlatHostRouter {
-    /// Compiles `(host_pattern, path_prefix, plan_id)` tuples into contiguous cache-aligned arenas.
-    ///
-    /// Duplicate `(host_pattern, path_prefix)` entries keep the last specified `plan_id`.
     pub fn compile(routes: &[(&str, &str, u32)]) -> Self {
         let mut exact_groups: Vec<HostRouteGroup> = Vec::new();
         let mut wild_groups: Vec<HostRouteGroup> = Vec::new();
@@ -89,7 +74,6 @@ impl FlatHostRouter {
 
         exact_groups.sort_unstable_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
         wild_groups.sort_unstable_by(|a, b| {
-            // Descending host pattern length puts more specific wildcards first (`*.api.a.com` before `*.a.com`).
             b.0.len()
                 .cmp(&a.0.len())
                 .then_with(|| a.0.as_bytes().cmp(b.0.as_bytes()))
@@ -103,7 +87,8 @@ impl FlatHostRouter {
         let exact_hosts: Vec<HostEntry> = exact_groups
             .into_iter()
             .map(|(h, r)| {
-                let root = build_radix_subtree(&r, &mut radix_bytes, &mut radix_edges, &mut radix_nodes);
+                let root =
+                    build_radix_subtree(&r, &mut radix_bytes, &mut radix_edges, &mut radix_nodes);
                 push_host_entry(&mut host_bytes, &h, 0, root)
             })
             .collect();
@@ -111,7 +96,8 @@ impl FlatHostRouter {
         let wildcard_hosts: Vec<HostEntry> = wild_groups
             .into_iter()
             .map(|(h, r)| {
-                let root = build_radix_subtree(&r, &mut radix_bytes, &mut radix_edges, &mut radix_nodes);
+                let root =
+                    build_radix_subtree(&r, &mut radix_bytes, &mut radix_edges, &mut radix_nodes);
                 push_host_entry(&mut host_bytes, &h, 1, root)
             })
             .collect();
@@ -138,7 +124,6 @@ impl FlatHostRouter {
         }
     }
 
-    /// Looks up the most specific `plan_id` for `(host, path)` with zero allocations.
     #[inline]
     pub fn lookup(&self, raw_host: &[u8], raw_path: &[u8]) -> Option<u32> {
         let mut host_buf = [0u8; 256];
@@ -195,8 +180,6 @@ impl FlatHostRouter {
             remaining = &remaining[prefix.len()..];
 
             if node.plan_id != INVALID_PLAN_ID {
-                // Boundary check for segment prefixes (`/api` must match `/api` or `/api/v1`, not `/apiv2`),
-                // except `/` which matches all paths and prefixes ending with `/`.
                 let boundary_ok = prefix.is_empty()
                     || prefix == b"/"
                     || prefix.ends_with(b"/")
@@ -257,12 +240,11 @@ fn trim_path_query(path: &[u8]) -> &[u8] {
 
 #[inline]
 fn normalize_request_host<'a>(raw: &[u8], buf: &'a mut [u8; 256]) -> &'a [u8] {
-    let trimmed = trim_ascii(raw);
+    let trimmed = raw.trim_ascii();
     if trimmed.is_empty() {
         return &[];
     }
 
-    // Strip port unless IPv6 bracketed without trailing port.
     let without_port = if let Some(b'[') = trimmed.first() {
         if let Some(close) = trimmed.iter().position(|&b| b == b']') {
             &trimmed[..=close]
@@ -275,44 +257,20 @@ fn normalize_request_host<'a>(raw: &[u8], buf: &'a mut [u8; 256]) -> &'a [u8] {
         trimmed
     };
 
-    let without_dot = match without_port.strip_suffix(b".") {
-        Some(s) => s,
-        None => without_port,
-    };
-
+    let without_dot = without_port.strip_suffix(b".").unwrap_or(without_port);
     let n = without_dot.len();
     if n > buf.len() {
         return &[];
     }
-    for i in 0..n {
-        buf[i] = without_dot[i].to_ascii_lowercase();
+    for (d, &s) in buf[..n].iter_mut().zip(without_dot.iter()) {
+        *d = s.to_ascii_lowercase();
     }
     &buf[..n]
 }
 
 #[inline]
-fn trim_ascii(mut s: &[u8]) -> &[u8] {
-    while let Some((&first, rest)) = s.split_first() {
-        if first.is_ascii_whitespace() {
-            s = rest;
-        } else {
-            break;
-        }
-    }
-    while let Some((&last, rest)) = s.split_last() {
-        if last.is_ascii_whitespace() {
-            s = rest;
-        } else {
-            break;
-        }
-    }
-    s
-}
-
-#[inline]
 fn wildcard_host_matches(pattern: &[u8], req_host: &[u8]) -> bool {
-    // `pattern` starts with `*.`, e.g. `*.example.com`
-    let suffix = &pattern[1..]; // `.example.com`
+    let suffix = &pattern[1..];
     req_host.len() > suffix.len() && req_host.ends_with(suffix)
 }
 
@@ -365,12 +323,17 @@ fn insert_or_replace_route(routes: &mut Vec<(Vec<u8>, u32)>, path: Vec<u8>, plan
     }
 }
 
-fn push_host_entry(host_bytes: &mut Vec<u8>, host: &str, match_kind: u8, radix_root: u32) -> HostEntry {
-    let off = u32::try_from(host_bytes.len()).expect("host table exceeds u32 offset");
+fn push_host_entry(
+    host_bytes: &mut Vec<u8>,
+    host: &str,
+    match_kind: u8,
+    radix_root: u32,
+) -> HostEntry {
+    let host_off = u32::try_from(host_bytes.len()).expect("host table exceeds u32 offset");
     let host_len = u16::try_from(host.len()).expect("host pattern exceeds u16 length");
     host_bytes.extend_from_slice(host.as_bytes());
     HostEntry {
-        host_off: off,
+        host_off,
         host_len,
         match_kind,
         _pad: 0,
@@ -399,41 +362,43 @@ impl TempNode {
             return;
         }
         let first = key[0];
-        if let Some(child_idx) = self.children.iter().position(|c| c.prefix[0] == first) {
-            let child = &mut self.children[child_idx];
-            let lcp = longest_common_prefix(&child.prefix, key);
-            if lcp == child.prefix.len() {
-                key = &key[lcp..];
-                child.insert(key, plan_id);
-                return;
-            }
-            // Split child node
-            let remaining_child_prefix = child.prefix[lcp..].to_vec();
-            let old_plan = child.plan_id;
-            let old_children = std::mem::take(&mut child.children);
-
-            child.prefix.truncate(lcp);
-            child.plan_id = INVALID_PLAN_ID;
-            child.children.push(TempNode {
-                prefix: remaining_child_prefix,
-                plan_id: old_plan,
-                children: old_children,
-            });
-
-            let suffix = &key[lcp..];
-            if suffix.is_empty() {
-                child.plan_id = plan_id;
-            } else {
-                child.children.push(TempNode::new(suffix.to_vec(), plan_id));
-            }
-        } else {
+        let Some(child_idx) = self.children.iter().position(|c| c.prefix[0] == first) else {
             self.children.push(TempNode::new(key.to_vec(), plan_id));
+            return;
+        };
+
+        let child = &mut self.children[child_idx];
+        let lcp = child
+            .prefix
+            .iter()
+            .zip(key.iter())
+            .take_while(|(x, y)| x == y)
+            .count();
+        if lcp == child.prefix.len() {
+            key = &key[lcp..];
+            child.insert(key, plan_id);
+            return;
+        }
+
+        let remaining_child_prefix = child.prefix[lcp..].to_vec();
+        let old_plan = child.plan_id;
+        let old_children = std::mem::take(&mut child.children);
+
+        child.prefix.truncate(lcp);
+        child.plan_id = INVALID_PLAN_ID;
+        child.children.push(TempNode {
+            prefix: remaining_child_prefix,
+            plan_id: old_plan,
+            children: old_children,
+        });
+
+        let suffix = &key[lcp..];
+        if suffix.is_empty() {
+            child.plan_id = plan_id;
+        } else {
+            child.children.push(TempNode::new(suffix.to_vec(), plan_id));
         }
     }
-}
-
-fn longest_common_prefix(a: &[u8], b: &[u8]) -> usize {
-    a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count()
 }
 
 fn build_radix_subtree(
@@ -455,16 +420,16 @@ fn flatten_temp_node(
     radix_edges: &mut Vec<RadixEdge>,
     radix_nodes: &mut Vec<FlatRadixNode>,
 ) -> u32 {
-    let my_idx = radix_nodes.len() as u32;
-    let prefix_off = radix_bytes.len() as u32;
+    let my_idx = u32::try_from(radix_nodes.len()).expect("radix nodes exceed u32");
+    let prefix_off = u32::try_from(radix_bytes.len()).expect("radix bytes exceed u32");
     radix_bytes.extend_from_slice(&node.prefix);
 
     radix_nodes.push(FlatRadixNode {
         prefix_off,
         children_off: 0,
         plan_id: node.plan_id,
-        prefix_len: u16::try_from(node.prefix.len()).expect("radix prefix exceeds u16 length"),
-        children_len: u16::try_from(node.children.len()).expect("radix children exceed u16 length"),
+        prefix_len: u16::try_from(node.prefix.len()).expect("radix prefix exceeds u16"),
+        children_len: u16::try_from(node.children.len()).expect("radix children exceed u16"),
     });
 
     if !node.children.is_empty() {
@@ -480,7 +445,7 @@ fn flatten_temp_node(
             child_ids.push((child.prefix[0], cid));
         }
 
-        let children_off = radix_edges.len() as u32;
+        let children_off = u32::try_from(radix_edges.len()).expect("radix edges exceed u32");
         for (first_byte, child_node) in child_ids {
             radix_edges.push(RadixEdge {
                 first_byte,
@@ -499,7 +464,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_flat_host_router_exact_wildcard_and_prefix() {
+    fn lookup() {
         let router = FlatHostRouter::compile(&[
             ("*", "/", 0),
             ("*", "/api", 1),
@@ -509,25 +474,18 @@ mod tests {
             ("api.example.com", "/v1", 20),
         ]);
 
-        assert_eq!(router.lookup(b"api.example.com:8443", b"/v1/users?id=1"), Some(20));
-        // Falls back to `*` if exact host matches host but not `/unknown`? No: exact host only defines `/v1`,
-        // so fallback checks wildcard then default!
+        assert_eq!(
+            router.lookup(b"api.example.com:8443", b"/v1/users?id=1"),
+            Some(20)
+        );
         assert_eq!(router.lookup(b"api.example.com", b"/admin/panel"), Some(11));
         assert_eq!(router.lookup(b"api.example.com", b"/other"), Some(10));
         assert_eq!(router.lookup(b"other.org", b"/api/v2/items"), Some(2));
-        // Boundary guard: `/apiv2` must NOT match `/api`, only `/`.
         assert_eq!(router.lookup(b"other.org", b"/apiv2"), Some(0));
-    }
 
-    #[test]
-    fn proof_engine_bug_overlong_host_must_not_truncate_match() {
-        let exact_256 = "a".repeat(256);
-        let overlong_host = format!("{exact_256}.attacker.example");
-        let router = FlatHostRouter::compile(&[(exact_256.as_str(), "/", 99)]);
-        assert_eq!(
-            router.lookup(overlong_host.as_bytes(), b"/"),
-            None,
-            "host > 256 bytes must not truncate to match a 256-byte exact host"
-        );
+        let long_host = "a".repeat(256);
+        let overlong = format!("{long_host}.x");
+        let r2 = FlatHostRouter::compile(&[(long_host.as_str(), "/", 99)]);
+        assert_eq!(r2.lookup(overlong.as_bytes(), b"/"), None);
     }
 }
