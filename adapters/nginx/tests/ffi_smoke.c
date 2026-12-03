@@ -88,8 +88,10 @@ int main(void) {
   memset(&in, 0, sizeof(in));
   in.alloc_fn      = smoke_alloc;
   in.in_flags      = AURORA_INGRESS_IN_HTTPS;
-  in.client_ip     = (const uint8_t *)"127.0.0.1";
-  in.client_ip_len = 9;
+  in.client_ip[10] = 0xff;
+  in.client_ip[11] = 0xff;
+  in.client_ip[12] = 127;
+  in.client_ip[15] = 1;
   in.host          = (const uint8_t *)"demo.local";
   in.host_len      = 10;
   in.path          = (const uint8_t *)"/ok";
@@ -186,14 +188,16 @@ int main(void) {
   lin.host_len             = 10;
   lin.path                 = (const uint8_t *)"/ok";
   lin.path_len             = 3;
-  lin.client_ip            = (const uint8_t *)"127.0.0.1";
-  lin.client_ip_len        = 9;
+  lin.client_ip[10]        = 0xff;
+  lin.client_ip[11]        = 0xff;
+  lin.client_ip[12]        = 127;
+  lin.client_ip[15]        = 1;
   lin.request_id           = saved_req_id;
   lin.ingress_time_nanos   = saved_ingress_ns;
   assert(aurora_phase_log(&lin) == 0);
 
   aurora_process_exit();
   unlink("/dev/shm/aurora_bundle.shm");
-  printf("ffi_smoke_v8 PASS\n");
+  printf("ffi_smoke_v9 PASS\n");
   return 0;
 }

@@ -380,33 +380,9 @@ pub fn fast_write_u64(buf: &mut Vec<u8>, n: u64) {
     }
 }
 
-/// Formats an unsigned 64-bit integer into a stack buffer slice, returning written byte length.
 #[inline(always)]
 pub fn fast_write_u64_slice(out: &mut [u8; 24], n: u64) -> usize {
     unsafe { format_u64_simd(n, out.as_mut_ptr()) }
-}
-
-/// Formats a signed 64-bit integer into a stack buffer slice, returning written byte length.
-#[inline(always)]
-pub fn fast_write_i64_slice(out: &mut [u8; 24], n: i64) -> usize {
-    if n < 0 {
-        out[0] = b'-';
-        let len = unsafe { format_u64_simd(n.unsigned_abs(), out.as_mut_ptr().add(1)) };
-        len + 1
-    } else {
-        unsafe { format_u64_simd(n as u64, out.as_mut_ptr()) }
-    }
-}
-
-/// Serializes signed 64-bit integer with negative sign check directly into `buf`.
-#[inline(always)]
-pub fn fast_write_i64(buf: &mut Vec<u8>, n: i64) {
-    if n < 0 {
-        buf.push(b'-');
-        fast_write_u64(buf, n.unsigned_abs());
-    } else {
-        fast_write_u64(buf, n as u64);
-    }
 }
 
 #[cfg(test)]
@@ -538,16 +514,6 @@ mod tests {
     }
 
     #[test]
-    fn test_fast_write_i64_slice() {
-        let mut buf = [0u8; 24];
-        let len = fast_write_i64_slice(&mut buf, -42);
-        assert_eq!(&buf[..len], b"-42");
-
-        let len_pos = fast_write_i64_slice(&mut buf, 12345);
-        assert_eq!(&buf[..len_pos], b"12345");
-    }
-
-    #[test]
     fn test_fast_write_u64_vec() {
         let mut buf = Vec::new();
         fast_write_u64(&mut buf, 0);
@@ -556,21 +522,6 @@ mod tests {
         buf.clear();
         fast_write_u64(&mut buf, 1234567890);
         assert_eq!(&buf, b"1234567890");
-    }
-
-    #[test]
-    fn test_fast_write_i64() {
-        let mut buf = Vec::new();
-        fast_write_i64(&mut buf, 0);
-        assert_eq!(&buf, b"0");
-
-        buf.clear();
-        fast_write_i64(&mut buf, -42);
-        assert_eq!(&buf, b"-42");
-
-        buf.clear();
-        fast_write_i64(&mut buf, 12345);
-        assert_eq!(&buf, b"12345");
     }
 
     #[test]

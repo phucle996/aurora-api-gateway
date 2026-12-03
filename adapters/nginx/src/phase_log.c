@@ -87,8 +87,7 @@ static AURORA_NOINLINE ngx_int_t run_log_phase(ngx_http_request_t *r) {
   in.host_len      = host.len;
   in.path          = (r->unparsed_uri.len > 0) ? r->unparsed_uri.data : r->uri.data;
   in.path_len      = (r->unparsed_uri.len > 0) ? r->unparsed_uri.len : r->uri.len;
-  in.client_ip     = (r->connection != NULL) ? r->connection->addr_text.data : NULL;
-  in.client_ip_len = (r->connection != NULL) ? r->connection->addr_text.len : 0;
+  ngx_http_gateway_extract_ip16(r->connection, in.client_ip);
 
   aurora_phase_log(&in);
   return NGX_OK;

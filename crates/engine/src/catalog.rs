@@ -1,5 +1,4 @@
-use parking_lot::RwLock;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 const fn fnv1a_32(bytes: &[u8]) -> u32 {
     let mut hash = 0x811c_9dc5u32;
@@ -75,11 +74,11 @@ static GLOBAL_ROUTES: RwLock<Option<Arc<RouteCatalog>>> = RwLock::new(None);
 static GLOBAL_UPSTREAMS: RwLock<Option<Arc<UpstreamCatalog>>> = RwLock::new(None);
 
 pub fn set_global_route_catalog(cat: Arc<RouteCatalog>) {
-    *GLOBAL_ROUTES.write() = Some(cat);
+    *GLOBAL_ROUTES.write().unwrap_or_else(|e| e.into_inner()) = Some(cat);
 }
 
 pub fn set_global_upstream_catalog(cat: Arc<UpstreamCatalog>) {
-    *GLOBAL_UPSTREAMS.write() = Some(cat);
+    *GLOBAL_UPSTREAMS.write().unwrap_or_else(|e| e.into_inner()) = Some(cat);
 }
 
 #[inline]
@@ -87,7 +86,7 @@ pub fn with_route_catalog<F, R>(f: F) -> R
 where
     F: FnOnce(Option<&RouteCatalog>) -> R,
 {
-    let guard = GLOBAL_ROUTES.read();
+    let guard = GLOBAL_ROUTES.read().unwrap_or_else(|e| e.into_inner());
     f(guard.as_deref())
 }
 
@@ -96,7 +95,7 @@ pub fn with_route_bytes<F, R>(route_id: u16, f: F) -> R
 where
     F: FnOnce(&[u8]) -> R,
 {
-    let guard = GLOBAL_ROUTES.read();
+    let guard = GLOBAL_ROUTES.read().unwrap_or_else(|e| e.into_inner());
     let bytes = guard
         .as_ref()
         .and_then(|c| c.routes.get(route_id as usize))
@@ -110,7 +109,7 @@ pub fn with_upstream_bytes<F, R>(upstream_id: u16, f: F) -> R
 where
     F: FnOnce(&[u8]) -> R,
 {
-    let guard = GLOBAL_UPSTREAMS.read();
+    let guard = GLOBAL_UPSTREAMS.read().unwrap_or_else(|e| e.into_inner());
     let bytes = guard
         .as_ref()
         .and_then(|c| c.upstreams.get(upstream_id as usize))

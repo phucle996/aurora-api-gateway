@@ -129,6 +129,7 @@ aurora_req_body_t      *ngx_http_gateway_ensure_req_body(ngx_http_request_t *r,
 aurora_egress_buf_t    *ngx_http_gateway_ensure_egress_buf(ngx_http_request_t *r,
                                                            ngx_http_gateway_ctx_t *ctx);
 ngx_str_t               ngx_http_gateway_extract_host(const ngx_http_request_t *r);
+void                    ngx_http_gateway_extract_ip16(const ngx_connection_t *c, uint8_t out[16]);
 
 void ngx_http_gateway_collect_headers(ngx_pool_t *pool,
                                       const ngx_list_t *list,

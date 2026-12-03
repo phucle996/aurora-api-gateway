@@ -28,6 +28,24 @@ fn probe_available_cores() -> usize {
         return (quota as usize / period as usize).max(1);
     }
 
+    allowed_core_count()
+}
+
+pub fn allowed_core_count() -> usize {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: `cpu_set_t` is POD and `sched_getaffinity(0, ...)` queries the calling process.
+        unsafe {
+            let mut set: libc::cpu_set_t = std::mem::zeroed();
+            if libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut set) == 0 {
+                let n = libc::CPU_COUNT(&set) as usize;
+                if n > 0 {
+                    return n;
+                }
+            }
+        }
+    }
+
     std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1)

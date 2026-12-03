@@ -292,8 +292,7 @@ static AURORA_NOINLINE ngx_int_t execute_ingress_phase(ngx_http_request_t *r,
     in.req_body_sha256 = (rb->flags & AURORA_BODY_HAS_SHA256) ? rb->sha256 : NULL;
   }
   if (AURORA_LIKELY(r->connection != NULL)) {
-    in.client_ip     = r->connection->addr_text.data;
-    in.client_ip_len = r->connection->addr_text.len;
+    ngx_http_gateway_extract_ip16(r->connection, in.client_ip);
 #if (NGX_HTTP_SSL)
     if (r->connection->ssl != NULL) {
       in.in_flags |= AURORA_INGRESS_IN_HTTPS;

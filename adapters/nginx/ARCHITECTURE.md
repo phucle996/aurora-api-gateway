@@ -6,13 +6,13 @@ The module is organized into seven single-owner C11 units wired in [config](./co
 
 | Unit | Owns | Memory / State Lifetime |
 |---|---|---|
-| [module.c](./src/module.c) | Module descriptor, directives, master/worker lifecycle, ABI `8` check, OpenSSL ClientHello hook registration, `50 ms` policy/clock sync timer | Cycle pool (loc conf); worker `.bss` timer (`128 B`) |
-| [ctx.c](./src/ctx.c) | Per-request `ngx_http_gateway_ctx_t` (`80 B`), lazy cold sidecars (`req_body`, `egress_buf`), `r->pool` bump allocator, pool cleanup lease release, host extraction, monotonic-to-Unix clock anchor, SplitMix64 `request_id` minting (`ngx_worker` + `g_req_seq`) | `r->pool` arena; worker `.bss` clock anchor & seq (`32 B`); zero heap `malloc`/`free` |
+| [module.c](./src/module.c) | Module descriptor, directives, master/worker lifecycle, ABI `9` check, OpenSSL ClientHello hook registration, `50 ms` policy/clock sync timer | Cycle pool (loc conf); worker `.bss` timer (`128 B`) |
+| [ctx.c](./src/ctx.c) | Per-request `ngx_http_gateway_ctx_t` (`80 B`), lazy cold sidecars (`req_body`, `egress_buf`), `r->pool` bump allocator, pool cleanup lease release, host & binary `client_ip[16]` (`c->sockaddr`) extraction, monotonic-to-Unix clock anchor, SplitMix64 `request_id` minting (`ngx_worker` + `g_req_seq`) | `r->pool` arena; worker `.bss` clock anchor & seq (`32 B`); zero heap `malloc`/`free` |
 | [fingerprint.c](./src/fingerprint.c) | OpenSSL `ClientHello` FoxIO JA4 (`u64` FNV-1a) + 16-bit `tls_traits` extractor (`1x/TLS conn`) and HTTP/2 16-bit `wire_traits` reader (paired with [nginx-aurora-fingerprint.patch](../../scripts/patches/nginx-aurora-fingerprint.patch)) | Stack-only buffers (`0` heap allocs); cached on `c->ssl` & `h2c` |
 | [headers.c](./src/headers.c) | `ngx_list_t -> AuroraHeader` collection, saturating length clamps, overflow spill, anti-smuggling invalidation, response header shortcut sync | Caller stack (`64 x 40 B`), cold aligned `r->pool` spill when `> 64` headers |
 | [phase_ingress.c](./src/phase_ingress.c) | `NGX_HTTP_ACCESS_PHASE`, request body filter (bounded `32 KiB` prefix + streaming SHA-256), short-circuit finalization, URI rewrite, `$gateway_upstream` | Zero-frame entry gates; full FFI outcome isolated in `AURORA_NOINLINE` frame |
 | [phase_egress.c](./src/phase_egress.c) | Output header & body filters, delayed header flush, bounded in-memory body buffering with fail-open streaming | Zero-frame entry gates; `HEAD`/`BODY` FFI frames isolated via `AURORA_NOINLINE` |
-| [phase_log.c](./src/phase_log.c) | `NGX_HTTP_LOG_PHASE` duration/retry accounting and `aurora_phase_log` dispatch | Stack `AuroraLogInput` (`136 B`); zero `r->pool` allocations |
+| [phase_log.c](./src/phase_log.c) | `NGX_HTTP_LOG_PHASE` duration/retry accounting and `aurora_phase_log` dispatch | Stack `AuroraLogInput` (`128 B`); zero `r->pool` allocations |
 
 ---
 
@@ -26,9 +26,9 @@ All FFI struct sizes and critical offsets are checked at compile time on `LP64` 
 | `ngx_http_gateway_loc_conf_t` | **24 B** | `enabled` (`ngx_flag_t`) + `default_upstream` (`ngx_str_t`). |
 | `AuroraHeader` | **40 B** | 8-byte aligned; `{name, value, lowcase_name, name_len, value_len, op, _pad[3]}`. |
 | `AuroraSha256Ctx` | **256 B** | Opaque POD allocated lazily in `aurora_req_body_t` only when a route requests payload SHA-256. |
-| `AuroraIngressInput` / `Outcome` | **176 B** / **2,672 B** | `now_unix_nanos` @144, `request_id` @152, `ja4` @160, `tls_traits` @168, `wire_traits` @170; `headers[64]` @112. |
+| `AuroraIngressInput` / `Outcome` | **176 B** / **2,672 B** | `client_ip[16]` @32, `now_unix_nanos` @144, `request_id` @152, `ja4` @160, `tls_traits` @168, `wire_traits` @170; `headers[64]` @112. |
 | `AuroraEgressInput` / `Outcome` | **168 B** / **2,592 B** | `now_unix_nanos` @160; `headers[64]` @16, `out_body` @2576. |
-| `AuroraLogInput` | **128 B** | Exact `2 x 64 B` cachelines; `gateway_duration_ns` @120. |
+| `AuroraLogInput` | **128 B** | Exact `2 x 64 B` cachelines; `client_ip[16]` @80, `gateway_duration_ns` @120. |
 
 ### Why These Trade-Offs
 

@@ -1,80 +1,60 @@
-//! Layer 7 HTTP Response Models (`aurora_engine::l7::response`).
-//!
-//! ```text
-//!   Ingress short-circuit ──► Action::Respond(LocalResponse { status, version, body })
-//!                             (reply headers emitted on req.headers via HEADER_FLAG_BYPASS)
-//!   Egress upstream path  ──► L7Response<'a> { status, version, headers: HeaderView<'a>, body }
-//! ```
+use std::borrow::Cow;
 
-use http::{StatusCode, Version};
+use super::request::HttpVersion;
+use crate::header::{HeaderLookupKey, HeaderView, RawHeader};
 
-use super::request::Body;
-use crate::header::{HeaderLookupKey, HeaderView};
-
-/// Lightweight ingress short-circuit response returned via `Action::Respond`.
-/// Response headers for this reply live in the phase `HeaderOpBuf` with `HEADER_FLAG_BYPASS`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalResponse {
-    pub status: StatusCode,
-    pub version: Version,
-    pub body: Body,
+    pub status: u16,
+    pub body: Cow<'static, [u8]>,
 }
 
 impl LocalResponse {
     #[inline]
-    pub fn new(status: StatusCode, version: Version, body: Body) -> Self {
+    pub const fn empty(status: u16) -> Self {
         Self {
             status,
-            version,
-            body,
+            body: Cow::Borrowed(&[]),
         }
     }
 
     #[inline]
-    pub fn empty(status: StatusCode) -> Self {
+    pub const fn from_static(status: u16, body: &'static [u8]) -> Self {
         Self {
             status,
-            version: Version::HTTP_11,
-            body: Body::Empty,
+            body: Cow::Borrowed(body),
         }
     }
 
     #[inline]
-    pub fn from_bytes(status: StatusCode, bytes: impl Into<bytes::Bytes>) -> Self {
+    pub fn from_vec(status: u16, body: Vec<u8>) -> Self {
         Self {
             status,
-            version: Version::HTTP_11,
-            body: Body::Bytes(bytes.into()),
+            body: Cow::Owned(body),
         }
     }
 
-    /// Zero-allocation static JSON error response (`application/json` by default in FFI).
-    #[inline]
-    pub fn json_error(status: StatusCode, body: &'static [u8]) -> Self {
-        Self {
-            status,
-            version: Version::HTTP_11,
-            body: Body::Bytes(bytes::Bytes::from_static(body)),
-        }
+    #[inline(always)]
+    pub fn body_slice(&self) -> &[u8] {
+        self.body.as_ref()
     }
 }
 
-/// Egress HTTP response view pairing borrowed upstream headers with directive mutations.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct L7Response<'a> {
-    pub status: StatusCode,
-    pub version: Version,
+    pub status: u16,
+    pub version: HttpVersion,
     pub headers: HeaderView<'a>,
-    pub body: Body,
+    pub body: Cow<'a, [u8]>,
 }
 
 impl<'a> L7Response<'a> {
     #[inline]
     pub fn new(
-        status: StatusCode,
-        version: Version,
+        status: u16,
+        version: HttpVersion,
         headers: impl Into<HeaderView<'a>>,
-        body: Body,
+        body: Cow<'a, [u8]>,
     ) -> Self {
         Self {
             status,
@@ -85,47 +65,41 @@ impl<'a> L7Response<'a> {
     }
 
     #[inline]
-    pub fn empty(status: StatusCode) -> Self {
+    pub fn empty(status: u16) -> Self {
         Self {
             status,
-            version: Version::HTTP_11,
+            version: HttpVersion::Http11,
             headers: HeaderView::empty(),
-            body: Body::Empty,
+            body: Cow::Borrowed(&[]),
         }
     }
 
     #[inline]
-    pub fn from_bytes(status: StatusCode, bytes: impl Into<bytes::Bytes>) -> Self {
+    pub fn from_slice(status: u16, body: &'a [u8]) -> Self {
         Self {
             status,
-            version: Version::HTTP_11,
+            version: HttpVersion::Http11,
             headers: HeaderView::empty(),
-            body: Body::Bytes(bytes.into()),
+            body: Cow::Borrowed(body),
         }
     }
 
-    /// Initializes an `L7Response` directly in caller storage so its `HeaderView` is never moved by value.
-    ///
     /// # Safety
     /// `dst` must point to valid writable storage aligned for `L7Response<'a>`.
     #[inline]
     pub unsafe fn init_at(
         dst: *mut Self,
-        status: StatusCode,
-        version: Version,
-        base_headers: &'a [crate::header::RawHeader<'a>],
-        ingress_time_nanos: u64,
-        body: Body,
+        status: u16,
+        version: HttpVersion,
+        base_headers: &'a [RawHeader<'a>],
+        body: &'a [u8],
     ) {
+        // SAFETY: Caller guarantees `dst` is valid and aligned for `L7Response<'a>`.
         unsafe {
             std::ptr::addr_of_mut!((*dst).status).write(status);
             std::ptr::addr_of_mut!((*dst).version).write(version);
-            HeaderView::init_at(
-                std::ptr::addr_of_mut!((*dst).headers),
-                base_headers,
-                ingress_time_nanos,
-            );
-            std::ptr::addr_of_mut!((*dst).body).write(body);
+            HeaderView::init_at(std::ptr::addr_of_mut!((*dst).headers), base_headers);
+            std::ptr::addr_of_mut!((*dst).body).write(Cow::Borrowed(body));
         }
     }
 

@@ -5,12 +5,12 @@
 //! - Readers inspect `seq` (odd = write in progress), copy bytes out of the active bank into a local buffer,
 //!   verify `seq` stability (`fence(Acquire)`), and verify `crc32fast::hash`.
 
-use parking_lot::Mutex;
 use std::ffi::CString;
 use std::fs::File;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::AsRawFd;
 use std::ptr::{NonNull, copy_nonoverlapping};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
 
 /// Canonical node-local A/B SHM file shared by `aurora-control-worker` and NGINX workers.
@@ -226,7 +226,7 @@ impl BundleShmWriter {
             return Err(ShmError::TooLarge);
         }
 
-        let _guard = WRITER_LOCK.lock();
+        let _guard = WRITER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
         let file = std::fs::OpenOptions::new()
             .read(true)

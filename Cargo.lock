@@ -174,15 +174,9 @@ dependencies = [
 name = "aurora-engine"
 version = "0.1.0"
 dependencies = [
- "bytes",
  "crc32fast",
- "http",
  "libc",
- "parking_lot",
- "rustls",
  "serde",
- "serde_json",
- "thiserror",
 ]
 
 [[package]]
@@ -216,8 +210,6 @@ dependencies = [
  "aurora-engine",
  "aurora-observability",
  "aurora-plugin",
- "bytes",
- "http",
  "libc",
  "parking_lot",
  "serde_json",

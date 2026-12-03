@@ -122,3 +122,26 @@ ngx_str_t ngx_http_gateway_extract_host(const ngx_http_request_t *r) {
   ngx_str_t empty = {0, NULL};
   return empty;
 }
+
+void ngx_http_gateway_extract_ip16(const ngx_connection_t *c, uint8_t out[16]) {
+  if (AURORA_UNLIKELY(c == NULL || c->sockaddr == NULL)) {
+    ngx_memzero(out, 16);
+    return;
+  }
+  if (AURORA_LIKELY(c->sockaddr->sa_family == AF_INET)) {
+    const struct sockaddr_in *sin = (const struct sockaddr_in *)c->sockaddr;
+    ngx_memzero(out, 10);
+    out[10] = 0xffU;
+    out[11] = 0xffU;
+    ngx_memcpy(out + 12, &sin->sin_addr, 4);
+    return;
+  }
+#if (NGX_HAVE_INET6)
+  if (c->sockaddr->sa_family == AF_INET6) {
+    const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *)c->sockaddr;
+    ngx_memcpy(out, &sin6->sin6_addr, 16);
+    return;
+  }
+#endif
+  ngx_memzero(out, 16);
+}

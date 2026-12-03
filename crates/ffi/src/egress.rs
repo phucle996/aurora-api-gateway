@@ -8,11 +8,9 @@ use crate::marshal::{
     DropInPlace, RawHeaderStorage, c_slice, emit_directives, fallback_unix_nanos, record_ffi_error,
 };
 use aurora_engine::header::HeaderView;
-use aurora_engine::{Body, L7Response, RequestState};
+use aurora_engine::{HttpVersion, L7Response, RequestState};
 use aurora_observability::global_metrics_ref;
 use aurora_plugin::{CompiledGatewaySpace, CompiledRoutePlan, EGRESS_FLAG_BODY};
-use bytes::Bytes;
-use http::{StatusCode, Version};
 use std::mem::MaybeUninit;
 
 /// # Safety
@@ -108,7 +106,7 @@ unsafe fn run_egress_plugins(
         fallback_unix_nanos()
     };
     let mut req_hdr_slot = MaybeUninit::<HeaderView<'_>>::uninit();
-    unsafe { HeaderView::init_at(req_hdr_slot.as_mut_ptr(), req_raw.as_slice(), egress_nanos) };
+    unsafe { HeaderView::init_at(req_hdr_slot.as_mut_ptr(), req_raw.as_slice()) };
     let _req_hdr_guard = DropInPlace(req_hdr_slot.as_mut_ptr());
     let req_headers = unsafe { req_hdr_slot.assume_init_ref() };
 
@@ -127,7 +125,11 @@ unsafe fn run_egress_plugins(
         resp_raw.push_synthetic(b"content-encoding", b"identity");
     }
 
-    let status = StatusCode::from_u16(input.upstream_status).unwrap_or(StatusCode::OK);
+    let status = if input.upstream_status == 0 {
+        200
+    } else {
+        input.upstream_status
+    };
 
     let stage_ctx = EgressStageCtx {
         space,
@@ -137,7 +139,6 @@ unsafe fn run_egress_plugins(
         req_headers,
         resp_raw: resp_raw.as_slice(),
         status,
-        egress_nanos,
     };
 
     match input.stage {
@@ -154,8 +155,7 @@ struct EgressStageCtx<'a, 'b> {
     req_state: &'a RequestState,
     req_headers: &'a HeaderView<'b>,
     resp_raw: &'a [aurora_engine::RawHeader<'b>],
-    status: StatusCode,
-    egress_nanos: u64,
+    status: u16,
 }
 
 #[inline(never)]
@@ -170,10 +170,9 @@ unsafe fn run_egress_head(
         L7Response::init_at(
             resp_slot.as_mut_ptr(),
             ctx.status,
-            Version::HTTP_11,
+            HttpVersion::Http11,
             ctx.resp_raw,
-            ctx.egress_nanos,
-            Body::Empty,
+            &[],
         );
     }
     let _resp_guard = DropInPlace(resp_slot.as_mut_ptr());
@@ -233,20 +232,14 @@ unsafe fn run_egress_body(
     ctx: &EgressStageCtx<'_, '_>,
 ) -> u32 {
     let raw_body = unsafe { c_slice(input.body, input.body_len) };
-    let initial_body = if raw_body.is_empty() {
-        Body::Empty
-    } else {
-        Body::Bytes(Bytes::copy_from_slice(raw_body))
-    };
     let mut resp_slot = MaybeUninit::<L7Response<'_>>::uninit();
     unsafe {
         L7Response::init_at(
             resp_slot.as_mut_ptr(),
             ctx.status,
-            Version::HTTP_11,
+            HttpVersion::Http11,
             ctx.resp_raw,
-            ctx.egress_nanos,
-            initial_body,
+            raw_body,
         );
     }
     let _resp_guard = DropInPlace(resp_slot.as_mut_ptr());
@@ -254,8 +247,10 @@ unsafe fn run_egress_body(
     ctx.space
         .run_egress_body(ctx.plan_id, ctx.req_state, ctx.req_headers, resp);
 
-    let new_body = resp.body.as_slice();
-    let body_changed = new_body.len() != raw_body.len() || new_body != raw_body;
+    let new_body = resp.body.as_ref();
+    let body_changed = matches!(resp.body, std::borrow::Cow::Owned(_))
+        || new_body.len() != raw_body.len()
+        || new_body != raw_body;
     let mut mutated = false;
 
     if body_changed {

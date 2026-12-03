@@ -1,6 +1,6 @@
 use libc::c_void;
 
-pub const AURORA_ABI_VERSION: u32 = 8;
+pub const AURORA_ABI_VERSION: u32 = 9;
 pub const AURORA_MAX_HEADERS: usize = 64;
 
 pub const AURORA_INGRESS_ALLOW: u32 = 0;
@@ -76,8 +76,7 @@ pub struct AuroraIngressInput {
     pub in_headers_count: u32,
     pub in_flags: u32,
 
-    pub client_ip: *const u8,
-    pub client_ip_len: usize,
+    pub client_ip: [u8; 16],
     pub host: *const u8,
     pub host_len: usize,
     pub path: *const u8,
@@ -183,8 +182,7 @@ pub struct AuroraLogInput {
     pub host_len: usize,
     pub path: *const u8,
     pub path_len: usize,
-    pub client_ip: *const u8,
-    pub client_ip_len: usize,
+    pub client_ip: [u8; 16],
     pub request_id: u64,
     pub ingress_time_nanos: u64,
     pub upstream_duration_ns: u64,

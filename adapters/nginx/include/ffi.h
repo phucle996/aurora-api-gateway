@@ -4,7 +4,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define AURORA_ABI_VERSION 8
+#define AURORA_ABI_VERSION 9
 #define AURORA_MAX_HEADERS 64
 
 #define AURORA_INGRESS_ALLOW 0
@@ -97,8 +97,7 @@ typedef struct {
   uint32_t            in_headers_count;
   uint32_t            in_flags;
 
-  const uint8_t      *client_ip;
-  size_t              client_ip_len;
+  uint8_t             client_ip[16];
   const uint8_t      *host;
   size_t              host_len;
   const uint8_t      *path;
@@ -200,8 +199,7 @@ typedef struct {
   size_t         host_len;
   const uint8_t *path;
   size_t         path_len;
-  const uint8_t *client_ip;
-  size_t         client_ip_len;
+  uint8_t        client_ip[16];
   uint64_t       request_id;
   uint64_t       ingress_time_nanos;
   uint64_t       upstream_duration_ns;

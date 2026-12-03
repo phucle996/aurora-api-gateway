@@ -10,15 +10,15 @@ use crate::marshal::{
     fallback_unix_nanos, record_ffi_error,
 };
 use aurora_engine::request_id::format_hex32_bytes;
-use aurora_engine::{Action, Body, L7Request, LocalResponse, X_REQUEST_ID};
+use aurora_engine::{
+    Action, HttpMethod, HttpVersion, L7Request, L7RequestInit, LocalResponse, RequestState,
+    X_REQUEST_ID_NAME,
+};
 use aurora_observability::global_metrics_ref;
 use aurora_plugin::CompiledGatewaySpace;
 use aurora_plugin::ingress::hmac_auth::canonical::{
     streaming_sha256_finish, streaming_sha256_init, streaming_sha256_update,
 };
-use bytes::{BufMut, Bytes, BytesMut};
-use http::uri::PathAndQuery;
-use http::{Method, Uri, Version};
 use std::mem::MaybeUninit;
 
 /// # Safety
@@ -159,7 +159,7 @@ unsafe fn finish_passthrough(
         emit_single_header(
             input.alloc_ctx,
             input.alloc_fn,
-            X_REQUEST_ID.as_str().as_bytes(),
+            X_REQUEST_ID_NAME,
             req_id_hdr,
             &mut out.headers,
             &mut out.headers_count,
@@ -246,7 +246,7 @@ unsafe fn emit_bad_request(
         emit_single_header(
             input.alloc_ctx,
             input.alloc_fn,
-            X_REQUEST_ID.as_str().as_bytes(),
+            X_REQUEST_ID_NAME,
             req_id_hdr,
             &mut out.headers,
             &mut out.headers_count,
@@ -264,7 +264,7 @@ unsafe fn handle_respond_action(
     out: &mut AuroraIngressOutcome,
 ) -> u32 {
     out.action = AURORA_INGRESS_RESPOND;
-    let status = resp.status.as_u16();
+    let status = resp.status;
     out.respond_status = status as u32;
     out.www_authenticate =
         u8::from(status == 401 && req.headers.bypass_get("www-authenticate").is_none());
@@ -291,7 +291,7 @@ unsafe fn handle_respond_action(
         global_metrics_ref().ingress_reject();
     }
 
-    let body_bytes = resp.body.as_slice();
+    let body_bytes = resp.body_slice();
     if let Some(ct) = req.headers.bypass_get("content-type") {
         let Ok((cp, cl)) = (unsafe { alloc_and_copy(input.alloc_ctx, input.alloc_fn, ct) }) else {
             return 1;
@@ -348,13 +348,12 @@ unsafe fn run_ingress_plugins(ctx: &IngressExecCtx<'_>, out: &mut AuroraIngressO
     let ingress_ns = ctx.ingress_ns;
     let req_id_hdr = ctx.req_id_hdr;
 
-    let method = Method::from_bytes(unsafe { c_slice(input.method, input.method_len) })
-        .unwrap_or(Method::GET);
+    let method = HttpMethod::from_bytes(unsafe { c_slice(input.method, input.method_len) });
     let query_bytes = unsafe { c_slice(input.query, input.query_len) };
-
-    let Ok(uri) = build_ingress_uri(path_bytes, query_bytes) else {
+    let path_clean = if path_bytes.is_empty() { b"/".as_slice() } else { path_bytes };
+    if path_clean[0] != b'/' || path_clean.iter().any(|&b| b <= 0x20 || b == 0x7f) {
         return unsafe { emit_bad_request(input, out, req_id_hdr) };
-    };
+    }
 
     let mut raw_slot = MaybeUninit::<RawHeaderStorage<'_>>::uninit();
     unsafe { RawHeaderStorage::init_at(raw_slot.as_mut_ptr()) };
@@ -363,44 +362,47 @@ unsafe fn run_ingress_plugins(ctx: &IngressExecCtx<'_>, out: &mut AuroraIngressO
     unsafe { raw_storage.load(input.in_headers, input.in_headers_count) };
     raw_storage.push_synthetic(b"host", host_bytes);
 
-    let req_body_bytes = unsafe { c_slice(input.req_body, input.req_body_len) };
-    let body = if req_body_bytes.is_empty() {
-        Body::Empty
-    } else {
-        let cap = req_body_bytes.len().min(AURORA_INGRESS_MAX_BODY_BYTES);
-        Body::Bytes(Bytes::copy_from_slice(&req_body_bytes[..cap]))
-    };
+    let req_body_raw = unsafe { c_slice(input.req_body, input.req_body_len) };
+    let body_cap = req_body_raw.len().min(AURORA_INGRESS_MAX_BODY_BYTES);
+    let body = &req_body_raw[..body_cap];
 
-    let http_version = match (input.in_flags & AURORA_INGRESS_IN_HTTP_VER_MASK)
-        >> AURORA_INGRESS_IN_HTTP_VER_SHIFT
-    {
-        2 => Version::HTTP_2,
-        3 => Version::HTTP_3,
-        _ => Version::HTTP_11,
-    };
+    let http_version = HttpVersion::from_u8(
+        ((input.in_flags & AURORA_INGRESS_IN_HTTP_VER_MASK) >> AURORA_INGRESS_IN_HTTP_VER_SHIFT)
+            as u8,
+    );
+
+    let mut state = RequestState::new(((ingress_ns as u128) << 64) | (input.request_id as u128));
+    state.ingress_time_nanos = ingress_ns;
+    state.client_ip = u128::from_be_bytes(input.client_ip);
+    state.ja4 = input.ja4;
+    state.tls_traits = input.tls_traits;
+    state.wire_traits = input.wire_traits;
+    state.method = method;
+    state.is_tls = (input.in_flags & AURORA_INGRESS_IN_HTTPS) != 0;
+    state.route_id = u16::try_from(plan_id).unwrap_or(u16::MAX);
 
     let mut req_slot = MaybeUninit::<L7Request<'_>>::uninit();
     unsafe {
         L7Request::init_at(
             req_slot.as_mut_ptr(),
-            method,
-            uri,
-            http_version,
-            raw_storage.as_slice(),
-            ingress_ns,
-            body,
+            L7RequestInit {
+                method,
+                version: http_version,
+                host: host_bytes,
+                path: path_clean,
+                query: query_bytes,
+                base_headers: raw_storage.as_slice(),
+                body,
+                state,
+            },
         );
     }
     let _req_guard = DropInPlace(req_slot.as_mut_ptr());
     let req = unsafe { req_slot.assume_init_mut() };
-    req.state.request_id = ((ingress_ns as u128) << 64) | (input.request_id as u128);
-    req.state.ja4 = input.ja4;
-    req.state.tls_traits = input.tls_traits;
-    req.state.wire_traits = input.wire_traits;
-    req.headers.insert("x-request-id", req_id_hdr);
+    req.headers.insert(X_REQUEST_ID_NAME, req_id_hdr);
     req.body_truncated = compute_body_truncated(
         input.in_flags,
-        req_body_bytes.len(),
+        req_body_raw.len(),
         input.content_length,
         req.body.len(),
     );
@@ -410,10 +412,6 @@ unsafe fn run_ingress_plugins(ctx: &IngressExecCtx<'_>, out: &mut AuroraIngressO
         unsafe { std::ptr::copy_nonoverlapping(input.req_body_sha256, digest.as_mut_ptr(), 32) };
         req.body_sha256 = Some(digest);
     }
-    let client_ip_bytes = unsafe { c_slice(input.client_ip, input.client_ip_len) };
-    req.state.client_ip = aurora_engine::lut::ip::parse_ip_u128(client_ip_bytes).unwrap_or(0);
-    req.state.is_tls = (input.in_flags & AURORA_INGRESS_IN_HTTPS) != 0;
-    req.state.route_id = u16::try_from(plan_id).unwrap_or(u16::MAX);
 
     let (mut action, chosen_upstream) = space.run_ingress(plan_id, req);
     while let Action::Delay { and_then, .. } = action {
@@ -432,13 +430,9 @@ unsafe fn run_ingress_plugins(ctx: &IngressExecCtx<'_>, out: &mut AuroraIngressO
                 out.target_upstream = p;
                 out.target_upstream_len = l;
             }
-            let orig_p = if path_bytes.is_empty() { b"/".as_slice() } else { path_bytes };
-            let new_pq = req.uri.path_and_query().map(|pq| pq.as_str()).unwrap_or("/");
-            let uri_changed = req.uri.path().as_bytes() != orig_p
-                || req.uri.query().map(str::as_bytes).unwrap_or(&[]) != query_bytes;
-            if uri_changed {
+            if let Some(ref rw) = req.rewrite_uri {
                 let Ok((p, l)) =
-                    (unsafe { alloc_and_copy(input.alloc_ctx, input.alloc_fn, new_pq.as_bytes()) })
+                    (unsafe { alloc_and_copy(input.alloc_ctx, input.alloc_fn, rw.as_bytes()) })
                 else {
                     return 1;
                 };
@@ -475,35 +469,6 @@ fn compute_body_truncated(
     (in_flags & AURORA_INGRESS_IN_BODY_TRUNCATED) != 0
         || raw_len > AURORA_INGRESS_MAX_BODY_BYTES
         || content_length > captured_len as u64
-}
-
-fn build_ingress_uri(path: &[u8], query: &[u8]) -> Result<Uri, ()> {
-    let p_clean = if path.is_empty() { b"/".as_slice() } else { path };
-    if p_clean == b"/" && query.is_empty() {
-        return Ok(Uri::from_static("/"));
-    }
-    let cap = if query.is_empty() {
-        p_clean.len()
-    } else {
-        p_clean
-            .len()
-            .checked_add(1)
-            .and_then(|n| n.checked_add(query.len()))
-            .ok_or(())?
-    };
-    let mut buf = BytesMut::with_capacity(cap);
-    buf.put_slice(p_clean);
-    if !query.is_empty() {
-        buf.put_u8(b'?');
-        buf.put_slice(query);
-    }
-    let pq = PathAndQuery::from_maybe_shared(buf.freeze()).map_err(|_| ())?;
-    if !pq.path().starts_with('/') {
-        return Err(());
-    }
-    let mut parts = http::uri::Parts::default();
-    parts.path_and_query = Some(pq);
-    Uri::from_parts(parts).map_err(|_| ())
 }
 
 #[cfg(test)]

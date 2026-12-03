@@ -39,7 +39,6 @@ unsafe fn emit_telemetry_record(
         fallback_unix_nanos()
     };
     let method_b = unsafe { c_slice(input.method, input.method_len) };
-    let client_b = unsafe { c_slice(input.client_ip, input.client_ip_len) };
     let host_b = unsafe { c_slice(input.host, input.host_len) };
     let path_b = unsafe { c_slice(input.path, input.path_len) };
 
@@ -59,7 +58,7 @@ unsafe fn emit_telemetry_record(
     } else {
         0
     };
-    tr.peer_ip = aurora_engine::lut::ip::parse_ip_u128(client_b).unwrap_or(0);
+    tr.peer_ip = u128::from_be_bytes(input.client_ip);
     let is_tls = (input.flags & AURORA_LOG_FLAG_TLS) != 0;
     let host_str = std::str::from_utf8(host_b).ok();
     let path_str = std::str::from_utf8(path_b).unwrap_or("/");

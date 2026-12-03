@@ -17,11 +17,9 @@
 //!     └─ Reject   ──► iter_bypass_directives()     ──► NGINX r->headers_out (1-bit bypass)
 //! ```
 
+use std::borrow::Cow;
 use std::mem::MaybeUninit;
 
-use http::header::HeaderName;
-
-pub const X_REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
 pub const X_REQUEST_ID_NAME: &[u8] = b"x-request-id";
 
 const TAG_HASH_MASK: u64 = (1u64 << 63) - 1;
@@ -53,11 +51,10 @@ pub const fn header_key(name: &[u8]) -> u64 {
     if masked == 0 { 1 } else { masked }
 }
 
-/// Pre-hashed HTTP header identifier compiled once during configuration load.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HeaderKey {
     pub hash64: u64,
-    pub name: HeaderName,
+    pub name: Cow<'static, [u8]>,
 }
 
 impl HeaderKey {
@@ -65,24 +62,26 @@ impl HeaderKey {
     pub const fn from_static(lower_ascii: &'static str) -> Self {
         Self {
             hash64: header_key(lower_ascii.as_bytes()),
-            name: HeaderName::from_static(lower_ascii),
+            name: Cow::Borrowed(lower_ascii.as_bytes()),
         }
     }
 
     #[inline]
-    pub fn from_name(name: HeaderName) -> Self {
-        let hash64 = header_key(name.as_str().as_bytes());
-        Self { hash64, name }
+    pub fn from_bytes(name: &[u8]) -> Self {
+        let lower: Vec<u8> = name.iter().map(u8::to_ascii_lowercase).collect();
+        let hash64 = header_key(&lower);
+        Self {
+            hash64,
+            name: Cow::Owned(lower),
+        }
     }
 
     #[inline(always)]
     pub fn as_bytes(&self) -> &[u8] {
-        self.name.as_str().as_bytes()
+        self.name.as_ref()
     }
 }
 
-/// Trait unifying static lowercase bytes, `&str`, `&HeaderName`, and pre-hashed `&HeaderKey`
-/// for zero-allocation header lookup and directive emission.
 pub trait HeaderLookupKey {
     fn key_bytes(&self) -> &[u8];
     fn is_pre_lowercased(&self) -> bool {
@@ -96,7 +95,7 @@ pub trait HeaderLookupKey {
 impl HeaderLookupKey for HeaderKey {
     #[inline(always)]
     fn key_bytes(&self) -> &[u8] {
-        self.name.as_str().as_bytes()
+        self.name.as_ref()
     }
     #[inline(always)]
     fn is_pre_lowercased(&self) -> bool {
@@ -111,7 +110,7 @@ impl HeaderLookupKey for HeaderKey {
 impl HeaderLookupKey for &HeaderKey {
     #[inline(always)]
     fn key_bytes(&self) -> &[u8] {
-        self.name.as_str().as_bytes()
+        self.name.as_ref()
     }
     #[inline(always)]
     fn is_pre_lowercased(&self) -> bool {
@@ -120,28 +119,6 @@ impl HeaderLookupKey for &HeaderKey {
     #[inline(always)]
     fn prehashed(&self) -> Option<u64> {
         Some(self.hash64)
-    }
-}
-
-impl HeaderLookupKey for HeaderName {
-    #[inline(always)]
-    fn key_bytes(&self) -> &[u8] {
-        self.as_str().as_bytes()
-    }
-    #[inline(always)]
-    fn is_pre_lowercased(&self) -> bool {
-        true
-    }
-}
-
-impl HeaderLookupKey for &HeaderName {
-    #[inline(always)]
-    fn key_bytes(&self) -> &[u8] {
-        self.as_str().as_bytes()
-    }
-    #[inline(always)]
-    fn is_pre_lowercased(&self) -> bool {
-        true
     }
 }
 
@@ -538,12 +515,10 @@ impl std::fmt::Debug for HeaderOpBuf {
     }
 }
 
-/// Zero-copy overlay header view pairing immutable NGINX input slices with mutable directives.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HeaderView<'a> {
     base: &'a [RawHeader<'a>],
     ops: HeaderOpBuf,
-    pub ingress_time_nanos: u64,
 }
 
 impl<'a> Default for HeaderView<'a> {
@@ -561,25 +536,23 @@ impl<'a> From<&'a [RawHeader<'a>]> for HeaderView<'a> {
 }
 
 impl<'a> HeaderView<'a> {
-    /// Initializes a `HeaderView` directly inside uninitialized caller storage to avoid 2.6 KiB moves.
-    ///
     /// # Safety
     /// `dst` must point to valid writable storage aligned for `HeaderView<'a>`.
     #[inline(always)]
-    pub unsafe fn init_at(dst: *mut Self, base: &'a [RawHeader<'a>], ingress_time_nanos: u64) {
+    pub unsafe fn init_at(dst: *mut Self, base: &'a [RawHeader<'a>]) {
+        // SAFETY: Caller guarantees `dst` is valid and aligned for `HeaderView<'a>`.
         unsafe {
             std::ptr::addr_of_mut!((*dst).base).write(base);
             HeaderOpBuf::init_at(std::ptr::addr_of_mut!((*dst).ops));
-            std::ptr::addr_of_mut!((*dst).ingress_time_nanos).write(ingress_time_nanos);
         }
     }
 
     #[inline(always)]
     pub fn new(base: &'a [RawHeader<'a>]) -> Self {
-        let nanos = crate::clock::coarse_millis().saturating_mul(1_000_000);
         let mut slot = MaybeUninit::<Self>::uninit();
+        // SAFETY: `slot` is valid stack storage aligned for `HeaderView<'a>`.
         unsafe {
-            Self::init_at(slot.as_mut_ptr(), base, nanos);
+            Self::init_at(slot.as_mut_ptr(), base);
             slot.assume_init()
         }
     }
@@ -590,26 +563,8 @@ impl<'a> HeaderView<'a> {
     }
 
     #[inline(always)]
-    pub fn with_capacity(_capacity: usize) -> Self {
-        Self::empty()
-    }
-
-    #[inline(always)]
-    pub fn reserve(&mut self, _additional: usize) {}
-
-    #[inline(always)]
     pub fn base(&self) -> &'a [RawHeader<'a>] {
         self.base
-    }
-
-    #[inline(always)]
-    pub fn ingress_time_sec(&self) -> u64 {
-        self.ingress_time_nanos / 1_000_000_000
-    }
-
-    #[inline(always)]
-    pub fn set_ingress_time_nanos(&mut self, nanos: u64) {
-        self.ingress_time_nanos = nanos;
     }
 
     #[inline(always)]
