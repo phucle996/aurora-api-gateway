@@ -4,7 +4,6 @@ pub mod bitfield;
 pub mod catalog;
 pub mod clock;
 pub mod context;
-pub mod hardware;
 pub mod header;
 pub mod l7;
 pub mod lifecycle;
@@ -12,6 +11,7 @@ pub mod lut;
 pub mod radix;
 pub mod request_id;
 pub mod shm;
+pub mod sys;
 pub mod tls;
 pub mod worker;
 
@@ -25,7 +25,7 @@ pub use header::{
 };
 pub use l7::{Body, L7Request, L7Response, LocalResponse};
 pub use lifecycle::{Action, Phase};
-pub use lut::{HttpMethod, UaFamily, UaOs};
+pub use lut::HttpMethod;
 pub use radix::*;
 pub use shm::*;
 pub use worker::{

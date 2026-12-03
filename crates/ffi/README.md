@@ -1,6 +1,6 @@
 # Aurora FFI (`aurora-ffi`)
 
-C ABI v6 boundary (`rlib`, `cdylib`, `staticlib`) linking the NGINX C adapter ([adapters/nginx](../../adapters/nginx/README.md)) to Aurora's Rust Dataplane (`aurora-engine`, `aurora-plugin`, `aurora-observability`).
+C ABI v7 boundary (`rlib`, `cdylib`, `staticlib`) linking the NGINX C adapter ([adapters/nginx](../../adapters/nginx/README.md)) to Aurora's Rust Dataplane (`aurora-engine`, `aurora-plugin`, `aurora-observability`).
 
 ```text
 [Master]  aurora_master_init(workers) -> MAP_SHARED metrics + telemetry arenas
@@ -36,13 +36,13 @@ cargo clippy -p aurora-ffi --all-targets --no-deps -- -D warnings
 # Rust FFI hot-path benchmark (benches/ffi_hotpath.rs)
 cargo bench -p aurora-ffi --bench ffi_hotpath
 
-# C ABI v6 _Static_assert + binary SHM smoke harness
+# C ABI v7 _Static_assert + binary SHM smoke harness
 cc -std=gnu11 -O2 -Wall -Wextra -Werror -Iadapters/nginx/include \
   adapters/nginx/tests/ffi_smoke.c target/release/libaurora_ffi.a \
-  -lpthread -ldl -lm -o /tmp/ffi_smoke_v6 && /tmp/ffi_smoke_v6
+  -lpthread -ldl -lm -o /tmp/ffi_smoke_v7 && /tmp/ffi_smoke_v7
 ```
 
 ## Documentation
 
-- [ARCHITECTURE.md](./ARCHITECTURE.md): Module layout, C ABI v6 struct geometry, zero-lock TLS space cache, `r->pool` ownership, fail-closed/fail-open bounds, and release ASM audit.
+- [ARCHITECTURE.md](./ARCHITECTURE.md): Module layout, C ABI v7 struct geometry, zero-lock TLS space cache, `r->pool` ownership, fail-closed/fail-open bounds, and release ASM audit.
 - [adapters/nginx/README.md](../../adapters/nginx/README.md): NGINX module configuration, directives, and C-side phase invariants.

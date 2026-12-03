@@ -455,7 +455,7 @@ impl JwtCache {
         let raw_hot = (hot_budget_bytes / group_bytes).clamp(1, 64);
         let hot_groups = 1usize << raw_hot.ilog2();
 
-        let total_mem = aurora_engine::hardware::global_hardware_topology().memory_bytes;
+        let total_mem = aurora_engine::sys::memory_limit_bytes();
         let dram_ceiling = (total_mem / 50).clamp(4 * 1024 * 1024, MAX_COLD_DRAM_TOTAL_BYTES);
         let per_core_cold_bytes = (dram_ceiling / num_lanes).clamp(64 * 1024, 4 * 1024 * 1024);
         let raw_cold = (per_core_cold_bytes / group_bytes).clamp(4, 1024);

@@ -13,7 +13,7 @@
 use aurora_engine::bitfield::*;
 use aurora_engine::HeaderKey;
 use aurora_engine::lut::HttpMethod;
-use aurora_engine::lut::user_agent::{UA_FAMILY_NAMES, UaFamily};
+use super::user_agent::{UA_FAMILY_NAMES, UaFamily};
 
 use crate::error::PluginError;
 use crate::ingress::bot_detection::config::{BotDetectionConfig, BotRuleConfig, preset_rules};

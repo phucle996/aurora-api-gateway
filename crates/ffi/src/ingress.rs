@@ -9,7 +9,7 @@ use crate::marshal::{
     DropInPlace, RawHeaderStorage, alloc_and_copy, c_slice, emit_directives, emit_single_header,
     fallback_unix_nanos, record_ffi_error,
 };
-use aurora_engine::request_id::{entropy, next_request_id, timestamp_nanos};
+use aurora_engine::request_id::format_hex32_bytes;
 use aurora_engine::{Action, Body, L7Request, LocalResponse, X_REQUEST_ID};
 use aurora_observability::global_metrics_ref;
 use aurora_plugin::CompiledGatewaySpace;
@@ -174,13 +174,11 @@ unsafe fn run_ingress_inner(input: &AuroraIngressInput, out: &mut AuroraIngressO
     } else {
         fallback_unix_nanos()
     };
-    let (req_id_u128, req_id_hdr) = next_request_id(ingress_ns);
-    out.request_id = entropy(req_id_u128);
-    out.ingress_time_nanos = timestamp_nanos(req_id_u128);
+    let req_id_hex = format_hex32_bytes(ingress_ns, input.request_id);
 
     with_active_space(|space| {
         let Some(space) = space else {
-            return unsafe { finish_passthrough(input, out, u32::MAX, req_id_hdr.as_bytes()) };
+            return unsafe { finish_passthrough(input, out, u32::MAX, &req_id_hex) };
         };
 
         out.generation = space.generation;
@@ -188,7 +186,7 @@ unsafe fn run_ingress_inner(input: &AuroraIngressInput, out: &mut AuroraIngressO
         let host_bytes = unsafe { c_slice(input.host, input.host_len) };
         let path_bytes = unsafe { c_slice(input.path, input.path_len) };
         let Some(plan_id) = space.lookup_plan(host_bytes, path_bytes) else {
-            return unsafe { finish_passthrough(input, out, u32::MAX, req_id_hdr.as_bytes()) };
+            return unsafe { finish_passthrough(input, out, u32::MAX, &req_id_hex) };
         };
 
         let plan = &space.plans[plan_id as usize];
@@ -196,7 +194,7 @@ unsafe fn run_ingress_inner(input: &AuroraIngressInput, out: &mut AuroraIngressO
         out.egress_flags = plan.egress_flags;
 
         if plan.ingress_len == 0 {
-            return unsafe { finish_passthrough(input, out, plan_id, req_id_hdr.as_bytes()) };
+            return unsafe { finish_passthrough(input, out, plan_id, &req_id_hex) };
         }
 
         let ctx = IngressExecCtx {
@@ -206,7 +204,7 @@ unsafe fn run_ingress_inner(input: &AuroraIngressInput, out: &mut AuroraIngressO
             host_bytes,
             path_bytes,
             ingress_ns,
-            req_id_hdr: req_id_hdr.as_bytes(),
+            req_id_hdr: &req_id_hex,
         };
         unsafe { run_ingress_plugins(&ctx, out) }
     })
@@ -387,6 +385,7 @@ unsafe fn run_ingress_plugins(ctx: &IngressExecCtx<'_>, out: &mut AuroraIngressO
     }
     let _req_guard = DropInPlace(req_slot.as_mut_ptr());
     let req = unsafe { req_slot.assume_init_mut() };
+    req.state.request_id = ((ingress_ns as u128) << 64) | (input.request_id as u128);
     req.headers.insert("x-request-id", req_id_hdr);
     req.body_truncated = compute_body_truncated(
         input.in_flags,

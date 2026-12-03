@@ -49,13 +49,13 @@ pub const fn max_cache_memory_mb_for(total_memory_bytes: usize) -> usize {
 /// Returns the HTTP cache memory ceiling in bytes derived from `aurora-engine`'s probed RAM/cgroup limit.
 #[inline]
 pub fn max_cache_memory_bytes() -> usize {
-    max_cache_memory_bytes_for(aurora_engine::hardware::global_hardware_topology().memory_bytes())
+    max_cache_memory_bytes_for(aurora_engine::sys::memory_limit_bytes())
 }
 
 /// Returns the HTTP cache memory ceiling in megabytes derived from `aurora-engine`'s probed RAM/cgroup limit.
 #[inline]
 pub fn max_cache_memory_mb() -> usize {
-    max_cache_memory_mb_for(aurora_engine::hardware::global_hardware_topology().memory_bytes())
+    max_cache_memory_mb_for(aurora_engine::sys::memory_limit_bytes())
 }
 
 /// Validates an HTTP header field name against RFC 9110 `token` grammar.
@@ -98,7 +98,7 @@ mod tests {
         assert_eq!(
             max_cache_memory_mb(),
             max_cache_memory_mb_for(
-                aurora_engine::hardware::global_hardware_topology().memory_bytes()
+                aurora_engine::sys::memory_limit_bytes()
             )
         );
     }

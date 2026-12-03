@@ -120,10 +120,7 @@ impl MetricsStore {
     }
 
     pub fn new() -> Self {
-        let detected_cores = aurora_engine::hardware::global_hardware_topology()
-            .cpu
-            .available_cores;
-        Self::with_cores(detected_cores)
+        Self::with_cores(aurora_engine::sys::available_cores())
     }
 
     pub fn single_worker() -> Self {

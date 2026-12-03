@@ -116,6 +116,7 @@ extern ngx_http_request_body_filter_pt  ngx_http_next_request_body_filter;
 
 void                    ngx_http_gateway_sync_clock(void);
 uint64_t                ngx_http_gateway_mono_to_unix_ns(uint64_t mono_ns);
+uint64_t                ngx_http_gateway_next_request_id(void);
 void                   *ngx_http_gateway_pool_alloc(void *alloc_ctx, size_t len);
 ngx_http_gateway_ctx_t *ngx_http_gateway_ensure_ctx(ngx_http_request_t *r);
 aurora_req_body_t      *ngx_http_gateway_ensure_req_body(ngx_http_request_t *r,

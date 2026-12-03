@@ -9,17 +9,16 @@
 
 _Static_assert(sizeof(AuroraHeader) == 40, "AuroraHeader ABI mismatch");
 _Static_assert(sizeof(AuroraSha256Ctx) == 256, "AuroraSha256Ctx ABI mismatch");
-_Static_assert(sizeof(AuroraIngressInput) == 152, "AuroraIngressInput ABI mismatch");
-_Static_assert(sizeof(AuroraIngressOutcome) == 2688, "AuroraIngressOutcome ABI mismatch");
+_Static_assert(sizeof(AuroraIngressInput) == 160, "AuroraIngressInput ABI mismatch");
+_Static_assert(sizeof(AuroraIngressOutcome) == 2672, "AuroraIngressOutcome ABI mismatch");
 _Static_assert(sizeof(AuroraEgressInput) == 168, "AuroraEgressInput ABI mismatch");
 _Static_assert(sizeof(AuroraEgressOutcome) == 2592, "AuroraEgressOutcome ABI mismatch");
 _Static_assert(sizeof(AuroraLogInput) == 128, "AuroraLogInput ABI mismatch");
 _Static_assert(offsetof(AuroraIngressInput, req_body) == 120, "ingress req_body offset mismatch");
 _Static_assert(offsetof(AuroraIngressInput, req_body_sha256) == 136, "ingress req_body_sha256 offset mismatch");
 _Static_assert(offsetof(AuroraIngressInput, now_unix_nanos) == 144, "ingress now_unix_nanos offset mismatch");
-_Static_assert(offsetof(AuroraIngressOutcome, request_id) == 56, "request_id offset mismatch");
-_Static_assert(offsetof(AuroraIngressOutcome, ingress_time_nanos) == 64, "ingress_time_nanos offset mismatch");
-_Static_assert(offsetof(AuroraIngressOutcome, headers) == 128, "ingress headers offset mismatch");
+_Static_assert(offsetof(AuroraIngressInput, request_id) == 152, "ingress request_id offset mismatch");
+_Static_assert(offsetof(AuroraIngressOutcome, headers) == 112, "ingress headers offset mismatch");
 _Static_assert(offsetof(AuroraEgressInput, body) == 128, "egress body offset mismatch");
 _Static_assert(offsetof(AuroraEgressInput, now_unix_nanos) == 160, "egress now_unix_nanos offset mismatch");
 _Static_assert(offsetof(AuroraEgressOutcome, headers) == 16, "egress headers offset mismatch");
@@ -95,14 +94,15 @@ int main(void) {
   in.method        = (const uint8_t *)"GET";
   in.method_len    = 3;
 
+  uint64_t saved_req_id     = 0xfeedfacecafebeefULL;
+  uint64_t saved_ingress_ns = 1750000123456789012ULL;
+  in.now_unix_nanos         = saved_ingress_ns;
+  in.request_id             = saved_req_id;
+
   assert(aurora_phase_ingress(&in, &out) == 0);
   assert(out.action == AURORA_INGRESS_ALLOW);
   assert(out.plan_id == 0);
-  assert(out.request_id != 0);
-  assert(out.ingress_time_nanos != 0);
   assert(out.headers_count >= 2);
-  uint64_t saved_req_id     = out.request_id;
-  uint64_t saved_ingress_ns = out.ingress_time_nanos;
   int      saw_req_id_hdr   = 0;
   for (uint32_t i = 0; i < out.headers_count; i++) {
     if (out.headers[i].name_len == 12
@@ -191,6 +191,6 @@ int main(void) {
 
   aurora_process_exit();
   unlink("/dev/shm/aurora_bundle.shm");
-  printf("ffi_smoke_v6 PASS\n");
+  printf("ffi_smoke_v7 PASS\n");
   return 0;
 }

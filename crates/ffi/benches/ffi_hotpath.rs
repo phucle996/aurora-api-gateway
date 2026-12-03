@@ -111,6 +111,7 @@ fn main() {
         req_body_len: 0,
         req_body_sha256: ptr::null(),
         now_unix_nanos: now_ns,
+        request_id: 0x1234_5678_9abc_def0,
     };
     let allow_in = AuroraIngressInput {
         path: b"/allow".as_ptr(),
@@ -183,7 +184,7 @@ fn main() {
     let mut iout = unsafe { std::mem::zeroed::<AuroraIngressOutcome>() };
     let mut eout = unsafe { std::mem::zeroed::<AuroraEgressOutcome>() };
 
-    println!("| Rust FFI Hot-Path Benchmark (ABI v6)         | Iterations | Time / op |");
+    println!("| Rust FFI Hot-Path Benchmark (ABI v7)         | Iterations | Time / op |");
     println!("|---|---:|---:|");
 
     bench("aurora_policy_generation (TLS cache hit)", 2_000_000, || {

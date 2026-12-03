@@ -1,6 +1,6 @@
 use libc::c_void;
 
-pub const AURORA_ABI_VERSION: u32 = 6;
+pub const AURORA_ABI_VERSION: u32 = 7;
 pub const AURORA_MAX_HEADERS: usize = 64;
 
 pub const AURORA_INGRESS_ALLOW: u32 = 0;
@@ -86,6 +86,7 @@ pub struct AuroraIngressInput {
     pub req_body_len: usize,
     pub req_body_sha256: *const u8,
     pub now_unix_nanos: u64,
+    pub request_id: u64,
 }
 
 #[repr(C)]
@@ -100,8 +101,6 @@ pub struct AuroraIngressOutcome {
     pub target_upstream_len: usize,
     pub rewrite_uri: *const u8,
     pub rewrite_uri_len: usize,
-    pub request_id: u64,
-    pub ingress_time_nanos: u64,
 
     pub respond_status: u32,
     pub egress_flags: u16,
@@ -189,8 +188,8 @@ const _: () = {
 
     assert!(size_of::<AuroraHeader>() == 40);
     assert!(size_of::<AuroraSha256Ctx>() == 256);
-    assert!(size_of::<AuroraIngressInput>() == 152);
-    assert!(size_of::<AuroraIngressOutcome>() == 2688);
+    assert!(size_of::<AuroraIngressInput>() == 160);
+    assert!(size_of::<AuroraIngressOutcome>() == 2672);
     assert!(size_of::<AuroraEgressInput>() == 168);
     assert!(size_of::<AuroraEgressOutcome>() == 2592);
     assert!(size_of::<AuroraLogInput>() == 128);
@@ -198,9 +197,8 @@ const _: () = {
     assert!(offset_of!(AuroraIngressInput, req_body) == 120);
     assert!(offset_of!(AuroraIngressInput, req_body_sha256) == 136);
     assert!(offset_of!(AuroraIngressInput, now_unix_nanos) == 144);
-    assert!(offset_of!(AuroraIngressOutcome, request_id) == 56);
-    assert!(offset_of!(AuroraIngressOutcome, ingress_time_nanos) == 64);
-    assert!(offset_of!(AuroraIngressOutcome, headers) == 128);
+    assert!(offset_of!(AuroraIngressInput, request_id) == 152);
+    assert!(offset_of!(AuroraIngressOutcome, headers) == 112);
     assert!(offset_of!(AuroraEgressInput, body) == 128);
     assert!(offset_of!(AuroraEgressInput, now_unix_nanos) == 160);
     assert!(offset_of!(AuroraEgressOutcome, headers) == 16);

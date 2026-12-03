@@ -10,6 +10,16 @@ _Static_assert(sizeof(ngx_http_gateway_ctx_t) == 80,
 static uint64_t g_mono_to_unix_delta = 0;
 static uint64_t g_clock_min_mono     = 0;
 static uint8_t  g_clock_synced       = 0;
+static uint64_t g_req_seq            = 0;
+
+uint64_t ngx_http_gateway_next_request_id(void) {
+  uint64_t w = ((uint64_t)(uint16_t)ngx_worker ^ 0x517cc1b727220a95ULL);
+  w          = (w << 17) | (w >> (64 - 17));
+  uint64_t z = (++g_req_seq) + w + 0x9e3779b97f4a7c15ULL;
+  z          = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+  z          = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+  return z ^ (z >> 31);
+}
 
 AURORA_COLD void ngx_http_gateway_sync_clock(void) {
   uint64_t rt = aurora_realtime_ns();

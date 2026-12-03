@@ -10,6 +10,7 @@ pub mod arena;
 pub mod compiler;
 pub mod config;
 pub mod plugin;
+pub mod user_agent;
 pub mod validation;
 
 pub use config::{

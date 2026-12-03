@@ -43,24 +43,24 @@ pub struct TlsServerParams {
 }
 
 impl TlsServerParams {
-    /// Creates parameters sized appropriately for the host hardware topology.
-    pub fn for_topology(topo: &crate::hardware::HardwareTopology) -> Self {
+    pub fn for_resources(available_cores: usize, memory_bytes: usize) -> Self {
+        let cores = available_cores.max(1);
+        let session_shards = (cores * 2).next_power_of_two().clamp(8, 1024);
         Self {
-            session_cache_capacity: ((topo.memory_bytes / (1024 * 1024)) * 2).clamp(1024, 65536),
-            session_shards: topo.concurrency_shards,
-            max_early_data_size: if topo.memory_bytes >= 2 * 1024 * 1024 * 1024 {
+            session_cache_capacity: ((memory_bytes / (1024 * 1024)) * 2).clamp(1024, 65536),
+            session_shards,
+            max_early_data_size: if memory_bytes >= 2 * 1024 * 1024 * 1024 {
                 16 * 1024
             } else {
                 0
             },
-            send_tls13_tickets: topo.available_cores.clamp(2, 8),
-            handshake_timeout: Duration::from_secs(if topo.available_cores >= 8 { 5 } else { 10 }),
+            send_tls13_tickets: cores.clamp(2, 8),
+            handshake_timeout: Duration::from_secs(if cores >= 8 { 5 } else { 10 }),
         }
     }
 
-    /// Creates parameters sized using the global hardware topology probe.
-    pub fn from_hardware() -> Self {
-        Self::for_topology(crate::hardware::global_hardware_topology())
+    pub fn from_system() -> Self {
+        Self::for_resources(crate::sys::available_cores(), crate::sys::memory_limit_bytes())
     }
 
     /// Sets the session cache capacity.
@@ -99,7 +99,7 @@ impl ServerTlsConfig {
     /// using hardware-probed parameters.
     #[inline]
     pub fn build(servers: &[Self]) -> Result<Arc<ServerConfig>, TlsError> {
-        Self::build_with_params(servers, &TlsServerParams::from_hardware())
+        Self::build_with_params(servers, &TlsServerParams::from_system())
     }
 
     /// Compiles a list of `ServerTlsConfig` definitions into an `Arc<ServerConfig>`
@@ -193,21 +193,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_tls_server_params_for_topology() {
-        let topo_1c_1g =
-            crate::hardware::HardwareTopology::with_workers_and_memory(1, 1024 * 1024 * 1024);
-        let p_1c = TlsServerParams::for_topology(&topo_1c_1g);
+    fn tls_server_params_scaling() {
+        let p_1c = TlsServerParams::for_resources(1, 1024 * 1024 * 1024);
         assert_eq!(p_1c.session_cache_capacity, 2048);
-        assert_eq!(p_1c.session_shards, topo_1c_1g.concurrency_shards);
+        assert_eq!(p_1c.session_shards, 8);
         assert_eq!(p_1c.handshake_timeout, Duration::from_secs(10));
 
-        let topo_16c_32g = crate::hardware::HardwareTopology::with_workers_and_memory(
-            16,
-            32 * 1024 * 1024 * 1024,
-        );
-        let p_16c = TlsServerParams::for_topology(&topo_16c_32g);
+        let p_16c = TlsServerParams::for_resources(16, 32 * 1024 * 1024 * 1024);
         assert_eq!(p_16c.session_cache_capacity, 65536);
-        assert_eq!(p_16c.session_shards, topo_16c_32g.concurrency_shards);
+        assert_eq!(p_16c.session_shards, 32);
         assert_eq!(p_16c.handshake_timeout, Duration::from_secs(5));
     }
 }

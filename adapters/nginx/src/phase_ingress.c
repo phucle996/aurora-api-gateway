@@ -310,7 +310,12 @@ static AURORA_NOINLINE ngx_int_t execute_ingress_phase(ngx_http_request_t *r,
   in.query_len      = r->args.len;
   in.content_length =
       (r->headers_in.content_length_n > 0) ? (uint64_t)r->headers_in.content_length_n : 0ULL;
-  in.now_unix_nanos = ngx_http_gateway_mono_to_unix_ns(t0);
+  if (ctx->request_id == 0ULL) {
+    ctx->request_id         = ngx_http_gateway_next_request_id();
+    ctx->ingress_time_nanos = ngx_http_gateway_mono_to_unix_ns(t0);
+  }
+  in.now_unix_nanos = ctx->ingress_time_nanos;
+  in.request_id     = ctx->request_id;
 
   /* QUIRK: aurora_phase_ingress unconditionally zero-initializes out on entry and on panic. */
   AuroraIngressOutcome out;
@@ -320,12 +325,10 @@ static AURORA_NOINLINE ngx_int_t execute_ingress_phase(ngx_http_request_t *r,
     return NGX_HTTP_INTERNAL_SERVER_ERROR;
   }
 
-  ctx->state_flags       |= AURORA_CTX_INGRESS_DONE;
-  ctx->plan_id            = out.plan_id;
-  ctx->egress_flags       = out.egress_flags;
-  ctx->generation         = out.generation;
-  ctx->request_id         = out.request_id;
-  ctx->ingress_time_nanos = out.ingress_time_nanos;
+  ctx->state_flags  |= AURORA_CTX_INGRESS_DONE;
+  ctx->plan_id       = out.plan_id;
+  ctx->egress_flags  = out.egress_flags;
+  ctx->generation    = out.generation;
 
   if (AURORA_UNLIKELY(out.action == AURORA_INGRESS_RESPOND)) {
     return send_ingress_response(r, ctx, &out);

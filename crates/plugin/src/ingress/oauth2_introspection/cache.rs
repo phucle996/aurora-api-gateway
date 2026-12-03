@@ -431,7 +431,7 @@ impl IntrospectionCache {
     /// and Cold DRAM (`<= 2% RAM`, max `256 MiB`).
     pub fn new(cache_ttl_secs: u64, negative_ttl_secs: u64) -> Self {
         let cores = aurora_engine::worker::get_allowed_cores().len().max(1);
-        let mem = aurora_engine::hardware::global_hardware_topology().memory_bytes();
+        let mem = aurora_engine::sys::memory_limit_bytes();
         Self::hardware_sized(cores, mem, cache_ttl_secs, negative_ttl_secs)
     }
 

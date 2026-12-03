@@ -37,6 +37,7 @@ fn base_ingress_input(arena: &mut VecArena, path: &[u8]) -> AuroraIngressInput {
         req_body_len: 0,
         req_body_sha256: ptr::null(),
         now_unix_nanos: 0,
+        request_id: 0x0123_4567_89ab_cdef,
     }
 }
 
@@ -92,16 +93,16 @@ fn ffi_pipeline_lifecycle() {
     let mut out = unsafe { std::mem::zeroed::<AuroraIngressOutcome>() };
 
     let fixed_ns = 1_750_000_123_456_789_012u64;
+    let fixed_req_id = 0xfeed_face_cafe_beefu64;
     let mut allow_in = base_ingress_input(&mut arena, b"/allow");
     allow_in.now_unix_nanos = fixed_ns;
+    allow_in.request_id = fixed_req_id;
     assert_eq!(unsafe { aurora_phase_ingress(&allow_in, &raw mut out) }, 0);
     assert_eq!(out.action, AURORA_INGRESS_ALLOW);
     assert_eq!(out.plan_id, 0);
-    assert_eq!(out.ingress_time_nanos, fixed_ns);
-    assert_ne!(out.request_id, 0);
     assert!(out.headers_count >= 2);
-    let saved_req_id = out.request_id;
-    let saved_ingress_ns = out.ingress_time_nanos;
+    let saved_req_id = fixed_req_id;
+    let saved_ingress_ns = fixed_ns;
 
     let block_in = base_ingress_input(&mut arena, b"/block");
     assert_eq!(unsafe { aurora_phase_ingress(&block_in, &raw mut out) }, 0);

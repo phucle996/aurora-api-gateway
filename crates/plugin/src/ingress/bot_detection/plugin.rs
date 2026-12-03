@@ -21,7 +21,8 @@ use std::time::Duration;
 
 use http::{StatusCode, Version};
 use aurora_engine::bitfield::*;
-use aurora_engine::lut::{HttpMethod, classify_user_agent};
+use aurora_engine::lut::HttpMethod;
+use super::user_agent::{UaFamily, UaOs, classify_user_agent};
 use aurora_engine::{Action, L7Request, LocalResponse};
 
 use crate::capability::{AccessLevel, PluginCapability, SupportedProtocols};
@@ -152,7 +153,7 @@ impl BotDetectionPlugin {
                 .headers
                 .get(http::header::USER_AGENT)
                 .map(classify_user_agent)
-                .unwrap_or((aurora_engine::UaFamily::None, aurora_engine::UaOs::Unknown, 0));
+                .unwrap_or((UaFamily::None, UaOs::Unknown, 0));
             (1u64 << (fam as u32), major)
         } else {
             (1u64, 0u16)

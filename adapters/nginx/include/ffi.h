@@ -4,7 +4,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define AURORA_ABI_VERSION 6
+#define AURORA_ABI_VERSION 7
 #define AURORA_MAX_HEADERS 64
 
 #define AURORA_INGRESS_ALLOW 0
@@ -77,6 +77,7 @@ typedef struct {
   size_t              req_body_len;
   const uint8_t      *req_body_sha256;
   uint64_t            now_unix_nanos;
+  uint64_t            request_id;
 } AuroraIngressInput;
 
 typedef struct {
@@ -90,8 +91,6 @@ typedef struct {
   size_t         target_upstream_len;
   const uint8_t *rewrite_uri;
   size_t         rewrite_uri_len;
-  uint64_t       request_id;
-  uint64_t       ingress_time_nanos;
 
   uint32_t       respond_status;
   uint16_t       egress_flags;
@@ -173,14 +172,15 @@ typedef struct {
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L && defined(__LP64__)
 _Static_assert(sizeof(AuroraHeader) == 40, "AuroraHeader ABI size mismatch");
 _Static_assert(sizeof(AuroraSha256Ctx) == 256, "AuroraSha256Ctx ABI size mismatch");
-_Static_assert(sizeof(AuroraIngressInput) == 152, "AuroraIngressInput ABI size mismatch");
-_Static_assert(sizeof(AuroraIngressOutcome) == 2688, "AuroraIngressOutcome ABI size mismatch");
+_Static_assert(sizeof(AuroraIngressInput) == 160, "AuroraIngressInput ABI size mismatch");
+_Static_assert(sizeof(AuroraIngressOutcome) == 2672, "AuroraIngressOutcome ABI size mismatch");
 _Static_assert(sizeof(AuroraEgressInput) == 168, "AuroraEgressInput ABI size mismatch");
 _Static_assert(sizeof(AuroraEgressOutcome) == 2592, "AuroraEgressOutcome ABI size mismatch");
 _Static_assert(sizeof(AuroraLogInput) == 128, "AuroraLogInput ABI size mismatch");
 _Static_assert(offsetof(AuroraIngressInput, req_body) == 120, "AuroraIngressInput req_body offset mismatch");
 _Static_assert(offsetof(AuroraIngressInput, now_unix_nanos) == 144, "AuroraIngressInput offset mismatch");
-_Static_assert(offsetof(AuroraIngressOutcome, headers) == 128, "AuroraIngressOutcome offset mismatch");
+_Static_assert(offsetof(AuroraIngressInput, request_id) == 152, "AuroraIngressInput request_id offset mismatch");
+_Static_assert(offsetof(AuroraIngressOutcome, headers) == 112, "AuroraIngressOutcome offset mismatch");
 _Static_assert(offsetof(AuroraEgressInput, body) == 128, "AuroraEgressInput body offset mismatch");
 _Static_assert(offsetof(AuroraEgressInput, now_unix_nanos) == 160, "AuroraEgressInput offset mismatch");
 _Static_assert(offsetof(AuroraEgressOutcome, headers) == 16, "AuroraEgressOutcome headers offset mismatch");

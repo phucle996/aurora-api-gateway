@@ -183,11 +183,10 @@ impl TelemetryStore {
     }
 
     pub fn new() -> Self {
-        let topo = aurora_engine::hardware::global_hardware_topology();
         Self::with_hardware(
-            topo.cpu.available_cores,
+            aurora_engine::sys::available_cores(),
             SHARED_TELEMETRY_RING_CAPACITY,
-            topo.memory.total_bytes,
+            aurora_engine::sys::memory_limit_bytes(),
         )
     }
 
