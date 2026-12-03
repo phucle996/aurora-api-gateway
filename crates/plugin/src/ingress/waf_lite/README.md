@@ -29,3 +29,7 @@ Unknown fields are rejected at load time (`#[serde(deny_unknown_fields)]`). Both
 - **Two-stage anti-evasion**:
   1. Up to 3 percent-decode passes (tracking any remaining `%` + byte change, catching `%%32%65` smuggling) with `NUL` (`0x00`) stripping, followed by **Stage A** scan before comment stripping (catches `/*<script>*/`, `/*${jndi:...}*/`).
   2. **Stage B** unwraps MySQL versioned comments (`/*!50000...*/`), collapses standard SQL comments (`/*...*/`, `--...\n`, `#...\n`, bounded at `&` for query/form contexts), folds ASCII whitespace including `\v`/`\f`, and maps `\` to `/` on paths.
+
+## Benchmarks
+
+- Dual-KVM Linux-native comparison against Apache APISIX `3.21.0` (`uri-blocker`), Kong `3.16.0.4` Free Mode (`injection-protection`), and HAProxy `3.4.9` (native ACLs): [COMPARE.md](./COMPARE.md)
