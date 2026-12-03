@@ -1,121 +1,75 @@
-# Architecture, Mathematical Proofs & Resolved Hazard Proofs (`adapters/nginx`)
+# Architecture & Correctness Invariants (`adapters/nginx`)
 
-```text
-[ACCESS_PHASE]
-   ingress_handler(0B gate) ---> execute_ingress_phase [NOINLINE]
-                                     |--> RESPOND -> finalize_request -> NGX_DONE
-                                     '--> ALLOW   -> r->uri, upstream -> NGX_DECLINED
+## 1. Translation-Unit Ownership
 
-[OUTPUT_FILTERS]
-   header_filter(0B gate)  ---> run_egress_head_phase [NOINLINE] -> delay? -> copy_filter
-   body_filter(96B gate)   ---> buffer <= max_cap (r->pool) -------> finalize_egress_body_phase [NOINLINE]
-                            '-> non-in_memory / overflow ----------> flush headers + stream raw chain
+The module is organized into six single-owner C11 units wired in [config](./config):
 
-[LOG_PHASE & SYNC]
-   log_handler(r) ------------> aurora_phase_log(&in)
-   timer(50ms) ---------------> aurora_policy_sync()
-
-[SHARED BRIDGE]  bridge.c: r->pool alloc + ctx[152B] + cleanup_t + header hash=0 invalidation
-```
-
----
-
-## 1. Module Taxonomy & Ownership Boundaries
-
-| Translation Unit | Single Responsibility | Stack / Memory Ownership |
+| Unit | Owns | Memory / State Lifetime |
 |---|---|---|
-| [module.c](./src/module.c) | Directive parsing (`gateway`, `gateway_upstream`), phase/filter hook registration, ABI `5` validation, 50 ms worker timer setup | `ngx_cycle_t->pool` (conf), static `.bss` `sync_timer` (`96 B`, 32-byte aligned) |
-| [bridge.c](./src/bridge.c) | Request context creation (`ngx_http_gateway_ctx_t`), `r->pool` allocation callback, `ngx_pool_cleanup_t` resource release, header marshaling & anti-smuggling invalidation | `r->pool` (`ngx_pcalloc` / `ngx_pnalloc`), zero heap `malloc`/`free` |
-| [phase_ingress.c](./src/phase_ingress.c) | Thin fast-guard entry -> `AURORA_NOINLINE execute_ingress_phase`, short-circuit emission (`ngx_http_finalize_request` + `NGX_HTTP_LAST`), URI rewrite slicing, `$gateway_upstream` | Entry fast guard `0..16 B`; `execute_ingress_phase` slow frame `5,536 B` |
-| [phase_egress.c](./src/phase_egress.c) | `0 B`-frame header filter dispatcher (`run_egress_head_phase`), bounded body chunk accumulator (`96 B` frame) with inline raw fail-open, `finalize_egress_body_phase` | Streaming chunks stay `< 100 B`; slow `STAGE_HEAD` / `STAGE_BODY` isolate `8,096 B` frames |
-| [phase_log.c](./src/phase_log.c) | 50 ms worker event timer polling `aurora_policy_sync()` and unconditional `NGX_HTTP_LOG_PHASE` telemetry forwarding | Stack `AuroraLogInput` (`168 B` frame) |
+| [module.c](./src/module.c) | Module descriptor, directives, master/worker lifecycle, ABI `5` check, hook installation, `50 ms` policy/clock sync timer | Cycle pool (loc conf); worker `.bss` timer (`128 B`) |
+| [ctx.c](./src/ctx.c) | Per-request `ngx_http_gateway_ctx_t` (`80 B`), lazy cold sidecars (`req_body`, `egress_buf`), `r->pool` bump allocator, pool cleanup lease release, host extraction, monotonic-to-Unix clock anchor | `r->pool` arena; worker `.bss` clock anchor (`24 B`); zero heap `malloc`/`free` |
+| [headers.c](./src/headers.c) | `ngx_list_t -> AuroraHeader` collection, saturating length clamps, overflow spill, anti-smuggling invalidation, response header shortcut sync | Caller stack (`64 x 40 B`), cold aligned `r->pool` spill when `> 64` headers |
+| [phase_ingress.c](./src/phase_ingress.c) | `NGX_HTTP_ACCESS_PHASE`, request body filter (bounded `32 KiB` prefix + streaming SHA-256), short-circuit finalization, URI rewrite, `$gateway_upstream` | Zero-frame entry gates; full FFI outcome isolated in `AURORA_NOINLINE` frame |
+| [phase_egress.c](./src/phase_egress.c) | Output header & body filters, delayed header flush, bounded in-memory body buffering with fail-open streaming | Zero-frame entry gates; `HEAD`/`BODY` FFI frames isolated via `AURORA_NOINLINE` |
+| [phase_log.c](./src/phase_log.c) | `NGX_HTTP_LOG_PHASE` duration/retry accounting and `aurora_phase_log` dispatch | Stack `AuroraLogInput` (`136 B`); zero `r->pool` allocations |
 
 ---
 
-## 2. ABI v5 Memory Geometry & Footprint
+## 2. Memory Geometry & Design Trade-Offs
 
-Verified against C `_Static_assert`s ([ffi_smoke.c](./tests/ffi_smoke.c#L9-L21)), Rust layout tests ([crates/ffi/src/abi.rs](../../crates/ffi/src/abi.rs)), and emitted x86-64 ELF objects (`build/nginx-source/nginx-1.30.4/objs/addon/src/*.o`):
+All FFI struct sizes and critical offsets are checked at compile time on `LP64` via C11 `_Static_assert` in [ffi.h](./include/ffi.h) and [ctx.c](./src/ctx.c), mirrored in [crates/ffi/src/abi.rs](../../crates/ffi/src/abi.rs):
 
-| Symbol / Type | Measured Size | Alignment / Stride | Source Proof |
-|---|---|---|---|
-| `AuroraHeader` | **40 B** | 8 B align; stride `5 * 8` (`leaq (%rcx,%rcx,4), %rcx`) | [ffi.h](./include/ffi.h#L39-L47), `bridge.s` |
-| `AuroraIngressInput` | **168 B** | `req_body` @136, `now_unix_nanos` @160 | [ffi_smoke.c](./tests/ffi_smoke.c#L11) |
-| `AuroraIngressOutcome` | **2,696 B** | `req_id` @56, `ingress_ns` @64, `headers` @136 (`rep stosq` $\times 337$) | [ffi_smoke.c](./tests/ffi_smoke.c#L12), `phase_ingress.s` |
-| `AuroraEgressInput` | **216 B** | `body` @168, `now_unix_nanos` @208 | [ffi_smoke.c](./tests/ffi_smoke.c#L13) |
-| `AuroraEgressOutcome` | **2,600 B** | `headers` @24 (`rep stosq` $\times 325$) | [ffi_smoke.c](./tests/ffi_smoke.c#L14), `phase_egress.s` |
-| `AuroraLogInput` | **136 B** | `req_id` @104, `ingress_ns` @112, `up_ns` @120, `gw_ns` @128 | [ffi_smoke.c](./tests/ffi_smoke.c#L15), `phase_log.s` |
-| `ngx_http_gateway_ctx_t` | **152 B** | 8 B align (`movl $152, %esi`) | [gateway.h](./include/gateway.h#L42-L62), `bridge.s` |
-| `ngx_http_gateway_loc_conf_t` | **24 B** | 8 B align (`movl $24, %esi`) | [gateway.h](./include/gateway.h#L33-L36), `module.s` |
-| Total Adapter `.text` (`-O`) | **8,117 B** | $\approx 7.93\text{ KiB} < 32\text{ KiB}$ L1i cache | `size objs/addon/src/*.o` |
+| Type | Size | Key Layout Invariant |
+|---|---:|---|
+| `ngx_http_gateway_ctx_t` | **80 B** | `[0..64)`: all hot pass-through fields fit in **1 L1d cache line** (`generation`, `request_id`, `ingress_time_nanos`, `start_ns`, `gateway_ns`, `upstream_target`, `plan_id`, `egress_flags`, `state_flags`); `[64..80)`: cold lazy pointers `req_body`, `egress_buf`. |
+| `ngx_http_gateway_loc_conf_t` | **24 B** | `enabled` (`ngx_flag_t`) + `default_upstream` (`ngx_str_t`). |
+| `AuroraHeader` | **40 B** | 8-byte aligned; `{name, value, lowcase_name, name_len, value_len, op, _pad[3]}`. |
+| `AuroraSha256Ctx` | **256 B** | Opaque POD allocated lazily in `aurora_req_body_t` only when a route requests payload SHA-256. |
+| `AuroraIngressInput` / `Outcome` | **168 B** / **2,696 B** | `now_unix_nanos` @160; `headers[64]` @136. |
+| `AuroraEgressInput` / `Outcome` | **216 B** / **2,600 B** | `now_unix_nanos` @208; `headers[64]` @24. |
+| `AuroraLogInput` | **136 B** | `gateway_duration_ns` @128. |
 
----
+### Why These Trade-Offs
 
-## 3. Formal Mathematical Proofs of Correctness Invariants
-
-### Proof 1: Zero-Underflow URI & Query Split Arithmetic ([phase_ingress.c](./src/phase_ingress.c#L195-L210))
-
-Given rewritten URI slice $B = [p, p + L)$ with $p \neq \text{NULL}$ and $L = \text{out.rewrite\_uri\_len} \ge 1$.
-Let $p_q = \text{ngx\_strlchr}(p, p + L, \text{'?'})$.
-
-- **Case 1 ($p_q = \text{NULL}$)**: $\text{r->uri.len} = L$, $\text{r->args.len} = 0$. Trivial non-negative lengths.
-- **Case 2 ($p_q \neq \text{NULL}$)**: By specification of `ngx_strlchr(start, last, c)`, $p \le p_q < p + L$, therefore:
-  $$0 \le p_q - p \le L - 1$$
-  Setting $\text{r->uri.len} = p_q - p$ and computing:
-  $$\text{r->args.len} = L - \text{r->uri.len} - 1 = (L - 1) - (p_q - p) \ge 0$$
-  **Q.E.D.**: Unsigned `size_t` subtraction `out.rewrite_uri_len - r->uri.len - 1` strictly cannot underflow. Clearing `r->valid_unparsed_uri = 0` invalidates `r->unparsed_uri` so `ngx_http_proxy_module` constructs the upstream target solely from `(r->uri, r->args)`.
-
-### Proof 2: Anti-Smuggling Exhaustive Header Invalidation ([bridge.c](./src/bridge.c#L143-L189))
-
-Suppose client/upstream `ngx_list_t` contains multiset of nodes $H = \{h_1, h_2, \dots, h_m\}$ partition-linked across list parts, and plugin emits ordered mutation batch $M = (m_1, \dots, m_k)$.
-For any header name $\kappa$ (case-insensitive):
-
-- While advancing across list parts, `while (i >= part->nelts)` checks every transitioned `part` before reading `elts[i]`, proving safe termination even on intermediate parts with `nelts == 0`.
-- For $m_j.\text{op} \in \{\text{SET}, \text{REMOVE}\}$: `ngx_http_gateway_apply_header_mutations` scans **all** nodes $h_i \in H$ without early `break` and writes $h_i.\text{hash} \leftarrow 0$, enforcing post-scan $|S(H, \kappa)| = 0$.
-- For $m_j.\text{op} = \text{SET}$, appending one new element with `hash = 1` produces $|S(H', \kappa)| = 1$. Combined with Rust's `seen_header_name` (`SET` then `ADD`), an N-value header batch produces exact multiplicity $|S(H', \kappa)| = n$ with zero surviving client/upstream duplicates.
-
-### Proof 3: Overflow-Safe In-Memory Egress Buffering & Fail-Open Streaming ([phase_egress.c](./src/phase_egress.c#L180-L235))
-
-Let $C_{\max} = \text{max\_compress\_body\_bytes} > 0$ (fallback $2\text{ MiB} = 2^{21}\text{ B}$) and current accumulated bytes $B_{i-1} \le C_{\max}$.
-
-1. **Non-In-Memory Safety**: In NGINX, `ngx_buf_size(b)` evaluates `b->file_last - b->file_pos` when `!ngx_buf_in_memory(b)`, even though `b->pos == NULL`. Checking `(blen > 0 && !ngx_buf_in_memory(cl->buf))` triggers the inline raw streaming transition before any `ngx_memcpy`, eliminating null-pointer reads if non-memory buffers appear upstream of `body_filter`.
-2. **Overflow-Free Bound**: Checking `blen > max_cap || ctx->buffered_bytes > max_cap - blen` avoids unsigned `size_t` modular addition wraparound; since $B_{i-1} \le C_{\max}$, $C_{\max} - b_i \ge 0$ whenever $b_i \le C_{\max}$.
-3. **Stream Order Conservation**: On overflow or file-backed fail-open, the body filter clears `ctx->need_body_filter`, flushes delayed upstream headers (`Content-Encoding`/`Content-Length` intact), splices `ctx->buffered_tail->next = in`, and streams remaining chunks untouched:
-   $$\text{Output} = (b_1 \parallel \dots \parallel b_{i-1}) \parallel (b_i \parallel \dots \parallel b_N)$$
-
-### Proof 4: Resource Lease & Telemetry Soundness Under Aborts ([bridge.c](./src/bridge.c#L38-L80), [phase_log.c](./src/phase_log.c#L35-L45))
-
-1. **Zero Lease Leakage**: Whenever `ngx_http_gateway_ensure_ctx(r)` allocates `ctx`, it attaches `ngx_http_gateway_pool_cleanup` to `r->pool` (shared with `r->main->pool` for subrequests). Because NGINX destroys `r->pool` across every terminal path (normal completion, client reset, timeout, `ngx_http_terminate_request`), `in_flight_active`, `conn_token`, and `cache_pin_ptr` perform compare-and-zero release ($\text{state} \leftarrow 0$), guaranteeing leaked leases $= 0$.
-2. **Duration Monotonicity Guard**: `phase_log.c` captures vDSO `clock_gettime(CLOCK_MONOTONIC)` nanoseconds (`aurora_monotonic_ns()`), checks `(now_ns >= ctx->start_ns)` before unsigned subtraction, clamps accumulated active `gateway_ns <= duration_ns` so `upstream_ns = duration_ns - gateway_ns` cannot underflow, and falls back to `(ngx_timeofday() - r->start_sec/start_msec) * 1_000_000` when `ctx == NULL`.
-
-### Proof 5: `NGX_HTTP_ACCESS_PHASE` Termination Completeness ([phase_ingress.c](./src/phase_ingress.c#L72-L108))
-
-In NGINX `1.30.4` ([ngx_http_core_module.c:1130-1132](../../build/nginx-source/nginx-1.30.4/src/http/ngx_http_core_module.c#L1130-L1132)), returning `NGX_DONE` exits `ngx_http_core_run_phases` without invoking `ngx_http_finalize_request`. Therefore, `send_ingress_response` completes every transport terminal path explicitly:
-
-| Condition | C Dispatch | Finalize Ownership |
-|---|---|---|
-| `rc == NGX_ERROR \|\| rc > NGX_OK \|\| r->header_only` | `ngx_http_finalize_request(r, rc); return NGX_DONE;` | Propagates header error, or finalizes header-only (`204`, `304`, `HEAD`) cleanly |
-| `out->respond_body_len == 0 && !r->header_only` | `ngx_http_finalize_request(r, ngx_http_send_special(r, NGX_HTTP_LAST)); return NGX_DONE;` | Emits `last_buf=1` (`END_STREAM` on HTTP/2) then triggers `LOG_PHASE` & keep-alive |
-| `out->respond_body_len > 0` | `ngx_http_finalize_request(r, ngx_http_output_filter(r, &chain)); return NGX_DONE;` | Handles both synchronous `NGX_OK` (`LOG_PHASE` + keep-alive) and partial `NGX_AGAIN` (`ngx_http_writer`) |
+- **80 B context with lazy cold pointers (vs 528 B inline struct)**: 13 boolean flags pack into `uint16_t state_flags`, and body capture (`AuroraSha256Ctx` + SHA-256 digest) and egress buffering live behind nullable pointers allocated only on routes that enable them. Normal pass-through requests zero 80 B instead of 528 B (~9 cache lines).
+- **40 B `AuroraHeader` with unaligned `vmovdqu` (vs padding to 64 B)**: Because `40 mod 16 = 8`, GCC emits 128-bit `vmovdqu` to pair `name` + `value` writes. On modern x86-64, `vmovdqu` has identical throughput to `vmovdqa` except on 64-byte cache-line splits, which occur on only `1/8` of elements (`(40i) mod 64 == 56`). Padding to `64 B` would expand `AuroraHeader[64]` from `2,560 B` to `4,096 B` (+24 cache lines per request) across both C and Rust stacks for a net loss.
+- **Single-side zeroing of FFI outcomes**: Both `aurora_phase_ingress` and `aurora_phase_egress` unconditionally zero `out_ptr` on entry and on panic. C omits redundant `ngx_memzero(&out, sizeof(out))`, avoiding `2,696 B` (ingress) and `2,600 B` (egress) of duplicate stack writes per call.
+- **Filter order (`HTTP_AUX_FILTER`)**: NGINX places `ngx_http_gateway_module` ahead of `ngx_http_copy_filter_module`. Setting `r->filter_need_in_memory = 1` in `header_filter` asks NGINX to materialize upstream buffers in RAM before `body_filter`; any non-memory buffer still arriving fails open to raw streaming.
 
 ---
 
-## 4. NGINX Phase & Output Filter Ordering
+## 3. Correctness, Overflow & Security Invariants
 
-In `build/nginx-source/nginx-1.30.4/auto/module`:
-```text
-ngx_module_type=HTTP_AUX_FILTER  ==>  ngx_module_order = [ngx_http_gateway_module, ngx_http_copy_filter_module]
-```
-Because NGINX prepends filter hooks LIFO during `postconfiguration`, `ngx_http_gateway_header_filter` sets `r->filter_need_in_memory = 1` before any `body_filter` executes, instructing `ngx_http_copy_filter` (`ngx_http_copy_filter_module.c:110`) to materialize file/mmap ranges into RAM when upstream transport allows. Any non-memory buffer still reaching `ngx_http_gateway_body_filter` transitions immediately to unbuffered streaming.
+### 3.1 UB-Free Unsigned Modular Clock Anchor ([ctx.c](./src/ctx.c), [gateway.h](./include/gateway.h))
 
----
+At startup and every `50 ms`, the worker samples non-negative nanosecond timestamps $m_0$ (`CLOCK_MONOTONIC`) and $r_0$ (`CLOCK_REALTIME`). Each `timespec` rejects negative fields and caps seconds at $\lfloor (2^{64}-1 - 999{,}999{,}999) / 10^9 \rfloor = 18{,}446{,}744{,}072$ so $s \cdot 10^9 + n \le 2^{64}-1$ cannot overflow.
 
-## 5. Audited Traps & Applied Resolutions
+The anchor stores two unsigned values:
+$$\Delta = (r_0 - m_0) \bmod 2^{64}, \qquad m_{\min} = \begin{cases} m_0 - r_0 & \text{if } m_0 > r_0 \\ 0 & \text{otherwise} \end{cases}$$
 
-| ID | Trap / Hazard Previously Proven | Resolution Status & Implementation |
-|---|---|---|
-| **Trap 1** | Missing `ngx_http_finalize_request(r, out_rc)` on non-empty short-circuit (`respond_body_len > 0`) skipped `LOG_PHASE` & stalled HTTP/1.1 keep-alive | **RESOLVED** in `send_ingress_response` ([phase_ingress.c](./src/phase_ingress.c#L76-L108)); verified via single-socket HTTP/1.1 keep-alive `418 -> 204 -> 200` test in [scripts/test-nginx-live.sh](../../scripts/test-nginx-live.sh). |
-| **Trap 2** | Empty-body `!r->header_only` omitted `NGX_HTTP_LAST` (`last_buf=1` / HTTP/2 `END_STREAM`) | **RESOLVED** via `ngx_http_send_special(r, NGX_HTTP_LAST)` + `ngx_http_finalize_request`. |
-| **Trap 3** | Unchecked `ngx_buf_size` (`in_file` `pos == NULL`) + `buffered_bytes + blen` wraparound risk | **RESOLVED** in `ngx_http_gateway_body_filter` ([phase_egress.c](./src/phase_egress.c#L198-L215)) using `ngx_buf_in_memory` and `max_cap - blen` before streaming raw chains. |
-| **Trap 4** | Emitted ASM `8,096..8,128 B` upfront stack probe (`subq $4096; orq $0, (%rsp)`) on pass-through calls | **RESOLVED** via `AURORA_NOINLINE` helpers (`execute_ingress_phase`, `run_egress_head_phase`, `finalize_egress_body_phase`): fast-path `header_filter` & `ingress_handler` now emit `0 B` frames (`tail jmp`). |
-| **Trap 5** | Unread `ngx_random()` (`call random@PLT`) acquiring `libc` lock on 100% of ingress requests | **RESOLVED**: `in.random_seed = 0;` ([phase_ingress.c](./src/phase_ingress.c#L155)); verified `random` absent from `phase_ingress.s`. |
-| **Trap 6** | `ngx_list_part_t` empty `part->next` dereference assumption + NGINX pool OOM / redirect behavior | **Empty-part guard RESOLVED** via `while (i >= part->nelts)` in [bridge.c](./src/bridge.c#L103-L110); `r->pool` OOM clean-abort & internal-redirect dual-cleanup semantics remain structural NGINX invariants. |
+For any monotonic reading $m \ge m_{\min}$:
+- When $r_0 \ge m_0$: $(m + \Delta) \bmod 2^{64} = r_0 + (m - m_0)$ (valid without wrap until year 2554).
+- When $m_0 > r_0$: $(m + (2^{64} - (m_0 - r_0))) \bmod 2^{64} = m - (m_0 - r_0) = r_0 + (m - m_0) \ge 0$.
+- When $m < m_{\min}$: conversion returns `0` cleanly instead of wrapping near $2^{64}$.
+
+This avoids signed integer overflow UB completely and compiles to a single branchless addition on the steady-state path.
+
+### 3.2 Overflow-Safe Header Marshaling & Anti-Smuggling ([headers.c](./src/headers.c))
+
+- **Bounded spill & alignment**: If active headers exceed the `64`-entry stack array, total count is capped at `UINT32_MAX` and verified against `SIZE_MAX / sizeof(AuroraHeader)` before allocating with aligned `ngx_palloc` (required because Rust views the slice as `&[AuroraHeader]`).
+- **Saturating field lengths**: `key.len` and `value.len` (`size_t`) saturate to `UINT32_MAX` before narrowing to `uint32_t`.
+- **Exhaustive invalidation**: On `SET` and `REMOVE`, all matching headers across every `ngx_list_part_t` (skipping empty parts via `while (i >= part->nelts)`) are marked `hash = 0` with no early exit, ensuring no duplicate client/upstream header survives alongside mutated values.
+- **Response shortcut sync**: NGINX reads dedicated shortcut fields on `r->headers_out` (`Content-Type`, `ETag`, `Location`, `Cache-Control`, etc.) in addition to `headers_out.headers`. Mutations synchronize those pointers via a `switch (name_len)` dispatch and always keep `Content-Type` synchronized with `r->headers_out.content_type`.
+
+### 3.3 Request Body Capture, URI Rewrite & Variable Bounds ([phase_ingress.c](./src/phase_ingress.c))
+
+- **Bounded body inspection**: Routes without body plugins never invoke `ngx_http_read_client_request_body`. When requested, prefix capture caps at `32 KiB` (`AURORA_INGRESS_MAX_BODY_BYTES`) and streaming SHA-256 stops updating if cumulative bytes exceed the route's `max_sha256_bytes`, setting `AURORA_INGRESS_IN_BODY_TRUNCATED`.
+- **Underflow-free URI split**: When `ngx_strlchr(p, p + L, '?')` returns $p_q \neq \text{NULL}$, $0 \le p_q - p \le L - 1$, guaranteeing `uri_len < L` and `L - uri_len - 1 >= 0`. Clearing `r->valid_unparsed_uri = 0` forces `ngx_http_proxy_module` to rebuild the upstream request URI from `(r->uri, r->args)`.
+- **Explicit narrow-type guards**: `$gateway_upstream` rejects values exceeding NGINX's 28-bit `ngx_http_variable_value_t.len` bitfield (`(1U << 28) - 1`). All buffer spans verify `last > pos` or `ngx_buf_size > 0` before casting to `size_t`, and response lengths verify `<= NGX_MAX_OFF_T_VALUE` before assigning `content_length_n`.
+- **`ACCESS_PHASE` finalization completeness**: Returning `NGX_DONE` from `ACCESS_PHASE` exits NGINX phase dispatch without calling `ngx_http_finalize_request`. Every short-circuit response therefore finalizes explicitly (`ngx_http_send_special(r, NGX_HTTP_LAST)` for empty non-header-only bodies, `ngx_http_output_filter` for non-empty bodies), preserving HTTP/1.1 keep-alive, HTTP/2 `END_STREAM`, and `LOG_PHASE` execution.
+
+### 3.4 Fail-Open Egress Buffering & Pool Lease Safety ([phase_egress.c](./src/phase_egress.c), [ctx.c](./src/ctx.c), [phase_log.c](./src/phase_log.c))
+
+- **Overflow-free buffering**: Each incoming chunk checks `blen > max_cap || buffered_bytes > max_cap - blen` (default `max_cap = 2 MiB`) and rejects non-in-memory buffers before any `ngx_memcpy`. On limit breach or file-backed chunk, delayed headers are flushed untouched and buffered + remaining chains stream raw in exact arrival order.
+- **Zero lease leakage**: Context creation attaches a cleanup callback to `r->pool`. Because NGINX destroys `r->pool` on every terminal path (normal finish, client reset, timeout), `aurora_in_flight_leave()` is guaranteed to run at most once and never leak.
+- **Monotonic duration split**: Active gateway time saturates at `UINT64_MAX`, `phase_log.c` clamps `gateway_ns <= duration_ns` so `upstream_ns = duration_ns - gateway_ns` cannot underflow, and falls back to unsigned `ngx_timeofday() - start_sec/start_msec` if `ctx == NULL`.

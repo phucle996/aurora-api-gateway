@@ -1,4 +1,5 @@
 #include "../include/ffi.h"
+#include "shm_bundle_encode.h"
 
 #include <assert.h>
 #include <stdio.h>
@@ -38,27 +39,44 @@ int main(void) {
   assert(aurora_abi_version() == AURORA_ABI_VERSION);
   assert(aurora_process_init(0) == 0);
 
-  const char *bundle =
-      "{"
-      "\"version\":5,"
-      "\"generation\":99,"
-      "\"etps\":[],"
-      "\"ingress_plugins\":["
-      "  {\"id\":\"hm0\",\"kind\":\"header_mutation\",\"config\":{\"set_headers\":{\"x-smoke\":\"v5\"}}},"
-      "  {\"id\":\"term1\",\"kind\":\"request_termination\",\"config\":{\"status_code\":403,\"content_type\":\"text/plain\",\"body\":\"denied\",\"headers\":{}}}"
-      "],"
-      "\"egress_plugins\":["
-      "  {\"id\":\"rhm0\",\"kind\":\"response_header_mutation\",\"config\":{\"remove_headers\":[],\"set_headers\":{\"x-served-by\":\"aurora-v5\"},\"append_headers\":{},\"set_if_missing\":{}}},"
-      "  {\"id\":\"comp1\",\"kind\":\"response_compression\",\"config\":{\"algorithms\":[\"gzip\"],\"min_length_bytes\":64,\"gzip_level\":6,\"brotli_level\":2,\"zstd_level\":1,\"zstd_dict\":null,\"content_types\":[\"application/json\",\"text/\"]}}"
-      "],"
-      "\"background_plugins\":[],"
-      "\"routes\":["
-      "  {\"host\":\"*\",\"path_prefix\":\"/ok\",\"ingress_ids\":[0],\"egress_ids\":[0,1],\"upstreams\":[\"up-a\"]},"
-      "  {\"host\":\"*\",\"path_prefix\":\"/deny\",\"ingress_ids\":[1],\"egress_ids\":[],\"upstreams\":[]}"
-      "]"
-      "}";
+  uint8_t           bundle_raw[4096];
+  aurora_test_buf_t tb;
+  aurora_tb_init(&tb, bundle_raw, sizeof(bundle_raw));
+  aurora_tb_begin_bundle(&tb, 99);
 
-  assert(aurora_shm_publish_bundle(99, (const uint8_t *)bundle, strlen(bundle)) == 0);
+  aurora_tb_u64(&tb, 2);
+  aurora_tb_plugin(&tb, "hm0", "header_mutation", "{\"set_headers\":{\"x-smoke\":\"v5\"}}");
+  aurora_tb_plugin(
+      &tb,
+      "term1",
+      "request_termination",
+      "{\"status_code\":403,\"content_type\":\"text/plain\",\"body\":\"denied\",\"headers\":{}}");
+
+  aurora_tb_u64(&tb, 2);
+  aurora_tb_plugin(
+      &tb,
+      "rhm0",
+      "response_header_mutation",
+      "{\"remove_headers\":[],\"set_headers\":{\"x-served-by\":\"aurora-v5\"},\"append_headers\":{},\"set_if_missing\":{}}");
+  aurora_tb_plugin(
+      &tb,
+      "comp1",
+      "response_compression",
+      "{\"algorithms\":[\"gzip\"],\"min_length_bytes\":64,\"gzip_level\":6,\"brotli_level\":2,\"zstd_level\":1,\"zstd_dict\":null,\"content_types\":[\"application/json\",\"text/\"]}");
+
+  aurora_tb_u64(&tb, 0);
+
+  const uint16_t    ok_in[]   = {0};
+  const uint16_t    ok_eg[]   = {0, 1};
+  const char *const ok_up[]   = {"up-a"};
+  const uint16_t    deny_in[] = {1};
+  aurora_tb_u64(&tb, 2);
+  aurora_tb_route(&tb, "ok-route", "*", "/ok", ok_in, 1, ok_eg, 2, ok_up, 1, 2U * 1024U * 1024U);
+  aurora_tb_route(&tb, "deny-route", "*", "/deny", deny_in, 1, NULL, 0, NULL, 0, 2U * 1024U * 1024U);
+
+  size_t bundle_len = aurora_tb_finish_bundle(&tb);
+  assert(bundle_len > 0);
+  assert(aurora_shm_publish_bundle(99, bundle_raw, bundle_len) == 0);
   aurora_policy_sync();
   assert(aurora_policy_generation() == 99);
 

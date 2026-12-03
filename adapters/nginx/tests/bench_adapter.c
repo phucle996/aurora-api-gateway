@@ -2,7 +2,7 @@
  * Tier-1 C Adapter Microbenchmark Harness (adapters/nginx/tests/bench_adapter.c)
  *
  * Links directly against the compiled NGINX dynamic module object files
- * (module.o, bridge.o, phase_ingress.o, phase_egress.o, phase_log.o) and
+ * (module.o, ctx.o, headers.o, phase_ingress.o, phase_egress.o, phase_log.o) and
  * NGINX core pool/list/string/buf primitives so timings reflect exact
  * emitted instructions without virtual-NIC or TCP noise.
  *
@@ -22,6 +22,7 @@
 #include <x86intrin.h>
 
 #include "gateway.h"
+#include "shm_bundle_encode.h"
 
 /* Minimal NGINX host globals satisfied directly for standalone linking. */
 volatile ngx_msec_t   ngx_current_msec = 1700000000000ULL;
@@ -31,10 +32,26 @@ sig_atomic_t          ngx_terminate    = 0;
 ngx_uint_t            ngx_exiting      = 0;
 ngx_uint_t           ngx_worker       = 0;
 ngx_rbtree_t         ngx_event_timer_rbtree;
+ngx_module_t         ngx_core_module;
 ngx_module_t         ngx_http_core_module;
+static ngx_time_t    bench_cached_time_val = {1700000000, 0, 0};
+volatile ngx_time_t *ngx_cached_time       = &bench_cached_time_val;
 
-ngx_http_output_header_filter_pt ngx_http_top_header_filter = NULL;
-ngx_http_output_body_filter_pt   ngx_http_top_body_filter   = NULL;
+ngx_http_output_header_filter_pt ngx_http_top_header_filter       = NULL;
+ngx_http_output_body_filter_pt   ngx_http_top_body_filter         = NULL;
+ngx_http_request_body_filter_pt  ngx_http_top_request_body_filter = NULL;
+
+ngx_int_t ngx_http_read_client_request_body(ngx_http_request_t *r,
+                                            ngx_http_client_body_handler_pt post_handler) {
+  if (post_handler != NULL) {
+    post_handler(r);
+  }
+  return NGX_OK;
+}
+
+void ngx_http_core_run_phases(ngx_http_request_t *r) {
+  (void)r;
+}
 
 void *ngx_alloc(size_t size, ngx_log_t *log) {
   (void)log;
@@ -128,13 +145,24 @@ static ngx_int_t noop_next_body_filter(ngx_http_request_t *r, ngx_chain_t *in) {
 
 #ifdef BENCH_STUB_FFI
 uint32_t aurora_abi_version(void) { return AURORA_ABI_VERSION; }
+uint32_t aurora_master_init(uint32_t worker_count) { (void)worker_count; return 0; }
+void     aurora_master_exit(void) {}
 uint32_t aurora_process_init(uint32_t worker_id) { (void)worker_id; return 0; }
 void     aurora_process_exit(void) {}
 void     aurora_policy_sync(void) {}
 uint64_t aurora_policy_generation(void) { return 77; }
 uint32_t aurora_shm_publish_bundle(uint64_t g, const uint8_t *d, size_t l) { (void)g; (void)d; (void)l; return 0; }
+uint32_t aurora_ingress_body_policy(const uint8_t *h, size_t hl, const uint8_t *p, size_t pl, uint64_t *m) {
+  (void)h; (void)hl; (void)p; (void)pl;
+  if (m != NULL) { *m = 0; }
+  return 0;
+}
+void     aurora_sha256_init(AuroraSha256Ctx *ctx) { (void)ctx; }
+void     aurora_sha256_update(AuroraSha256Ctx *ctx, const uint8_t *d, size_t l) { (void)ctx; (void)d; (void)l; }
+void     aurora_sha256_finish(AuroraSha256Ctx *ctx, uint8_t out32[32]) { (void)ctx; memset(out32, 0, 32); }
 uint32_t aurora_phase_ingress(const AuroraIngressInput *in, AuroraIngressOutcome *out) {
   (void)in;
+  memset(out, 0, sizeof(*out));
   out->action     = AURORA_INGRESS_ALLOW;
   out->generation = 77;
   out->plan_id    = 0;
@@ -142,6 +170,7 @@ uint32_t aurora_phase_ingress(const AuroraIngressInput *in, AuroraIngressOutcome
 }
 uint32_t aurora_phase_egress(const AuroraEgressInput *in, AuroraEgressOutcome *out) {
   (void)in;
+  memset(out, 0, sizeof(*out));
   out->action = AURORA_EGRESS_PASSTHROUGH;
   return 0;
 }
@@ -265,27 +294,45 @@ int main(void) {
     fprintf(stderr, "aurora_process_init failed\n");
     return 1;
   }
-  const char *bundle =
-      "{"
-      "\"version\":5,\"generation\":77,\"etps\":[],"
-      "\"ingress_plugins\":["
-      "  {\"id\":\"hm0\",\"kind\":\"header_mutation\",\"config\":{\"set_headers\":{\"x-gateway\":\"aurora-v5\"}}}"
-      "],"
-      "\"egress_plugins\":["
-      "  {\"id\":\"rhm0\",\"kind\":\"response_header_mutation\",\"config\":{\"remove_headers\":[],\"set_headers\":{\"x-served-by\":\"aurora-v5\"},\"append_headers\":{},\"set_if_missing\":{}}},"
-      "  {\"id\":\"comp1\",\"kind\":\"response_compression\",\"config\":{\"algorithms\":[\"gzip\"],\"min_length_bytes\":64,\"gzip_level\":6,\"brotli_level\":2,\"zstd_level\":1,\"zstd_dict\":null,\"content_types\":[\"application/json\"]}}"
-      "],"
-      "\"background_plugins\":[],"
-      "\"routes\":["
-      "  {\"host\":\"*\",\"path_prefix\":\"/pass\",\"ingress_ids\":[],\"egress_ids\":[],\"upstreams\":[\"up-a\"]},"
-      "  {\"host\":\"*\",\"path_prefix\":\"/allow\",\"ingress_ids\":[0],\"egress_ids\":[0,1],\"upstreams\":[\"up-a\"]}"
-      "]"
-      "}";
-  if (aurora_shm_publish_bundle(77, (const uint8_t *)bundle, strlen(bundle)) != 0) {
+  uint8_t           bundle_raw[4096];
+  aurora_test_buf_t tb;
+  aurora_tb_init(&tb, bundle_raw, sizeof(bundle_raw));
+  aurora_tb_begin_bundle(&tb, 77);
+
+  aurora_tb_u64(&tb, 1);
+  aurora_tb_plugin(&tb, "hm0", "header_mutation", "{\"set_headers\":{\"x-gateway\":\"aurora-v5\"}}");
+
+  aurora_tb_u64(&tb, 2);
+  aurora_tb_plugin(
+      &tb,
+      "rhm0",
+      "response_header_mutation",
+      "{\"remove_headers\":[],\"set_headers\":{\"x-served-by\":\"aurora-v5\"},\"append_headers\":{},\"set_if_missing\":{}}");
+  aurora_tb_plugin(
+      &tb,
+      "comp1",
+      "response_compression",
+      "{\"algorithms\":[\"gzip\"],\"min_length_bytes\":64,\"gzip_level\":6,\"brotli_level\":2,\"zstd_level\":1,\"zstd_dict\":null,\"content_types\":[\"application/json\"]}");
+
+  aurora_tb_u64(&tb, 0);
+
+  const uint16_t    allow_in[] = {0};
+  const uint16_t    allow_eg[] = {0, 1};
+  const char *const up_a[]     = {"up-a"};
+  aurora_tb_u64(&tb, 2);
+  aurora_tb_route(&tb, "pass-route", "*", "/pass", NULL, 0, NULL, 0, up_a, 1, 2U * 1024U * 1024U);
+  aurora_tb_route(&tb, "allow-route", "*", "/allow", allow_in, 1, allow_eg, 2, up_a, 1, 2U * 1024U * 1024U);
+
+  size_t bundle_len = aurora_tb_finish_bundle(&tb);
+  if (bundle_len == 0 || aurora_shm_publish_bundle(77, bundle_raw, bundle_len) != 0) {
     fprintf(stderr, "aurora_shm_publish_bundle failed\n");
     return 1;
   }
   aurora_policy_sync();
+  if (aurora_policy_generation() != 77) {
+    fprintf(stderr, "aurora_policy_sync failed (gen=%lu)\n", (unsigned long)aurora_policy_generation());
+    return 1;
+  }
 #endif
 
   ngx_http_gateway_loc_conf_t lcf_off = {0, ngx_null_string};
@@ -362,16 +409,18 @@ int main(void) {
   print_row("body_filter streaming passthrough (!need_body)", 2000000ULL, t1 - t0, c1 - c0, 0);
 
   /* 2. Header collection scaling N = 8, 32, 64 */
-  const size_t n_hdrs[] = {8, 32, 64};
-  AuroraHeader marshaled[AURORA_MAX_HEADERS];
-  uint32_t     mcnt = 0;
+  const size_t        n_hdrs[] = {8, 32, 64};
+  AuroraHeader        marshaled[AURORA_MAX_HEADERS];
+  const AuroraHeader *mptr = marshaled;
+  uint32_t            mcnt = 0;
   for (size_t idx = 0; idx < 3; idx++) {
     reset_req_pool(pool);
     populate_request(&r, pool, &conn, loc_on, ctx_arr, "/pass/ping", n_hdrs[idx]);
     c0 = __rdtsc();
     t0 = now_ns();
     for (uint64_t i = 0; i < 1000000ULL; i++) {
-      ngx_http_gateway_collect_headers(&r.headers_in.headers, marshaled, &mcnt);
+      ngx_http_gateway_collect_headers(
+          pool, &r.headers_in.headers, marshaled, AURORA_MAX_HEADERS, &mptr, &mcnt);
     }
     t1 = now_ns();
     c1 = __rdtsc();

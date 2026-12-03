@@ -1,24 +1,3 @@
-/*
- *  [Master Boot / Reload / Exit]
- *    init_module  --> aurora_abi_version() == 5 --> aurora_master_init(workers)
- *    exit_master  --> aurora_master_exit()
- *
- *  [Worker Boot]
- *    init_process --> aurora_abi_version() == 5 --> aurora_process_init(worker)
- *                                                       |
- *                                                       +--> sync_timer (50ms)
- *
- *  [HTTP Request Hook Wiring]
- *    ACCESS_PHASE  ---> ngx_http_gateway_ingress_handler
- *    $var resolve  ---> ngx_http_gateway_variable_upstream ($gateway_upstream)
- *    header_filter ---> ngx_http_gateway_header_filter ---> next_header_filter
- *    body_filter   ---> ngx_http_gateway_body_filter   ---> next_body_filter
- *    LOG_PHASE     ---> ngx_http_gateway_log_handler    (keeps core access_log)
- *
- *  [Worker Exit]
- *    exit_process  ---> del(sync_timer) --> aurora_process_exit()
- */
-
 #include "gateway.h"
 
 ngx_http_output_header_filter_pt ngx_http_next_header_filter;
@@ -83,6 +62,14 @@ ngx_module_t ngx_http_gateway_module = {
     NGX_MODULE_V1_PADDING
 };
 
+static AURORA_COLD void policy_sync_timer_handler(ngx_event_t *ev) {
+  ngx_http_gateway_sync_clock();
+  aurora_policy_sync();
+  if (!ngx_exiting && !ngx_terminate) {
+    ngx_add_timer(ev, 50);
+  }
+}
+
 static void *ngx_http_gateway_create_loc_conf(ngx_conf_t *cf) {
   ngx_http_gateway_loc_conf_t *lcf =
       ngx_pcalloc(cf->pool, sizeof(ngx_http_gateway_loc_conf_t));
@@ -103,10 +90,7 @@ static char *ngx_http_gateway_merge_loc_conf(ngx_conf_t *cf, void *parent, void 
 }
 
 static ngx_int_t ngx_http_gateway_preconfiguration(ngx_conf_t *cf) {
-  /*
-   * Mark $gateway_upstream NOCACHEABLE so internal redirects and rewrite loops
-   * re-resolve the upstream target after policy evaluation instead of pinning stale values.
-   */
+  /* QUIRK: NOCACHEABLE forces $gateway_upstream re-resolution after internal redirects. */
   ngx_http_variable_t *var = ngx_http_add_variable(
       cf, &gateway_upstream_var_name, NGX_HTTP_VAR_CHANGEABLE | NGX_HTTP_VAR_NOCACHEABLE);
   if (var == NULL) {
@@ -123,14 +107,12 @@ static ngx_int_t ngx_http_gateway_postconfiguration(ngx_conf_t *cf) {
     return NGX_ERROR;
   }
 
-  /* Run after rewrite/server matching so final URI and location conf are settled. */
   ngx_http_handler_pt *h = ngx_array_push(&cmcf->phases[NGX_HTTP_ACCESS_PHASE].handlers);
   if (h == NULL) {
     return NGX_ERROR;
   }
   *h = ngx_http_gateway_ingress_handler;
 
-  /* Wrap global filter head so our egress headers/body mutations execute before transport write. */
   ngx_http_next_header_filter = ngx_http_top_header_filter;
   ngx_http_top_header_filter  = ngx_http_gateway_header_filter;
 
@@ -140,7 +122,6 @@ static ngx_int_t ngx_http_gateway_postconfiguration(ngx_conf_t *cf) {
   ngx_http_next_request_body_filter = ngx_http_top_request_body_filter;
   ngx_http_top_request_body_filter  = ngx_http_gateway_request_body_filter;
 
-  /* Registering an explicit LOG_PHASE handler avoids hijacking ngx_http_log_module access logs. */
   h = ngx_array_push(&cmcf->phases[NGX_HTTP_LOG_PHASE].handlers);
   if (h == NULL) {
     return NGX_ERROR;
@@ -161,7 +142,10 @@ static ngx_int_t ngx_http_gateway_init_module(ngx_cycle_t *cycle) {
   ngx_core_conf_t *ccf = (cycle != NULL && cycle->conf_ctx != NULL)
                              ? (ngx_core_conf_t *)ngx_get_conf(cycle->conf_ctx, ngx_core_module)
                              : NULL;
-  uint32_t workers = (ccf != NULL && ccf->worker_processes > 0) ? (uint32_t)ccf->worker_processes : 1U;
+  uint32_t workers =
+      (ccf != NULL && ccf->worker_processes > 0 && ccf->worker_processes <= INT32_MAX)
+          ? (uint32_t)ccf->worker_processes
+          : 1U;
 
   if (aurora_master_init(workers) != 0) {
     ngx_log_error(NGX_LOG_EMERG, cycle->log, 0, "aurora_master_init failed");
@@ -172,10 +156,6 @@ static ngx_int_t ngx_http_gateway_init_module(ngx_cycle_t *cycle) {
 }
 
 static ngx_int_t ngx_http_gateway_init_process(ngx_cycle_t *cycle) {
-  /*
-   * Guard against binary skew between dynamic .so and libaurora_ffi.a before
-   * touching shared-memory arenas or registering per-worker telemetry lanes.
-   */
   if (aurora_abi_version() != AURORA_ABI_VERSION) {
     ngx_log_error(NGX_LOG_EMERG, cycle->log, 0,
                   "aurora-ffi ABI version mismatch: expected %d, got %ud",
@@ -190,9 +170,8 @@ static ngx_int_t ngx_http_gateway_init_process(ngx_cycle_t *cycle) {
 
   ngx_http_gateway_sync_clock();
 
-  /* Initial sync timer fires quickly so workers converge promptly after reload/spawn. */
   ngx_memzero(&sync_timer, sizeof(sync_timer));
-  sync_timer.handler = ngx_http_gateway_policy_sync_timer_handler;
+  sync_timer.handler = policy_sync_timer_handler;
   sync_timer.log     = cycle->log;
   sync_timer.data    = NULL;
   ngx_add_timer(&sync_timer, 50);
@@ -201,6 +180,7 @@ static ngx_int_t ngx_http_gateway_init_process(ngx_cycle_t *cycle) {
 }
 
 static void ngx_http_gateway_exit_process(ngx_cycle_t *cycle) {
+  (void)cycle;
   if (sync_timer.timer_set) {
     ngx_del_timer(&sync_timer);
   }

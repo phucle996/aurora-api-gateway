@@ -1,0 +1,114 @@
+#include "gateway.h"
+
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L && defined(__LP64__)
+_Static_assert(offsetof(ngx_http_gateway_ctx_t, req_body) == 64,
+               "Hot ctx fields must fit inside a single 64-byte cache line");
+_Static_assert(sizeof(ngx_http_gateway_ctx_t) == 80,
+               "ngx_http_gateway_ctx_t size regression");
+#endif
+
+static uint64_t g_mono_to_unix_delta = 0;
+static uint64_t g_clock_min_mono     = 0;
+static uint8_t  g_clock_synced       = 0;
+
+AURORA_COLD void ngx_http_gateway_sync_clock(void) {
+  uint64_t rt = aurora_realtime_ns();
+  uint64_t mt = aurora_monotonic_ns();
+  if (rt != 0ULL) {
+    g_mono_to_unix_delta = rt - mt;
+    g_clock_min_mono     = (mt > rt) ? (mt - rt) : 0ULL;
+    g_clock_synced       = 1;
+  }
+}
+
+uint64_t ngx_http_gateway_mono_to_unix_ns(uint64_t mono_ns) {
+  if (AURORA_UNLIKELY(g_clock_synced == 0)) {
+    ngx_http_gateway_sync_clock();
+  }
+  if (AURORA_UNLIKELY(mono_ns < g_clock_min_mono)) {
+    return 0ULL;
+  }
+  return mono_ns + g_mono_to_unix_delta;
+}
+
+void *ngx_http_gateway_pool_alloc(void *alloc_ctx, size_t len) {
+  if (AURORA_UNLIKELY(alloc_ctx == NULL || len == 0)) {
+    return NULL;
+  }
+  return ngx_pnalloc((ngx_pool_t *)alloc_ctx, len);
+}
+
+static void pool_cleanup_handler(void *data) {
+  ngx_http_gateway_ctx_t *ctx = data;
+  if (AURORA_UNLIKELY(ctx == NULL)) {
+    return;
+  }
+  if (ctx->state_flags & AURORA_CTX_IN_FLIGHT) {
+    ctx->state_flags &= (uint16_t)~AURORA_CTX_IN_FLIGHT;
+    aurora_in_flight_leave();
+  }
+}
+
+static AURORA_COLD ngx_http_gateway_ctx_t *alloc_gateway_ctx(ngx_http_request_t *r) {
+  ngx_http_gateway_ctx_t *ctx = ngx_pcalloc(r->pool, sizeof(ngx_http_gateway_ctx_t));
+  if (AURORA_UNLIKELY(ctx == NULL)) {
+    return NULL;
+  }
+
+  ngx_pool_cleanup_t *cln = ngx_pool_cleanup_add(r->pool, 0);
+  if (AURORA_UNLIKELY(cln == NULL)) {
+    return NULL;
+  }
+  cln->handler = pool_cleanup_handler;
+  cln->data    = ctx;
+
+  ctx->plan_id  = UINT32_MAX;
+  ctx->start_ns = aurora_monotonic_ns();
+  ngx_http_set_ctx(r, ctx, ngx_http_gateway_module);
+  return ctx;
+}
+
+ngx_http_gateway_ctx_t *ngx_http_gateway_ensure_ctx(ngx_http_request_t *r) {
+  ngx_http_gateway_ctx_t *ctx = ngx_http_get_module_ctx(r, ngx_http_gateway_module);
+  if (AURORA_LIKELY(ctx != NULL)) {
+    return ctx;
+  }
+  return alloc_gateway_ctx(r);
+}
+
+AURORA_COLD aurora_req_body_t *ngx_http_gateway_ensure_req_body(ngx_http_request_t *r,
+                                                                ngx_http_gateway_ctx_t *ctx) {
+  if (ctx->req_body != NULL) {
+    return ctx->req_body;
+  }
+  aurora_req_body_t *rb = ngx_pcalloc(r->pool, sizeof(aurora_req_body_t));
+  if (AURORA_UNLIKELY(rb == NULL)) {
+    return NULL;
+  }
+  ctx->req_body = rb;
+  return rb;
+}
+
+AURORA_COLD aurora_egress_buf_t *ngx_http_gateway_ensure_egress_buf(ngx_http_request_t *r,
+                                                                    ngx_http_gateway_ctx_t *ctx) {
+  if (ctx->egress_buf != NULL) {
+    return ctx->egress_buf;
+  }
+  aurora_egress_buf_t *eb = ngx_pcalloc(r->pool, sizeof(aurora_egress_buf_t));
+  if (AURORA_UNLIKELY(eb == NULL)) {
+    return NULL;
+  }
+  ctx->egress_buf = eb;
+  return eb;
+}
+
+ngx_str_t ngx_http_gateway_extract_host(const ngx_http_request_t *r) {
+  if (AURORA_LIKELY(r->headers_in.server.len > 0)) {
+    return r->headers_in.server;
+  }
+  if (r->headers_in.host != NULL) {
+    return r->headers_in.host->value;
+  }
+  ngx_str_t empty = {0, NULL};
+  return empty;
+}

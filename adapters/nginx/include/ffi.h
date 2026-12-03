@@ -186,6 +186,21 @@ typedef struct {
   uint64_t       gateway_duration_ns;
 } AuroraLogInput;
 
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L && defined(__LP64__)
+_Static_assert(sizeof(AuroraHeader) == 40, "AuroraHeader ABI size mismatch");
+_Static_assert(sizeof(AuroraSha256Ctx) == 256, "AuroraSha256Ctx ABI size mismatch");
+_Static_assert(sizeof(AuroraIngressInput) == 168, "AuroraIngressInput ABI size mismatch");
+_Static_assert(sizeof(AuroraIngressOutcome) == 2696, "AuroraIngressOutcome ABI size mismatch");
+_Static_assert(sizeof(AuroraEgressInput) == 216, "AuroraEgressInput ABI size mismatch");
+_Static_assert(sizeof(AuroraEgressOutcome) == 2600, "AuroraEgressOutcome ABI size mismatch");
+_Static_assert(sizeof(AuroraLogInput) == 136, "AuroraLogInput ABI size mismatch");
+_Static_assert(offsetof(AuroraIngressInput, now_unix_nanos) == 160, "AuroraIngressInput offset mismatch");
+_Static_assert(offsetof(AuroraIngressOutcome, headers) == 136, "AuroraIngressOutcome offset mismatch");
+_Static_assert(offsetof(AuroraEgressInput, now_unix_nanos) == 208, "AuroraEgressInput offset mismatch");
+_Static_assert(offsetof(AuroraEgressOutcome, headers) == 24, "AuroraEgressOutcome offset mismatch");
+_Static_assert(offsetof(AuroraLogInput, gateway_duration_ns) == 128, "AuroraLogInput offset mismatch");
+#endif
+
 uint32_t aurora_abi_version(void);
 uint32_t aurora_master_init(uint32_t worker_count);
 void     aurora_master_exit(void);
