@@ -212,7 +212,7 @@ impl CompressionCodec {
 pub enum PartitionStrategy {
     #[default]
     RoundRobin,
-    RouteId,
+    Route,
     PeerIp,
 }
 
@@ -220,10 +220,10 @@ impl PartitionStrategy {
     pub fn parse(s: &str) -> Result<Self, PluginError> {
         match s.trim().to_ascii_lowercase().as_str() {
             "round_robin" => Ok(Self::RoundRobin),
-            "route_id" => Ok(Self::RouteId),
+            "route" => Ok(Self::Route),
             "peer_ip" => Ok(Self::PeerIp),
             other => Err(PluginError::Config(format!(
-                "Invalid Kafka partitioner '{other}': supported strategies are 'round_robin', 'route_id', 'peer_ip'"
+                "Invalid Kafka partitioner '{other}': supported strategies are 'round_robin', 'route', 'peer_ip'"
             ))),
         }
     }

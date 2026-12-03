@@ -492,7 +492,7 @@ pub(super) unsafe fn write_varint_ptr(ptr: *mut u8, mut v: usize) -> usize {
 }
 
 #[inline(always)]
-pub(super) fn fast_write_iso8601_utc(buf: &mut Vec<u8>, ts: u64) {
+pub(super) fn format_iso8601_utc_bytes(ts: u64) -> [u8; 20] {
     let sec = (ts % 60) as usize;
     let min = ((ts / 60) % 60) as usize;
     let hour = ((ts / 3600) % 24) as usize;
@@ -517,7 +517,7 @@ pub(super) fn fast_write_iso8601_utc(buf: &mut Vec<u8>, ts: u64) {
     let min2 = min * 2;
     let s2 = sec * 2;
 
-    let out = [
+    [
         DIGIT_PAIRS[y_hi],
         DIGIT_PAIRS[y_hi + 1],
         DIGIT_PAIRS[y_lo],
@@ -538,8 +538,12 @@ pub(super) fn fast_write_iso8601_utc(buf: &mut Vec<u8>, ts: u64) {
         DIGIT_PAIRS[s2],
         DIGIT_PAIRS[s2 + 1],
         b'Z',
-    ];
-    buf.extend_from_slice(&out);
+    ]
+}
+
+#[inline(always)]
+pub(super) fn fast_write_iso8601_utc(buf: &mut Vec<u8>, ts: u64) {
+    buf.extend_from_slice(&format_iso8601_utc_bytes(ts));
 }
 
 #[inline(always)]

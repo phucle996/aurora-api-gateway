@@ -35,7 +35,7 @@ Requires non-empty `etp_id` (validated against `EtpKind` at `attach_etp()`). Opt
 | `index` / `op_type` / `pipeline` | Elasticsearch | ETP `index` or `"velda-logs"` / `"create"` | `op_type`: `"create"` \| `"index"` (`"create"` required for Data Streams) |
 | `service_name` / `labels` | Loki, OTLP *(svc)* | `"aurora-edge"` / `{}` | Non-empty `service_name`; Prometheus `[a-zA-Z_][a-zA-Z0-9_]*` label keys |
 | `prefix` | S3 | `"velda-logs"` | Object prefix (`..` rejected) |
-| `topic` / `acks` / `partitioner` / `metadata_refresh_ms` | Kafka | `acks="leader"`, `partitioner="round_robin"`, `300_000` | Topic `<=249` `[A-Za-z0-9._-]`; `acks`: `none\|0\|leader\|1\|all\|-1`; `partitioner`: `round_robin\|route_id\|peer_ip`; refresh `1_000..=3_600_000` |
+| `topic` / `acks` / `partitioner` / `metadata_refresh_ms` | Kafka | `acks="leader"`, `partitioner="round_robin"`, `300_000` | Topic `<=249` `[A-Za-z0-9._-]`; `acks`: `none\|0\|leader\|1\|all\|-1`; `partitioner`: `round_robin\|route\|peer_ip`; refresh `1_000..=3_600_000` |
 
 ```json
 {

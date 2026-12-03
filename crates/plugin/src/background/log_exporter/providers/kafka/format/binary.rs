@@ -1,32 +1,26 @@
-//! Raw Binary Access Log Formatting (`log_exporter::providers::kafka::format::binary`).
-//!
-//! ```text
-//!   TelemetryRecord (C-ABI repr(C, align(64)))
-//!         ├─ [0..74]          ──► fixed POD fields (request_id..url_len, native-endian)
-//!         '-- [74..74+url_len]──► raw UTF-8 / ASCII URL bytes
-//! ```
-
 use aurora_observability::TelemetryRecord;
 
-/// Fixed-size binary header length in bytes (excluding variable-length URL).
-pub const BINARY_HEADER_LEN: usize = core::mem::offset_of!(TelemetryRecord, url_bytes);
+const BINARY_HEADER_LEN: usize = core::mem::offset_of!(TelemetryRecord, url_bytes);
 
-/// Serializes an [`TelemetryRecord`] into raw binary representation without stringification.
 #[inline]
-pub fn format_single_record_binary(rec: &TelemetryRecord, out: &mut Vec<u8>) {
-    let url_len = rec.url_len as usize;
+pub(in crate::background::log_exporter::providers::kafka) fn format_single_record_binary(rec: &TelemetryRecord, out: &mut Vec<u8>) {
+    let url_len = (rec.url_len as usize).min(rec.url_bytes.len());
     let total_len = BINARY_HEADER_LEN + url_len;
     out.reserve(total_len);
 
+    // SAFETY: `out.reserve(total_len)` guarantees `total_len` writable bytes at `out.as_mut_ptr().add(out.len())`;
+    // `BINARY_HEADER_LEN == offset_of!(TelemetryRecord, url_bytes) <= size_of::<TelemetryRecord>()`;
+    // `url_len <= rec.url_bytes.len()`; and shared `rec` cannot alias owned heap storage of `out`.
     unsafe {
-        let base_ptr = rec as *const TelemetryRecord as *const u8;
+        let base_ptr = (rec as *const TelemetryRecord).cast::<u8>();
         let out_ptr = out.as_mut_ptr().add(out.len());
-        // Copy 74 bytes of fixed fields directly
         core::ptr::copy_nonoverlapping(base_ptr, out_ptr, BINARY_HEADER_LEN);
-        // Copy url_bytes[..url_len] directly
         if url_len > 0 {
-            let url_src = rec.url_bytes.as_ptr();
-            core::ptr::copy_nonoverlapping(url_src, out_ptr.add(BINARY_HEADER_LEN), url_len);
+            core::ptr::copy_nonoverlapping(
+                rec.url_bytes.as_ptr(),
+                out_ptr.add(BINARY_HEADER_LEN),
+                url_len,
+            );
         }
         out.set_len(out.len() + total_len);
     }
@@ -39,7 +33,7 @@ mod tests {
     use aurora_observability::ResponseSource;
 
     #[test]
-    fn test_format_single_record_binary() {
+    fn format_binary() {
         let mut rec = TelemetryRecord::zeroed();
         rec.request_id = 0x0102_0304_0506_0708;
         rec.duration_ns = 50_000;
@@ -57,9 +51,7 @@ mod tests {
 
         assert_eq!(BINARY_HEADER_LEN, 74);
         assert_eq!(out.len(), BINARY_HEADER_LEN + 8);
-        // Verify request_id LE bytes at 0..8
         assert_eq!(&out[0..8], &rec.request_id.to_ne_bytes());
-        // Verify URL string bytes at 74..82
         assert_eq!(&out[74..82], b"/healthz");
     }
 }

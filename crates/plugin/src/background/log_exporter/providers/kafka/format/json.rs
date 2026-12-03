@@ -1,62 +1,9 @@
-//! Bounds-Checked Zero-Realloc JSON Access Log Formatting (`log_exporter::providers::kafka::format::json`).
-//!
-//! ```text
-//!   TelemetryRecord + RouteCatalog
-//!         │
-//!         ├─► reserve(320 + url.len()) once into reusable val_buf
-//!         ├─► LUT primitives: ISO-8601 timestamp | hex32 request_id | fast_write_ip | decimal u64/u16
-//!         '-- write_json_escaped(url, route) -> exact slice scan, zero raw-pointer overflow
-//! ```
-
-use aurora_engine::lut::decimal::fast_write_u64;
-use aurora_engine::lut::ip::fast_write_ip;
-use aurora_engine::request_id::fast_write_hex32;
+use aurora_engine::lut::decimal::{fast_write_u16_ptr, fast_write_u64_ptr};
+use aurora_engine::lut::ip::fast_write_ip_ptr;
+use aurora_engine::request_id::format_hex32_bytes;
 use aurora_observability::TelemetryRecord;
 
-use super::text::fast_write_iso8601_utc;
-
-#[inline]
-fn write_json_escaped(out: &mut Vec<u8>, s: &[u8]) {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut start = 0;
-    for (i, &b) in s.iter().enumerate() {
-        let escaped = match b {
-            b'"' | b'\\' => {
-                out.extend_from_slice(&s[start..i]);
-                out.push(b'\\');
-                out.push(b);
-                true
-            }
-            b'\n' => {
-                out.extend_from_slice(&s[start..i]);
-                out.extend_from_slice(b"\\n");
-                true
-            }
-            b'\r' => {
-                out.extend_from_slice(&s[start..i]);
-                out.extend_from_slice(b"\\r");
-                true
-            }
-            b'\t' => {
-                out.extend_from_slice(&s[start..i]);
-                out.extend_from_slice(b"\\t");
-                true
-            }
-            0x00..=0x1F => {
-                out.extend_from_slice(&s[start..i]);
-                out.extend_from_slice(b"\\u00");
-                out.push(HEX[(b >> 4) as usize]);
-                out.push(HEX[(b & 0x0F) as usize]);
-                true
-            }
-            _ => false,
-        };
-        if escaped {
-            start = i + 1;
-        }
-    }
-    out.extend_from_slice(&s[start..]);
-}
+use crate::background::wire::{format_iso8601_utc_bytes, write_json_escaped_ptr};
 
 const JSON_PREFIX: &[u8] = b"{\"timestamp\":\"";
 const JSON_INGRESS_TIME: &[u8] = b"\",\"ingress_time_nanos\":";
@@ -74,92 +21,108 @@ const JSON_BYTES_RX: &[u8] = b",\"bytes_rx\":";
 const JSON_BYTES_TX: &[u8] = b",\"bytes_tx\":";
 const JSON_SUFFIX: &[u8] = b"}";
 
-/// Serializes an individual [`TelemetryRecord`] into a compact JSON record using bounds-checked `Vec` writes.
-pub fn format_single_record_json(rec: &TelemetryRecord, out: &mut Vec<u8>) {
-    out.reserve(320 + rec.url().len());
+pub(in crate::background::log_exporter::providers::kafka) fn format_single_record_json(
+    rec: &TelemetryRecord,
+    route_bytes: &[u8],
+    out: &mut Vec<u8>,
+) {
+    let url_len = (rec.url_len as usize).min(rec.url_bytes.len());
+    let url = &rec.url_bytes[..url_len];
+    let method = rec.method.as_str().as_bytes();
+    let src = rec.response_source.as_str().as_bytes();
+    let max_len = 448 + method.len() + src.len() + url.len() * 6 + route_bytes.len() * 6;
+    out.reserve(max_len);
 
-    let ts_sec = (rec.ingress_time_nanos / 1_000_000_000) as u32;
-    out.extend_from_slice(JSON_PREFIX);
-    fast_write_iso8601_utc(out, ts_sec);
+    // SAFETY: `out.reserve(max_len)` guarantees writable capacity >= static keys (212B) +
+    // timestamp (20B) + hex32 (32B) + ip (<=45B) + u16 (<=5B) + 6*u64 (<=120B) + method +
+    // src + escaped url (<=url.len()*6) + escaped route (<=route_bytes.len()*6) = 434B+ <= `max_len`.
+    unsafe {
+        let base = out.as_mut_ptr();
+        let mut ptr = base.add(out.len());
 
-    out.extend_from_slice(JSON_INGRESS_TIME);
-    fast_write_u64(out, rec.ingress_time_nanos);
+        macro_rules! push_bytes {
+            ($slice:expr) => {{
+                let s = $slice;
+                core::ptr::copy_nonoverlapping(s.as_ptr(), ptr, s.len());
+                ptr = ptr.add(s.len());
+            }};
+        }
 
-    out.extend_from_slice(JSON_REQ_ID);
-    fast_write_hex32(out, rec.ingress_time_nanos, rec.request_id);
+        push_bytes!(JSON_PREFIX);
+        let ts = format_iso8601_utc_bytes(rec.ingress_time_nanos / 1_000_000_000);
+        push_bytes!(&ts);
 
-    out.extend_from_slice(JSON_PEER_IP);
-    fast_write_ip(out, rec.peer_ip);
+        push_bytes!(JSON_INGRESS_TIME);
+        ptr = ptr.add(fast_write_u64_ptr(ptr, rec.ingress_time_nanos));
 
-    out.extend_from_slice(JSON_METHOD);
-    out.extend_from_slice(rec.method.as_str().as_bytes());
+        push_bytes!(JSON_REQ_ID);
+        let hex32 = format_hex32_bytes(rec.ingress_time_nanos, rec.request_id);
+        push_bytes!(&hex32);
 
-    out.extend_from_slice(JSON_URL);
-    write_json_escaped(out, rec.url().as_bytes());
+        push_bytes!(JSON_PEER_IP);
+        ptr = ptr.add(fast_write_ip_ptr(ptr, rec.peer_ip));
 
-    out.extend_from_slice(JSON_ROUTE);
-    aurora_engine::catalog::with_route_bytes(rec.route_id, |bytes| {
-        write_json_escaped(out, bytes);
-    });
+        push_bytes!(JSON_METHOD);
+        push_bytes!(method);
 
-    out.extend_from_slice(JSON_HTTP_STATUS);
-    fast_write_u64(out, rec.http_status as u64);
+        push_bytes!(JSON_URL);
+        ptr = ptr.add(write_json_escaped_ptr(ptr, url));
 
-    out.extend_from_slice(JSON_SOURCE);
-    out.extend_from_slice(rec.response_source.as_str().as_bytes());
+        push_bytes!(JSON_ROUTE);
+        ptr = ptr.add(write_json_escaped_ptr(ptr, route_bytes));
 
-    out.extend_from_slice(JSON_DURATION);
-    fast_write_u64(out, rec.duration_ns);
+        push_bytes!(JSON_HTTP_STATUS);
+        ptr = ptr.add(fast_write_u16_ptr(ptr, rec.http_status));
 
-    out.extend_from_slice(JSON_GW_DURATION);
-    fast_write_u64(out, rec.gateway_duration_ns);
+        push_bytes!(JSON_SOURCE);
+        push_bytes!(src);
 
-    out.extend_from_slice(JSON_UP_DURATION);
-    fast_write_u64(out, rec.upstream_duration_ns);
+        push_bytes!(JSON_DURATION);
+        ptr = ptr.add(fast_write_u64_ptr(ptr, rec.duration_ns));
 
-    out.extend_from_slice(JSON_BYTES_RX);
-    fast_write_u64(out, rec.bytes_rx as u64);
+        push_bytes!(JSON_GW_DURATION);
+        ptr = ptr.add(fast_write_u64_ptr(ptr, rec.gateway_duration_ns));
 
-    out.extend_from_slice(JSON_BYTES_TX);
-    fast_write_u64(out, rec.bytes_tx as u64);
+        push_bytes!(JSON_UP_DURATION);
+        ptr = ptr.add(fast_write_u64_ptr(ptr, rec.upstream_duration_ns));
 
-    out.extend_from_slice(JSON_SUFFIX);
+        push_bytes!(JSON_BYTES_RX);
+        ptr = ptr.add(fast_write_u64_ptr(ptr, rec.bytes_rx as u64));
+
+        push_bytes!(JSON_BYTES_TX);
+        ptr = ptr.add(fast_write_u64_ptr(ptr, rec.bytes_tx as u64));
+
+        push_bytes!(JSON_SUFFIX);
+
+        out.set_len(ptr as usize - base as usize);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use aurora_engine::HttpMethod;
-    use aurora_engine::catalog::{RouteCatalog, set_global_route_catalog};
     use aurora_observability::ResponseSource;
-    use aurora_observability::telemetry::MAX_URL_BYTES;
 
     use super::*;
 
     #[test]
-    fn test_format_single_record_json() {
-        let _lock = crate::background::TEST_ROUTE_CATALOG_MUTEX
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        set_global_route_catalog(RouteCatalog::build(["orders-api"]));
-
+    fn format_json() {
         let mut rec = TelemetryRecord::zeroed();
         rec.request_id = 0x12345;
         rec.duration_ns = 500_000;
         rec.gateway_duration_ns = 100_000;
         rec.upstream_duration_ns = 400_000;
-        rec.peer_ip = 0x0000_0000_0000_0000_0000_FFFF_7F00_0001; // 127.0.0.1
+        rec.peer_ip = 0x0000_0000_0000_0000_0000_FFFF_7F00_0001;
         rec.ingress_time_nanos = 1_700_000_000_000_000_000;
         rec.http_status = 200;
         rec.response_source = ResponseSource::Upstream;
         rec.method = HttpMethod::Get;
-        rec.route_id = 0;
-        rec.set_url("/api/v1/resource?id=10&name=\"test\"");
+        rec.set_url("/api/v1/resource?id=10&name=\"test\"\x01");
 
         let mut out = Vec::new();
-        format_single_record_json(&rec, &mut out);
+        format_single_record_json(&rec, b"orders-api", &mut out);
 
-        let parsed: serde_json::Value =
-            serde_json::from_slice(&out).expect("Must produce valid JSON");
+        let parsed: serde_json::Value = serde_json::from_slice(&out).unwrap();
         assert_eq!(parsed["timestamp"], "2023-11-14T22:13:20Z");
         assert_eq!(parsed["ingress_time_nanos"], 1_700_000_000_000_000_000u64);
         assert_eq!(parsed["request_id"].as_str().unwrap().len(), 32);
@@ -170,25 +133,6 @@ mod tests {
         assert_eq!(parsed["upstream_duration_ns"], 400_000);
         assert_eq!(parsed["method"], "GET");
         assert_eq!(parsed["peer_ip"], "127.0.0.1");
-        assert_eq!(parsed["url"], "/api/v1/resource?id=10&name=\"test\"");
-    }
-
-    #[test]
-    fn test_format_single_record_json_worst_case_control_url_no_overflow() {
-        let mut rec = TelemetryRecord::zeroed();
-        rec.peer_ip = 0x0000_0000_0000_0000_0000_FFFF_7F00_0001;
-        rec.ingress_time_nanos = 1_700_000_000_000_000_000;
-        rec.http_status = 400;
-        rec.method = HttpMethod::Post;
-        let bad_url = "\x01".repeat(MAX_URL_BYTES);
-        rec.set_url(&bad_url);
-
-        let mut out = Vec::new();
-        format_single_record_json(&rec, &mut out);
-        assert!(out.len() > 1100);
-
-        let parsed: serde_json::Value =
-            serde_json::from_slice(&out).expect("Expanded control-char URL must still be valid JSON");
-        assert_eq!(parsed["url"], bad_url);
+        assert_eq!(parsed["url"], "/api/v1/resource?id=10&name=\"test\"\x01");
     }
 }

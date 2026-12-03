@@ -1,13 +1,3 @@
-//! Castagnoli CRC32-C Checksum (`log_exporter::providers::kafka::format::crc32c`).
-//!
-//! ```text
-//!   crc32c(data)
-//!     ├─ x86_64 + SSE4.2 (compile-time) ──► 3-way interleaved crc32q pipeline (768B chunks)
-//!     │                                       '-- linear GF(2) reduction tables (SHIFT_K / SHIFT_2K)
-//!     '-- portable / scalar tail        ──► 256-entry lookup table CRC32C_TABLE (0x82F63B78)
-//! ```
-
-/// Precomputed 256-entry lookup table for CRC32-C (Castagnoli polynomial fallback).
 const CRC32C_TABLE: [u32; 256] = {
     let mut table = [0u32; 256];
     let mut i = 0;
@@ -28,9 +18,9 @@ const CRC32C_TABLE: [u32; 256] = {
     table
 };
 
-/// Computes Castagnoli CRC32-C via 256-entry lookup table (pure software fallback).
+#[cfg(any(test, not(all(target_arch = "x86_64", target_feature = "sse4.2"))))]
 #[inline]
-pub fn crc32c_table(data: &[u8]) -> u32 {
+fn crc32c_table(data: &[u8]) -> u32 {
     let mut crc = !0u32;
     for &b in data {
         crc = (crc >> 8) ^ CRC32C_TABLE[((crc ^ (b as u32)) & 0xFF) as usize];
@@ -101,13 +91,15 @@ fn shift_2k(c: u32) -> u32 {
         ^ SHIFT_2K_TABLE[3][((c >> 24) & 0xFF) as usize]
 }
 
-/// Hardware-accelerated CRC32-C (Castagnoli) using 3-way ILP x86_64 SSE4.2 `crc32q`.
-///
 /// # Safety
+///
 /// Caller must ensure CPU target feature `sse4.2` is supported and enabled.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "sse4.2")]
 unsafe fn crc32c_sse42(data: &[u8]) -> u32 {
+    // SAFETY: Each loop condition guarantees `len` covers every unaligned read and pointer
+    // advance inside `data` (`CHUNK = 768`, `32`, `8`, `4`, `2`, `1`), and SSE4.2 is enabled
+    // by the function contract.
     unsafe {
         let mut ptr = data.as_ptr();
         let mut len = data.len();
@@ -203,11 +195,11 @@ unsafe fn crc32c_sse42(data: &[u8]) -> u32 {
     }
 }
 
-/// Computes Castagnoli CRC32-C checksum over `data` using compile-time target dispatch.
-#[inline]
-pub fn crc32c(data: &[u8]) -> u32 {
+#[inline(never)]
+pub(super) fn crc32c(data: &[u8]) -> u32 {
     #[cfg(all(target_arch = "x86_64", target_feature = "sse4.2"))]
     {
+        // SAFETY: Compiled only under `target_arch = "x86_64"` with `target_feature = "sse4.2"`.
         unsafe { crc32c_sse42(data) }
     }
     #[cfg(not(all(target_arch = "x86_64", target_feature = "sse4.2")))]
@@ -221,7 +213,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_crc32c_standard_vectors() {
+    fn crc32c_vectors() {
         assert_eq!(crc32c(b""), 0);
         assert_eq!(crc32c(b"123456789"), 0xe3069283);
         assert_eq!(crc32c_table(b"123456789"), 0xe3069283);

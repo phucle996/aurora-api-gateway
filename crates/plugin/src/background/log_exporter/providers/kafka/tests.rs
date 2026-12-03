@@ -1,5 +1,5 @@
 use std::sync::Mutex;
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use aurora_engine::HttpMethod;
 use aurora_etp::{EtpEntryConfig, EtpKind, EtpPoolSettings, EtpRegistry, EtpTransportSecurity};
@@ -15,6 +15,13 @@ struct MockMetadataBehavior {
     partitions: Vec<(i32, i32, i16)>,
 }
 
+fn frame_bytes(body: Vec<u8>) -> Vec<u8> {
+    let mut frame = Vec::with_capacity(4 + body.len());
+    frame.extend_from_slice(&(body.len() as i32).to_be_bytes());
+    frame.extend_from_slice(&body);
+    frame
+}
+
 fn build_metadata_response_bytes(cid: i32, topic: &str, m: &MockMetadataBehavior) -> Vec<u8> {
     let mut body = Vec::new();
     body.extend_from_slice(&cid.to_be_bytes());
@@ -28,19 +35,19 @@ fn build_metadata_response_bytes(cid: i32, topic: &str, m: &MockMetadataBehavior
     }
     protocol::write_nullable_string(&mut body, Some("mock-cluster"));
     body.extend_from_slice(&1i32.to_be_bytes());
-    body.extend_from_slice(&1i32.to_be_bytes()); // topics_count
+    body.extend_from_slice(&1i32.to_be_bytes());
     body.extend_from_slice(&m.topic_error.to_be_bytes());
     protocol::write_string(&mut body, topic);
-    body.push(0); // is_internal
+    body.push(0);
     body.extend_from_slice(&(m.partitions.len() as i32).to_be_bytes());
     for &(pid, leader_id, err) in &m.partitions {
         body.extend_from_slice(&err.to_be_bytes());
         body.extend_from_slice(&pid.to_be_bytes());
         body.extend_from_slice(&leader_id.to_be_bytes());
-        body.extend_from_slice(&0i32.to_be_bytes()); // replicas
-        body.extend_from_slice(&0i32.to_be_bytes()); // isr
+        body.extend_from_slice(&0i32.to_be_bytes());
+        body.extend_from_slice(&0i32.to_be_bytes());
     }
-    protocol::wrap_framed_request(body)
+    frame_bytes(body)
 }
 
 fn parse_produce_partitions(mut cur: &[u8]) -> Vec<(i32, i32)> {
@@ -78,7 +85,7 @@ fn build_produce_response_bytes(cid: i32, topic: &str, parts: &[(i32, i16)]) -> 
         body.extend_from_slice(&0i64.to_be_bytes());
     }
     body.extend_from_slice(&0i32.to_be_bytes());
-    protocol::wrap_framed_request(body)
+    frame_bytes(body)
 }
 
 fn spawn_mock_broker<FMeta, FProd>(
@@ -187,7 +194,7 @@ fn make_test_records(n: usize) -> Vec<TelemetryRecord> {
 }
 
 #[tokio::test]
-async fn test_multi_broker_leader_routing_and_auto_topic_creation() {
+async fn leader_routing() {
     let l1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let l2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let p1 = l1.local_addr().unwrap().port();
@@ -202,16 +209,13 @@ async fn test_multi_broker_leader_routing_and_auto_topic_creation() {
         {
             let meta_calls = Arc::clone(&meta_calls);
             move |allow_auto| {
-                assert!(
-                    allow_auto,
-                    "Metadata v4 must request allow_auto_topic_creation=1"
-                );
+                assert!(allow_auto);
                 let n = meta_calls.fetch_add(1, Ordering::Relaxed);
                 let brokers = vec![(1, "127.0.0.1".into(), p1), (2, "127.0.0.1".into(), p2)];
                 if n == 0 {
                     MockMetadataBehavior {
                         brokers,
-                        topic_error: 5, // LEADER_NOT_AVAILABLE on first create
+                        topic_error: 5,
                         partitions: vec![],
                     }
                 } else {
@@ -260,9 +264,9 @@ async fn test_multi_broker_leader_routing_and_auto_topic_creation() {
         request_timeout_ms: 2000,
         metadata_refresh_ms: 300_000,
     };
-    let mut wire = KafkaWireState::new(etp, &cfg).unwrap();
+    let mut provider = KafkaLogProvider::new(etp, &cfg).unwrap();
     let records = make_test_records(4);
-    let shipped = wire.produce_records(&records).await.unwrap();
+    let shipped = provider.produce_records(&records).await.unwrap();
 
     assert_eq!(shipped, 4);
     assert_eq!(meta_calls.load(Ordering::Relaxed), 2);
@@ -274,7 +278,7 @@ async fn test_multi_broker_leader_routing_and_auto_topic_creation() {
 }
 
 #[tokio::test]
-async fn test_multi_broker_leader_failover_retry_on_not_leader() {
+async fn leader_failover() {
     let l1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let l2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let p1 = l1.local_addr().unwrap().port();
@@ -322,7 +326,7 @@ async fn test_multi_broker_leader_failover_retry_on_not_leader() {
             move |pid, _cnt| {
                 assert_eq!(pid, 1);
                 b2_attempts.fetch_add(1, Ordering::Relaxed);
-                6 // NOT_LEADER_OR_FOLLOWER
+                6
             }
         },
     );
@@ -340,15 +344,13 @@ async fn test_multi_broker_leader_failover_retry_on_not_leader() {
         request_timeout_ms: 2000,
         metadata_refresh_ms: 300_000,
     };
-    let mut wire = KafkaWireState::new(etp, &cfg).unwrap();
+    let mut provider = KafkaLogProvider::new(etp, &cfg).unwrap();
     let records = make_test_records(4);
-    let shipped = wire.produce_records(&records).await.unwrap();
+    let shipped = provider.produce_records(&records).await.unwrap();
 
     assert_eq!(shipped, 4);
     assert_eq!(b2_attempts.load(Ordering::Relaxed), 1);
     assert_eq!(meta_calls.load(Ordering::Relaxed), 2);
-    // Round 0 sent partition 0 (2 recs) to b1; Round 1 re-bucketed the 2 failed records
-    // across refreshed partitions (0 -> b1, 1 -> b1), delivering 1 + 1 = 2 to b1 (total 4).
     assert_eq!(*b1_produced.lock().unwrap(), vec![(0, 2), (0, 1), (1, 1)]);
 
     h1.abort();
