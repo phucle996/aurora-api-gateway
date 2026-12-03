@@ -37,6 +37,7 @@ pub const AURORA_INGRESS_FLAG_BODY_SHA256: u32 = 1 << 1;
 pub const AURORA_INGRESS_IN_BODY_TRUNCATED: u32 = 1 << 0;
 pub const AURORA_INGRESS_MAX_BODY_BYTES: usize = 32 * 1024;
 pub const AURORA_LOG_FLAG_GATEWAY_RESPONSE: u16 = 1 << 0;
+pub const AURORA_LOG_FLAG_TLS: u16 = 1 << 1;
 pub const AURORA_LOG_FLAGS_RETRY_SHIFT: u32 = 8;
 
 pub type AuroraSha256Ctx = aurora_plugin::ingress::hmac_auth::canonical::StreamingSha256Storage;

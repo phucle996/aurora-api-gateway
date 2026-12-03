@@ -31,6 +31,7 @@ async fn test_v5_materialize_nginx_and_publish_ab_shm() {
             "domains": [{
                 "host": "api.test",
                 "locations": [{
+                    "name": "api-v1-route",
                     "path": "/v1",
                     "upstream": "backend_api",
                     "ingress": ["hm0"],
@@ -102,6 +103,7 @@ async fn test_publish_rejects_invalid_plugin_config_before_shm() {
             domains: vec![DomainRoutingSpec {
                 host: "*".into(),
                 locations: vec![LocationRoutingSpec {
+                    name: "root-route".into(),
                     path: "/".into(),
                     upstream: "p".into(),
                     ingress: vec!["nonexistent".into()],
@@ -124,6 +126,7 @@ async fn proof_cw_bug_injection_and_path_traversal_rejected() {
     bad.routing.domains = vec![DomainRoutingSpec {
         host: "evil.com;\n}".to_string(),
         locations: vec![LocationRoutingSpec {
+            name: "inject-route".to_string(),
             path: "/".to_string(),
             upstream: "../../etc/passwd".to_string(),
             ..Default::default()
@@ -152,6 +155,7 @@ async fn proof_cw_bug_origin_tls_ca_collision_isolated() {
                 DomainRoutingSpec {
                     host: "a.example".to_string(),
                     locations: vec![LocationRoutingSpec {
+                        name: "alpha-route".to_string(),
                         path: "/".to_string(),
                         upstream: "shared_pool".to_string(),
                         origin_tls: Some(super::routing::OriginTLSSpec {
@@ -166,6 +170,7 @@ async fn proof_cw_bug_origin_tls_ca_collision_isolated() {
                 DomainRoutingSpec {
                     host: "b.example".to_string(),
                     locations: vec![LocationRoutingSpec {
+                        name: "beta-route".to_string(),
                         path: "/".to_string(),
                         upstream: "shared_pool".to_string(),
                         origin_tls: Some(super::routing::OriginTLSSpec {

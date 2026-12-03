@@ -9,11 +9,12 @@
 //!             v (fork workers; master reload/exit swaps & munmaps old master VMA only)
 //!   [NGINX Worker w]
 //!     aurora_process_init(w)
+//!       |-- init_worker_tracing()                  --> stderr (AURORA_LOG/RUST_LOG, default warn) -> NGINX error_log
 //!       |-- attach_inherited(SHARED_METRICS_PTR)   | single_worker() -> MetricsStore
 //!       |-- attach_inherited(SHARED_TELEMETRY_PTR) | single_worker() -> TelemetryStore
 //!       '-- ensure_shadow_started(w, WorkerTopology(w, workers))
 //!             |-- reconcile_rx  --> reconcile_plugin_tasks_for_worker(..., topology)
-//!             '-- 50ms tick     --> if store.has_local_subscribers() { flush_all_lanes(256) }
+//!             '-- 20ms tick     --> if store.has_local_subscribers() { flush_all_lanes_budget(512, 8) }
 //! ```
 
 use aurora_engine::{BUNDLE_SHM_PATH, BundleShmReader, BundleShmWriter, ShmReadStatus};
@@ -43,6 +44,23 @@ static SHARED_TELEMETRY_PTR: AtomicPtr<u8> = AtomicPtr::new(std::ptr::null_mut()
 static WORKER_COUNT: AtomicU32 = AtomicU32::new(1);
 static WORKER_ID: AtomicU32 = AtomicU32::new(0);
 static MASTER_ARENAS_MUTEX: Mutex<()> = Mutex::new(());
+static TRACING_INIT: std::sync::Once = std::sync::Once::new();
+
+/// Initializes worker-local stderr `tracing` subscriber strictly post-`fork()` so forked
+/// NGINX workers never inherit a locked subscriber mutex from the master process.
+fn init_worker_tracing() {
+    TRACING_INIT.call_once(|| {
+        let filter = tracing_subscriber::EnvFilter::try_from_env("AURORA_LOG")
+            .or_else(|_| tracing_subscriber::EnvFilter::try_from_default_env())
+            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn"));
+        let _ = tracing_subscriber::fmt()
+            .with_writer(std::io::stderr)
+            .with_ansi(false)
+            .with_target(true)
+            .with_env_filter(filter)
+            .try_init();
+    });
+}
 
 struct ShadowController {
     reconcile_tx: mpsc::UnboundedSender<Vec<LoadedPlugin>>,
@@ -84,8 +102,10 @@ fn ensure_shadow_started(worker_id: u32, topology: WorkerTopology) {
             rt.block_on(async move {
                 let mut task_state = create_plugin_task_state();
                 let mut telemetry_tick =
-                    tokio::time::interval(std::time::Duration::from_millis(50));
+                    tokio::time::interval(std::time::Duration::from_millis(20));
                 let shadow_slice = [shadow_handle];
+                let mut prev_ring_drops: u64 = 0;
+                let mut last_drop_warn: Option<tokio::time::Instant> = None;
 
                 loop {
                     tokio::select! {
@@ -107,7 +127,23 @@ fn ensure_shadow_started(worker_id: u32, topology: WorkerTopology) {
                         _ = telemetry_tick.tick() => {
                             let store = global_telemetry_store();
                             if store.has_local_subscribers() {
-                                store.flush_all_lanes(256);
+                                store.flush_all_lanes_budget(512, 8);
+                                let total_drops = store.ring_dropped_total();
+                                if total_drops > prev_ring_drops {
+                                    let now = tokio::time::Instant::now();
+                                    let should_warn = last_drop_warn.is_none_or(|prev| {
+                                        now.duration_since(prev) >= std::time::Duration::from_secs(5)
+                                    });
+                                    if should_warn {
+                                        tracing::warn!(
+                                            dropped_delta = total_drops - prev_ring_drops,
+                                            total_dropped = total_drops,
+                                            "Telemetry ring consumer lag dropped records"
+                                        );
+                                        last_drop_warn = Some(now);
+                                    }
+                                    prev_ring_drops = total_drops;
+                                }
                             }
                         }
                     }
@@ -129,6 +165,8 @@ pub(crate) fn install_compiled_space(space: CompiledGatewaySpace) {
     if WORKER_ID.load(Ordering::Relaxed) == 0 && ACTIVE_SPACE.read().is_some() {
         global.config_reload();
     }
+
+    aurora_engine::catalog::set_global_route_catalog(Arc::clone(&space.route_catalog));
 
     if let Some(ctrl) = SHADOW_CTRL.lock().as_ref() {
         let _ = ctrl.reconcile_tx.send(space.background.clone());
@@ -193,6 +231,7 @@ pub extern "C" fn aurora_master_exit() {
 }
 
 pub(crate) fn init_worker_with_shm_path(worker_id: u32, path_str: &str) -> u32 {
+    init_worker_tracing();
     WORKER_ID.store(worker_id, Ordering::Relaxed);
 
     let metrics_ptr = SHARED_METRICS_PTR.load(Ordering::Acquire);
@@ -304,5 +343,26 @@ pub unsafe extern "C" fn aurora_shm_publish_bundle(
         0
     } else {
         1
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::init_worker_tracing;
+
+    #[test]
+    fn test_init_worker_tracing_is_idempotent_and_safe_when_global_already_set() {
+        init_worker_tracing();
+        init_worker_tracing();
+        init_worker_tracing();
+
+        // Global subscriber is already registered; a subsequent try_init() must return Err without panicking.
+        let second_init = tracing_subscriber::fmt()
+            .with_writer(std::io::sink)
+            .with_ansi(false)
+            .try_init();
+        assert!(second_init.is_err());
+
+        init_worker_tracing();
     }
 }

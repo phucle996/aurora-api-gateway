@@ -21,6 +21,7 @@ fn default_max_compress_bytes() -> u32 {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct SpecRouteConfig {
+    pub name: String,
     pub host: String,
     pub path_prefix: String,
     #[serde(default)]
@@ -35,7 +36,7 @@ pub struct SpecRouteConfig {
 
 /// Unified Dataplane v5 Node JSON Specification.
 ///
-/// Consumed identically in `--mode local` (standalone JSON file) and `--mode control-plane` (gRPC).
+/// Consumed identically in `--mode local` (standalone JSON file) and `--mode control-plane` (HTTP(S)/JSON).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct Spec {
     #[serde(default = "default_version")]
@@ -142,6 +143,12 @@ impl Spec {
         let compiled_routes = if !self.routes.is_empty() {
             let mut out = Vec::with_capacity(self.routes.len());
             for r in &self.routes {
+                if r.name.trim().is_empty() {
+                    return Err(format!(
+                        "Route '{}{}' has empty route name",
+                        r.host, r.path_prefix
+                    ));
+                }
                 let ingress_ids = resolve_route_ids(
                     "ingress",
                     &r.host,
@@ -164,6 +171,7 @@ impl Spec {
                     ));
                 }
                 out.push(RoutePlanConfig {
+                    name: r.name.clone(),
                     host: r.host.clone(),
                     path_prefix: r.path_prefix.clone(),
                     ingress_ids,
@@ -190,6 +198,9 @@ impl Spec {
                 }
                 for loc in &domain.locations {
                     let path = loc.path.trim().to_string();
+                    if loc.name.trim().is_empty() {
+                        return Err(format!("Route '{host}{path}' has empty route name"));
+                    }
                     match winners.entry((host.clone(), path)) {
                         std::collections::btree_map::Entry::Vacant(e) => {
                             e.insert((loc.priority, loc));
@@ -232,6 +243,7 @@ impl Spec {
                     ));
                 }
                 derived.push(RoutePlanConfig {
+                    name: loc.name.clone(),
                     host,
                     path_prefix: path,
                     ingress_ids,
@@ -282,6 +294,7 @@ mod tests {
                 "domains": [{
                     "host": "api.local",
                     "locations": [{
+                        "name": "health-check",
                         "path": "/health",
                         "upstream": "pool_a",
                         "ingress": ["qwe", "hm0"]
@@ -294,6 +307,7 @@ mod tests {
         let snap = spec.to_compiled_snapshot().unwrap();
         assert_eq!(snap.generation, 42);
         assert_eq!(snap.routes.len(), 1);
+        assert_eq!(snap.routes[0].name, "health-check");
         assert_eq!(snap.routes[0].host, "api.local");
         assert_eq!(snap.routes[0].ingress_ids, vec![1, 0]);
         let space = aurora_plugin::compile_bundle(&snap, None)
@@ -315,8 +329,8 @@ mod tests {
                     {
                         "host": "api.local",
                         "locations": [
-                            {"path": "/v1", "upstream": "pool_high", "priority": 100, "ingress": ["auth"]},
-                            {"path": "/v1", "upstream": "pool_low", "priority": 1, "ingress": []}
+                            {"name": "v1-high", "path": "/v1", "upstream": "pool_high", "priority": 100, "ingress": ["auth"]},
+                            {"name": "v1-low", "path": "/v1", "upstream": "pool_low", "priority": 1, "ingress": []}
                         ]
                     }
                 ]
@@ -326,10 +340,46 @@ mod tests {
         let spec = Spec::parse_json(raw).unwrap();
         let snap = spec.to_compiled_snapshot().unwrap();
         assert_eq!(snap.routes.len(), 1);
+        assert_eq!(snap.routes[0].name, "v1-high");
         assert_eq!(
             snap.routes[0].ingress_ids,
             vec![0],
             "dataplane snapshot must select highest priority route just like NGINX, not last slice element"
         );
+    }
+
+    #[test]
+    fn test_missing_or_empty_route_name_rejected() {
+        let missing_loc_name = r#"{
+            "version": 5,
+            "routing": {"domains": [{"host": "api.local", "locations": [{"path": "/v1", "upstream": "pool"}]}]}
+        }"#;
+        assert!(Spec::parse_json(missing_loc_name).is_err());
+
+        let missing_route_name = r#"{
+            "version": 5,
+            "routes": [{"host": "*", "path_prefix": "/v1"}]
+        }"#;
+        assert!(Spec::parse_json(missing_route_name).is_err());
+
+        let empty_loc_name = r#"{
+            "version": 5,
+            "routing": {"domains": [{"host": "api.local", "locations": [{"name": "   ", "path": "/v1", "upstream": "pool"}]}]}
+        }"#;
+        let err = Spec::parse_json(empty_loc_name)
+            .unwrap()
+            .to_compiled_snapshot()
+            .unwrap_err();
+        assert!(err.contains("empty route name"));
+
+        let empty_route_name = r#"{
+            "version": 5,
+            "routes": [{"name": "", "host": "*", "path_prefix": "/v1"}]
+        }"#;
+        let err = Spec::parse_json(empty_route_name)
+            .unwrap()
+            .to_compiled_snapshot()
+            .unwrap_err();
+        assert!(err.contains("empty route name"));
     }
 }

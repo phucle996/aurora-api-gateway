@@ -5,6 +5,7 @@
  *                             |-- gateway_ns (ingress + egress active FFI/filter slices)
  *                             |-- r->upstream_states                  -> from_upstream, retries -> flags[15:8]
  *                             |-- duration_ns - gateway_ns            -> upstream_ns (or 0)
+ *                             |-- r->connection->ssl != NULL          -> AURORA_LOG_FLAG_TLS
  *                             '-- ingress_responded || !from_upstream -> AURORA_LOG_FLAG_GATEWAY_RESPONSE
  *                                   |
  *                                   v
@@ -65,6 +66,11 @@ ngx_int_t ngx_http_gateway_log_handler(ngx_http_request_t *r) {
   }
 
   ngx_uint_t is_gw = ((ctx != NULL && ctx->ingress_responded) || !from_upstream) ? 1 : 0;
+#if (NGX_HTTP_SSL)
+  ngx_uint_t is_tls = (r->connection->ssl != NULL) ? 1 : 0;
+#else
+  ngx_uint_t is_tls = 0;
+#endif
   uint64_t   gateway_ns  = 0;
   uint64_t   upstream_ns = 0;
   if (is_gw) {
@@ -87,6 +93,7 @@ ngx_int_t ngx_http_gateway_log_handler(ngx_http_request_t *r) {
                                 : ((unix_now >= duration_ns) ? (unix_now - duration_ns) : unix_now);
   in.status               = (uint16_t)r->headers_out.status;
   in.flags                = (uint16_t)((is_gw ? AURORA_LOG_FLAG_GATEWAY_RESPONSE : 0U)
+                                       | (is_tls ? AURORA_LOG_FLAG_TLS : 0U)
                                        | ((uint16_t)retries << AURORA_LOG_FLAGS_RETRY_SHIFT));
   in.duration_ns          = duration_ns;
   in.upstream_duration_ns = upstream_ns;
@@ -97,8 +104,8 @@ ngx_int_t ngx_http_gateway_log_handler(ngx_http_request_t *r) {
   in.method_len           = r->method_name.len;
   in.host                 = host.data;
   in.host_len             = host.len;
-  in.path                 = r->uri.data;
-  in.path_len             = r->uri.len;
+  in.path                 = (r->unparsed_uri.len > 0) ? r->unparsed_uri.data : r->uri.data;
+  in.path_len             = (r->unparsed_uri.len > 0) ? r->unparsed_uri.len : r->uri.len;
   in.client_ip            = r->connection->addr_text.data;
   in.client_ip_len        = r->connection->addr_text.len;
 

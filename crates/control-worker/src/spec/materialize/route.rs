@@ -21,6 +21,7 @@ pub struct DomainRoutingSpec {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct LocationRoutingSpec {
+    pub name: String,
     pub path: String,
     #[serde(default)]
     pub upstream: String,
@@ -380,6 +381,7 @@ mod tests {
                     DomainRoutingSpec {
                         host: "a.aurora.local".to_string(),
                         locations: vec![LocationRoutingSpec {
+                            name: "route-a".to_string(),
                             path: "/".to_string(),
                             upstream: "pool_a".to_string(),
                             priority: 10,
@@ -389,6 +391,7 @@ mod tests {
                     DomainRoutingSpec {
                         host: "b.aurora.local".to_string(),
                         locations: vec![LocationRoutingSpec {
+                            name: "route-b".to_string(),
                             path: "/".to_string(),
                             upstream: "pool_b".to_string(),
                             priority: 10,
@@ -438,6 +441,7 @@ mod tests {
                 domains: vec![DomainRoutingSpec {
                     host: "ws.aurora.local".to_string(),
                     locations: vec![LocationRoutingSpec {
+                        name: "ws-route".to_string(),
                         path: "/ws".to_string(),
                         upstream: "ws_pool".to_string(),
                         websocket: true,

@@ -25,6 +25,9 @@ mod tests {
     use super::*;
     use libc::c_void;
     use std::ptr;
+    use std::sync::Mutex;
+
+    static PHASE_LOG_TEST_MUTEX: Mutex<()> = Mutex::new(());
 
     struct VecArena(Vec<Vec<u8>>);
 
@@ -38,6 +41,7 @@ mod tests {
 
     #[test]
     fn test_ffi_v5_end_to_end_with_ported_plugins() {
+        let _lock = PHASE_LOG_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let shm_path = format!("/tmp/aurora_ffi_v5_port_test_{}.shm", std::process::id());
         let _ = std::fs::remove_file(&shm_path);
 
@@ -114,10 +118,10 @@ mod tests {
             ],
             "background_plugins": [],
             "routes": [
-                {"host": "*", "path_prefix": "/allow", "ingress_ids": [0], "egress_ids": [0, 1], "upstreams": ["backend-a"]},
-                {"host": "*", "path_prefix": "/block", "ingress_ids": [1], "egress_ids": [], "upstreams": []},
-                {"host": "*", "path_prefix": "/waf", "ingress_ids": [2], "egress_ids": [], "upstreams": ["backend-a"]},
-                {"host": "*", "path_prefix": "/hmac", "ingress_ids": [3], "egress_ids": [], "upstreams": ["backend-a"]}
+                {"name": "allow-route", "host": "*", "path_prefix": "/allow", "ingress_ids": [0], "egress_ids": [0, 1], "upstreams": ["backend-a"]},
+                {"name": "block-route", "host": "*", "path_prefix": "/block", "ingress_ids": [1], "egress_ids": [], "upstreams": []},
+                {"name": "waf-route", "host": "*", "path_prefix": "/waf", "ingress_ids": [2], "egress_ids": [], "upstreams": ["backend-a"]},
+                {"name": "hmac-route", "host": "*", "path_prefix": "/hmac", "ingress_ids": [3], "egress_ids": [], "upstreams": ["backend-a"]}
             ]
         });
         let parsed_snap: aurora_plugin::CompiledBundleSnapshot =
@@ -130,6 +134,8 @@ mod tests {
         );
         aurora_policy_sync();
         assert_eq!(aurora_policy_generation(), 42);
+        assert!(aurora_engine::catalog::with_route_bytes(0, |b| b == b"allow-route"));
+        assert!(aurora_engine::catalog::with_route_bytes(1, |b| b == b"block-route"));
 
         let mut arena = VecArena(Vec::new());
         let mut out = unsafe { std::mem::zeroed::<AuroraIngressOutcome>() };
@@ -496,10 +502,10 @@ mod tests {
             ],
             "background_plugins": [],
             "routes": [
-                {"host": "*", "path_prefix": "/term", "ingress_ids": [0], "egress_ids": [], "upstreams": []},
-                {"host": "*", "path_prefix": "/redir", "ingress_ids": [1], "egress_ids": [], "upstreams": []},
-                {"host": "*", "path_prefix": "/unauth", "ingress_ids": [2], "egress_ids": [], "upstreams": []},
-                {"host": "*", "path_prefix": "/app", "ingress_ids": [], "egress_ids": [0, 1], "upstreams": ["backend-a"]}
+                {"name": "term-route", "host": "*", "path_prefix": "/term", "ingress_ids": [0], "egress_ids": [], "upstreams": []},
+                {"name": "redir-route", "host": "*", "path_prefix": "/redir", "ingress_ids": [1], "egress_ids": [], "upstreams": []},
+                {"name": "unauth-route", "host": "*", "path_prefix": "/unauth", "ingress_ids": [2], "egress_ids": [], "upstreams": []},
+                {"name": "app-route", "host": "*", "path_prefix": "/app", "ingress_ids": [], "egress_ids": [0, 1], "upstreams": ["backend-a"]}
             ]
         });
         let snap2: aurora_plugin::CompiledBundleSnapshot =
@@ -667,5 +673,62 @@ mod tests {
 
         aurora_process_exit();
         let _ = std::fs::remove_file(&shm_path);
+    }
+
+    #[test]
+    fn test_aurora_phase_log_tls_flag_encodes_https_and_http_urls() {
+        let _lock = PHASE_LOG_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let store = aurora_observability::global_telemetry_store();
+        let sub = store.subscribe(16);
+
+        let tls_in = AuroraLogInput {
+            generation: 1,
+            plan_id: 0,
+            status: 200,
+            flags: AURORA_LOG_FLAG_TLS,
+            duration_ns: 10_000,
+            bytes_in: 64,
+            bytes_out: 128,
+            method: b"GET".as_ptr(),
+            method_len: 3,
+            host: b"api.test".as_ptr(),
+            host_len: 8,
+            path: b"/v1/tls?a=1".as_ptr(),
+            path_len: 11,
+            client_ip: b"10.0.0.1".as_ptr(),
+            client_ip_len: 8,
+            request_id: 0xDEAD_BEEF_0000_0001,
+            ingress_time_nanos: 1_710_000_000_000_000_001,
+            upstream_duration_ns: 8_000,
+            gateway_duration_ns: 2_000,
+        };
+        let plain_in = AuroraLogInput {
+            flags: 0,
+            path: b"/v1/plain?b=2".as_ptr(),
+            path_len: 13,
+            request_id: 0xDEAD_BEEF_0000_0002,
+            ingress_time_nanos: 1_710_000_000_000_000_002,
+            ..tls_in
+        };
+
+        assert_eq!(unsafe { aurora_phase_log(&tls_in) }, 0);
+        assert_eq!(unsafe { aurora_phase_log(&plain_in) }, 0);
+
+        store.flush_all_lanes(64);
+
+        let mut tls_url = None;
+        let mut plain_url = None;
+        while let Some(batch) = sub.try_recv_batch() {
+            for rec in batch.as_slice() {
+                if rec.request_id == 0xDEAD_BEEF_0000_0001 {
+                    tls_url = Some(rec.url().to_owned());
+                } else if rec.request_id == 0xDEAD_BEEF_0000_0002 {
+                    plain_url = Some(rec.url().to_owned());
+                }
+            }
+        }
+
+        assert_eq!(tls_url.as_deref(), Some("https://api.test/v1/tls?a=1"));
+        assert_eq!(plain_url.as_deref(), Some("http://api.test/v1/plain?b=2"));
     }
 }

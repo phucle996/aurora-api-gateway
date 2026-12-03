@@ -131,6 +131,7 @@ fn bench_routing_materialize_100_routes() -> BenchResult {
     for d_idx in 0..20 {
         let locations: Vec<LocationRoutingSpec> = (0..5)
             .map(|l_idx| LocationRoutingSpec {
+                name: format!("route-{d_idx}-{l_idx}"),
                 path: format!("/api/v{l_idx}/endpoint{l_idx}"),
                 upstream: format!("upstream_pool_{d_idx}_{l_idx}"),
                 strip_path: l_idx % 2 == 0,

@@ -580,6 +580,22 @@ impl TelemetryStore {
         total
     }
 
+    /// Drains up to `max_batches_per_lane` batches across every worker lane until empty.
+    pub fn flush_all_lanes_budget(
+        &self,
+        max_batch_per_lane: usize,
+        max_batches_per_lane: usize,
+    ) -> usize {
+        if !self.has_local_subscribers() {
+            return 0;
+        }
+        let mut total = 0;
+        for lane in 0..self.active_cores {
+            total += self.flush_lane_budget(lane, max_batch_per_lane, max_batches_per_lane);
+        }
+        total
+    }
+
     /// Total records emitted across all rings (computed cold on demand).
     pub fn emitted_total(&self) -> u64 {
         match &self.mode {
@@ -906,5 +922,44 @@ mod tests {
             assert_eq!(rec.http_status, 201);
             assert_eq!(rec.url(), format!("/forked/{seq}"));
         }
+    }
+
+    #[test]
+    fn test_flush_all_lanes_budget_drains_over_2000_records_zero_drops() {
+        let arena = SharedTelemetryArena::allocate(4, 4096).expect("allocate 4-worker telemetry shm");
+        let base_ptr = arena.as_ptr();
+
+        let stores: Vec<Arc<TelemetryStore>> = (0..4)
+            .map(|worker_id| {
+                let inherited = unsafe { SharedTelemetryArena::attach_inherited(base_ptr) }
+                    .expect("attach inherited telemetry arena");
+                Arc::new(TelemetryStore::from_shared_arena(inherited, worker_id))
+            })
+            .collect();
+
+        let sub = stores[0].subscribe(128);
+        assert!(stores[0].has_local_subscribers());
+
+        // Emit 600 records per worker (2,400 total > 256*4 = 1,024 single-batch cap).
+        for (w, store) in stores.iter().enumerate() {
+            for seq in 0..600u64 {
+                let mut rec = TelemetryRecord::zeroed();
+                rec.request_id = ((w as u64 + 1) << 32) | seq;
+                rec.ingress_time_nanos = 10_000 + seq;
+                rec.http_status = 200;
+                rec.set_url(&format!("/budget/w{w}/{seq}"));
+                assert!(store.emit(&rec));
+            }
+        }
+
+        let drained = stores[0].flush_all_lanes_budget(512, 8);
+        assert_eq!(drained, 2400);
+        assert_eq!(stores[0].ring_dropped_total(), 0);
+
+        let mut received = 0usize;
+        while let Some(batch) = sub.try_recv_batch() {
+            received += batch.len();
+        }
+        assert_eq!(received, 2400);
     }
 }

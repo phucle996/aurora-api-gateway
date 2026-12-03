@@ -6,13 +6,15 @@
 //!
 //!   NGX_HTTP_LOG_PHASE -> aurora_phase_log(&AuroraLogInput)
 //!     |-- flags & GATEWAY_RESPONSE -> ResponseSource::Gateway | Upstream
+//!     |-- flags & TLS              -> TelemetryRecord::encode_url(is_tls, ...)
 //!     |-- flags >> 8               -> upstream_retries (u8)
 //!     |-- duration/gateway/upstream_ns -> RequestMetricsSample -> MetricsStore (SWMR)
 //!     '-- if telemetry.has_subscribers() -> emit_telemetry_record() [#[inline(never)]]
 //! ```
 
 use crate::abi::{
-    AURORA_LOG_FLAG_GATEWAY_RESPONSE, AURORA_LOG_FLAGS_RETRY_SHIFT, AuroraLogInput, c_slice,
+    AURORA_LOG_FLAG_GATEWAY_RESPONSE, AURORA_LOG_FLAG_TLS, AURORA_LOG_FLAGS_RETRY_SHIFT,
+    AuroraLogInput, c_slice,
 };
 use aurora_engine::clock::now_unix_nanos;
 use aurora_engine::lut::HttpMethod;
@@ -74,9 +76,10 @@ unsafe fn emit_telemetry_record(
         0
     };
     tr.peer_ip = aurora_engine::lut::ip::parse_ip_u128(client_b).unwrap_or(0);
+    let is_tls = (input.flags & AURORA_LOG_FLAG_TLS) != 0;
     let host_str = std::str::from_utf8(host_b).ok();
     let path_str = std::str::from_utf8(path_b).unwrap_or("/");
-    let (ulen, ubytes) = TelemetryRecord::encode_url(false, host_str, path_str);
+    let (ulen, ubytes) = TelemetryRecord::encode_url(is_tls, host_str, path_str);
     tr.url_len = ulen;
     tr.url_bytes = ubytes;
     let _ = telemetry.emit(&tr);

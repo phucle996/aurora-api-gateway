@@ -28,6 +28,7 @@
 
 use std::sync::Arc;
 
+use aurora_engine::catalog::RouteCatalog;
 use aurora_engine::{Action, FlatHostRouter, HeaderView, L7Request, L7Response, RequestState};
 use aurora_etp::{EtpEntryConfig, EtpRegistry};
 use serde::{Deserialize, Serialize};
@@ -160,6 +161,7 @@ pub fn pack_snapshot_to_shm(snap: &CompiledBundleSnapshot) -> Result<Vec<u8>, Pl
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RoutePlanConfig {
+    pub name: String,
     pub host: String,
     pub path_prefix: String,
     #[serde(default)]
@@ -234,6 +236,7 @@ pub struct CompiledGatewaySpace {
     pub plans: Box<[CompiledRoutePlan]>,
     pub route_max_payload_hash: Box<[u64]>,
     pub router: FlatHostRouter,
+    pub route_catalog: Arc<RouteCatalog>,
     pub background: Vec<LoadedPlugin>,
 }
 
@@ -485,6 +488,12 @@ fn compile_space_from_parts(
     let mut router_entries = Vec::with_capacity(routes.len());
 
     for (plan_idx, route) in routes.iter().enumerate() {
+        if route.name.trim().is_empty() {
+            return Err(PluginError::Config(format!(
+                "Route '{}{}' has empty route name",
+                route.host, route.path_prefix
+            )));
+        }
         let total_plugins = route.ingress_ids.len() + route.egress_ids.len();
         if total_plugins > MAX_INLINE_PLUGINS_PER_ROUTE {
             return Err(PluginError::Config(format!(
@@ -568,6 +577,7 @@ fn compile_space_from_parts(
     }
 
     let router = FlatHostRouter::compile(&router_entries);
+    let route_catalog = RouteCatalog::build(routes.iter().map(|r| r.name.as_str()));
 
     Ok(CompiledGatewaySpace {
         generation,
@@ -579,6 +589,7 @@ fn compile_space_from_parts(
         plans: plans.into_boxed_slice(),
         route_max_payload_hash: route_max_payload_hash.into_boxed_slice(),
         router,
+        route_catalog,
         background,
     })
 }
@@ -607,6 +618,7 @@ mod tests {
             egress_plugins: vec![],
             background_plugins: vec![],
             routes: vec![RoutePlanConfig {
+                name: "root-route".into(),
                 host: "*".into(),
                 path_prefix: "/".into(),
                 ingress_ids: vec![0; MAX_INLINE_PLUGINS_PER_ROUTE + 1],
@@ -621,5 +633,70 @@ mod tests {
             Err(e) => e,
         };
         assert!(err.to_string().contains("inline per cache line"));
+    }
+
+    #[test]
+    fn test_compile_bundle_rejects_empty_route_name() {
+        for bad_name in ["", "   "] {
+            let snap = CompiledBundleSnapshot {
+                version: BUNDLE_SCHEMA_VERSION,
+                generation: 1,
+                etps: vec![],
+                ingress_plugins: vec![],
+                egress_plugins: vec![],
+                background_plugins: vec![],
+                routes: vec![RoutePlanConfig {
+                    name: bad_name.into(),
+                    host: "*".into(),
+                    path_prefix: "/v1".into(),
+                    ingress_ids: vec![],
+                    egress_ids: vec![],
+                    upstreams: vec![],
+                    max_compress_body_bytes: DEFAULT_MAX_COMPRESS_BODY_BYTES,
+                }],
+            };
+            let err = match compile_bundle(&snap, None) {
+                Ok(_) => panic!("expected PluginError::Config for empty route name"),
+                Err(e) => e,
+            };
+            assert!(matches!(err, PluginError::Config(_)));
+            assert!(err.to_string().contains("empty route name"));
+        }
+    }
+
+    #[test]
+    fn test_compile_bundle_populates_route_catalog_with_route_names() {
+        let snap = CompiledBundleSnapshot {
+            version: BUNDLE_SCHEMA_VERSION,
+            generation: 2,
+            etps: vec![],
+            ingress_plugins: vec![],
+            egress_plugins: vec![],
+            background_plugins: vec![],
+            routes: vec![
+                RoutePlanConfig {
+                    name: "allow-route".into(),
+                    host: "*".into(),
+                    path_prefix: "/allow".into(),
+                    ingress_ids: vec![],
+                    egress_ids: vec![],
+                    upstreams: vec![],
+                    max_compress_body_bytes: DEFAULT_MAX_COMPRESS_BODY_BYTES,
+                },
+                RoutePlanConfig {
+                    name: "block-route".into(),
+                    host: "*".into(),
+                    path_prefix: "/block".into(),
+                    ingress_ids: vec![],
+                    egress_ids: vec![],
+                    upstreams: vec![],
+                    max_compress_body_bytes: DEFAULT_MAX_COMPRESS_BODY_BYTES,
+                },
+            ],
+        };
+        let space = compile_bundle(&snap, None).expect("bundle compiles cleanly");
+        aurora_engine::catalog::set_global_route_catalog(Arc::clone(&space.route_catalog));
+        assert!(aurora_engine::catalog::with_route_bytes(0, |b| b == b"allow-route"));
+        assert!(aurora_engine::catalog::with_route_bytes(1, |b| b == b"block-route"));
     }
 }
