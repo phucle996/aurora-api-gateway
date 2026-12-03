@@ -77,4 +77,4 @@ cargo test -p aurora-plugin --lib log_exporter
 ## 4. Benchmarks & Comparisons
 
 - [BENCHMARK.md](./BENCHMARK.md) — 2-KVM multi-sink suite and `x86-64-v3` ASM audit.
-- [ClickHouse COMPARE.md](./providers/clickhouse/COMPARE.md) | [OTLP-JSON COMPARE.md](./providers/otlp/json/COMPARE.md) | [OTLP-Proto COMPARE.md](./providers/otlp/proto/COMPARE.md) | [Loki-JSON COMPARE.md](./providers/loki/json/COMPARE.md) | [Loki-Proto COMPARE.md](./providers/loki/proto/COMPARE.md) | [Stdout COMPARE.md](./providers/stdout/COMPARE.md)
+- [ClickHouse COMPARE.md](./providers/clickhouse/COMPARE.md) | [Kafka COMPARE.md](./providers/kafka/COMPARE.md) | [OTLP-JSON COMPARE.md](./providers/otlp/json/COMPARE.md) | [OTLP-Proto COMPARE.md](./providers/otlp/proto/COMPARE.md) | [Loki-JSON COMPARE.md](./providers/loki/json/COMPARE.md) | [Loki-Proto COMPARE.md](./providers/loki/proto/COMPARE.md) | [Stdout COMPARE.md](./providers/stdout/COMPARE.md)
