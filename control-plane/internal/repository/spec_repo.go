@@ -25,10 +25,8 @@ func NewSpecSyncRepository(writer, reader *sql.DB) repo.SpecSyncRepository {
 	}
 }
 
-func (r *SpecSyncRepository) GetAuthorityData(ctx context.Context, nodeID string) (*entity.SpecAuthorityData, error) {
-	out := &entity.SpecAuthorityData{
-		NodeID: nodeID,
-	}
+func (r *SpecSyncRepository) GetAuthorityData(ctx context.Context) (*entity.SpecAuthorityData, error) {
+	out := &entity.SpecAuthorityData{}
 
 	// 1. Fetch Upstream definitions directly from upstreams table and render configuration
 	const upstreamsQuery = `
@@ -122,6 +120,7 @@ func (r *SpecSyncRepository) GetAuthorityData(ctx context.Context, nodeID string
 	const routingQuery = `
 	SELECT 
 		coalesce(r.rowid, 0),
+		coalesce(r.name, ''),
 		coalesce(r.host, ''),
 		coalesce(r.path, '/'),
 		case when r.enabled = 1 then 'Active' else 'Inactive' end,
@@ -153,6 +152,7 @@ func (r *SpecSyncRepository) GetAuthorityData(ctx context.Context, nodeID string
 		var algorithm sql.NullString
 		if err := rows.Scan(
 			&rec.ID,
+			&rec.Name,
 			&rec.Host,
 			&rec.Path,
 			&rec.Status,
@@ -292,7 +292,9 @@ func (r *SpecSyncRepository) GetAuthorityData(ctx context.Context, nodeID string
 }
 
 func (r *SpecSyncRepository) RecordReport(ctx context.Context, cmd entity.SpecReportCommand) error {
-	// In stateless dataplane model, spec reports do not mutate node tables.
+	// Stateless dataplane: spec reports are acknowledged without mutating node tables.
+	_ = ctx
+	_ = cmd
 	return nil
 }
 

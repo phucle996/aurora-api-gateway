@@ -1,23 +1,20 @@
 package entity
 
 // SpecSyncQuery represents the query parameters for cluster spec synchronization.
-// NodeID is an optional ephemeral instance identifier (hostname or gateway-uuid) sent by stateless replicas.
 type SpecSyncQuery struct {
-	NodeID      string
 	CurrentHash string
 }
 
 type SpecSyncResult struct {
-	InSync    bool
-	ReleaseID int64
-	Hash      string
-	SpecJSON  string
+	InSync     bool
+	ReleaseID  int64
+	Hash       string
+	SpecJSON   string
+	SpecBrotli []byte
 }
 
 // SpecReportCommand represents the spec application status report from a dataplane gateway replica.
-// In Aurora's stateless model, reports do not mutate node tables.
 type SpecReportCommand struct {
-	NodeID    string
 	ReleaseID int64
 	Hash      string
 	Status    string
@@ -37,6 +34,7 @@ type ClusterSpecRelease struct {
 // SpecRoutingRecord is the spec sync workflow's flat projection for domain routing rules.
 type SpecRoutingRecord struct {
 	ID            int64
+	Name          string
 	Host          string
 	Path          string
 	Status        string
@@ -98,7 +96,6 @@ type SpecL4ServiceRecord struct {
 
 // SpecAuthorityData is the spec sync workflow's flat database authority projection.
 type SpecAuthorityData struct {
-	NodeID          string
 	UpstreamsConf   string
 	RoutingRecords  []SpecRoutingRecord
 	Certificates    []SpecCertificateRecord

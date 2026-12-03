@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net"
 	"net/http"
 	"os"
 	"strings"
@@ -16,7 +15,6 @@ import (
 	port "github.com/phucle996/aurora-api-gateway/control-plane/internal/domain/service"
 	"github.com/phucle996/aurora-api-gateway/control-plane/internal/provider"
 	"github.com/phucle996/aurora-api-gateway/control-plane/internal/service"
-	grpcserver "github.com/phucle996/aurora-api-gateway/control-plane/internal/transport/grpc"
 	"github.com/phucle996/aurora-api-gateway/control-plane/internal/transport/http/middleware"
 
 	"github.com/gin-gonic/gin"
@@ -25,12 +23,9 @@ import (
 // App là đối tượng cấp cao nhất, nắm giữ:
 //   - db: cặp pool kết nối SQLite (Writer + Reader) — đóng khi tắt
 //   - server: HTTP server với tất cả các route đã đăng ký
-//   - grpcServer: gRPC server cho giao tiếp Dataplane Node
 type App struct {
 	db              *infra.DBPool
 	server          *http.Server
-	grpcServer      *grpcserver.Server
-	grpcLis         net.Listener
 	analytics       port.AnalyticsService
 	backupScheduler *service.BackupScheduler
 	specScheduler   *provider.SpecScheduler
@@ -136,21 +131,6 @@ func NewApp(ctx context.Context, cfg config.Config) (*App, error) {
 		}
 	}()
 
-	grpcSrv, err := grpcserver.NewServer(cfg.GRPC, token, grpcserver.Handlers{
-		Spec: module.GRPCSpecSyncHandler,
-	})
-	if err != nil {
-		_ = module.AnalyticsService.Close()
-		_ = pools.Close()
-		return nil, fmt.Errorf("init gRPC server: %w", err)
-	}
-	grpcLis, err := net.Listen("tcp", cfg.GRPC.Addr)
-	if err != nil {
-		_ = module.AnalyticsService.Close()
-		_ = pools.Close()
-		return nil, fmt.Errorf("listen gRPC %s: %w", cfg.GRPC.Addr, err)
-	}
-
 	return &App{
 		db: pools,
 		server: &http.Server{
@@ -159,8 +139,6 @@ func NewApp(ctx context.Context, cfg config.Config) (*App, error) {
 			ReadHeaderTimeout: 10 * time.Second,
 			IdleTimeout:       120 * time.Second,
 		},
-		grpcServer:      grpcSrv,
-		grpcLis:         grpcLis,
 		analytics:       module.AnalyticsService,
 		backupScheduler: module.BackupScheduler,
 		specScheduler:   module.SpecScheduler,
@@ -170,22 +148,15 @@ func NewApp(ctx context.Context, cfg config.Config) (*App, error) {
 
 func (a *App) Run(ctx context.Context) error {
 	httpDone := make(chan error, 1)
-	grpcDone := make(chan error, 1)
 
 	go func() { httpDone <- a.server.ListenAndServe() }()
-	go func() { grpcDone <- a.grpcServer.Serve(a.grpcLis) }()
 
 	select {
 	case err := <-httpDone:
-		a.grpcServer.GracefulStop()
-		return err
-	case err := <-grpcDone:
-		_ = a.server.Close()
 		return err
 	case <-ctx.Done():
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		a.grpcServer.GracefulStop()
 		if err := a.server.Shutdown(shutdownCtx); err != nil {
 			_ = a.server.Close()
 			return err
@@ -200,9 +171,6 @@ func (a *App) Run(ctx context.Context) error {
 
 // Close is called after Run has drained HTTP requests.
 func (a *App) Close() error {
-	if a.grpcServer != nil {
-		a.grpcServer.GracefulStop()
-	}
 	if a.checkpointDone != nil {
 		close(a.checkpointDone)
 	}

@@ -10,7 +10,6 @@ import (
 	"github.com/phucle996/aurora-api-gateway/control-plane/internal/provider"
 	"github.com/phucle996/aurora-api-gateway/control-plane/internal/repository"
 	"github.com/phucle996/aurora-api-gateway/control-plane/internal/service"
-	grpchandler "github.com/phucle996/aurora-api-gateway/control-plane/internal/transport/grpc/handler"
 	"github.com/phucle996/aurora-api-gateway/control-plane/internal/transport/http/handler"
 )
 
@@ -18,11 +17,10 @@ import (
 // Nó được khởi tạo một lần duy nhất khi ứng dụng khởi động,
 // sau đó RegisterRoutes gắn các handler vào đúng URL tương ứng.
 type Module struct {
-	GRPCSpecSyncHandler *grpchandler.SpecSyncHandler
-	SpecHandler         *handler.SpecHandler
-	SpecSyncRepo        repo.SpecSyncRepository
-	SpecScheduler       *provider.SpecScheduler
-	HealthcheckHandler  *handler.HealthcheckHandler
+	SpecHandler        *handler.SpecHandler
+	SpecSyncRepo       repo.SpecSyncRepository
+	SpecScheduler      *provider.SpecScheduler
+	HealthcheckHandler *handler.HealthcheckHandler
 
 	AuthHandler         *handler.AuthHandler
 	AuthService         port.AuthService // Xác thực JWT — cần tham chiếu trong middleware
@@ -193,10 +191,6 @@ func NewModule(writerDB, readerDB *sql.DB, cfg config.Config) (*Module, error) {
 	if specSyncSvc == nil {
 		return nil, errors.New("cannot initialize module: specSyncSvc is nil")
 	}
-	grpcSpecHdr := grpchandler.NewSpecSyncHandler(specSyncSvc)
-	if grpcSpecHdr == nil {
-		return nil, errors.New("cannot initialize module: grpcSpecHdr is nil")
-	}
 	specHdr := handler.NewSpecHandler(specSyncSvc)
 	if specHdr == nil {
 		return nil, errors.New("cannot initialize module: specHdr is nil")
@@ -238,7 +232,6 @@ func NewModule(writerDB, readerDB *sql.DB, cfg config.Config) (*Module, error) {
 	}
 
 	mod := &Module{
-		GRPCSpecSyncHandler: grpcSpecHdr,
 		SpecHandler:         specHdr,
 		SpecSyncRepo:        specSyncRepo,
 		SpecScheduler:       specScheduler,

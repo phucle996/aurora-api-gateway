@@ -21,6 +21,7 @@ func buildAuthorityData(routesCount, upstreamsCount, extensionsCount, l4Services
 	for i := 0; i < routesCount; i++ {
 		routes = append(routes, entity.SpecRoutingRecord{
 			ID:        int64(i + 1),
+			Name:      fmt.Sprintf("route-%d", i),
 			Host:      fmt.Sprintf("route-%d.aurora.local", i),
 			Status:    "Active",
 			Target:    fmt.Sprintf("http://upstream-%d:8080", i%upstreamsCount),
@@ -65,7 +66,6 @@ func buildAuthorityData(routesCount, upstreamsCount, extensionsCount, l4Services
 	}
 
 	return &entity.SpecAuthorityData{
-		NodeID:         "node-benchmark",
 		UpstreamsConf:  "upstream test { server 127.0.0.1:8080; }\n",
 		RoutingRecords: routes,
 		Extensions:     extensions,

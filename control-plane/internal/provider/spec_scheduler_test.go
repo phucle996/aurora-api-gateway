@@ -19,19 +19,19 @@ type mockSpecSyncRepo struct {
 	lastReport        *entity.SpecReportCommand
 }
 
-func (m *mockSpecSyncRepo) GetAuthorityData(ctx context.Context, nodeID string) (*entity.SpecAuthorityData, error) {
+func (m *mockSpecSyncRepo) GetAuthorityData(ctx context.Context) (*entity.SpecAuthorityData, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.authorityData != nil {
 		return m.authorityData, nil
 	}
 	return &entity.SpecAuthorityData{
-		NodeID:        nodeID,
 		UpstreamsConf: "upstream test { server 127.0.0.1:8080; }\n",
 
 		RoutingRecords: []entity.SpecRoutingRecord{
 			{
 				ID:        1,
+				Name:      "test-route",
 				Host:      "test.local",
 				Status:    "Active",
 				Target:    "http://test",
@@ -127,6 +127,7 @@ func TestSpecScheduler_WarmupAndReconcile(t *testing.T) {
 		RoutingRecords: []entity.SpecRoutingRecord{
 			{
 				ID:        2,
+				Name:      "updated-route",
 				Host:      "updated.local",
 				Status:    "Active",
 				Target:    "http://new_backend",
@@ -165,6 +166,7 @@ func TestSpecScheduler_DeclarativeRoutingJSON(t *testing.T) {
 			RoutingRecords: []entity.SpecRoutingRecord{
 				{
 					ID:     10,
+					Name:   "secure-route",
 					Host:   "secure-service.internal",
 					Status: "Active",
 					Target: "http://backend-upstream",
@@ -184,11 +186,44 @@ func TestSpecScheduler_DeclarativeRoutingJSON(t *testing.T) {
 	}
 
 	// Verify declarative JSON structure
+	if !strings.Contains(rel.SpecJSON, "\"name\": \"secure-route\"") {
+		t.Fatalf("expected route name in declarative JSON: %s", rel.SpecJSON)
+	}
 	if !strings.Contains(rel.SpecJSON, "\"host\": \"secure-service.internal\"") {
 		t.Fatalf("expected host in declarative JSON: %s", rel.SpecJSON)
 	}
 	if !strings.Contains(rel.SpecJSON, "\"upstream\": \"http://backend-upstream\"") {
 		t.Fatalf("expected upstream in declarative JSON: %s", rel.SpecJSON)
+	}
+}
+
+func TestSpecScheduler_RejectsEmptyRouteName(t *testing.T) {
+	for _, name := range []string{"", "   "} {
+		mockRepo := &mockSpecSyncRepo{
+			authorityData: &entity.SpecAuthorityData{
+				RoutingRecords: []entity.SpecRoutingRecord{
+					{
+						ID:     11,
+						Name:   name,
+						Host:   "empty-name.internal",
+						Path:   "/v1/items",
+						Status: "Active",
+						Target: "backend-upstream",
+					},
+				},
+			},
+		}
+
+		scheduler := provider.NewSpecScheduler(10*time.Second, 0)
+		scheduler.Start(context.Background(), mockRepo)
+		_, err := scheduler.Reconcile(context.Background())
+		scheduler.Stop()
+		if err == nil {
+			t.Fatalf("expected explicit error for empty route name %q", name)
+		}
+		if !strings.Contains(err.Error(), "empty route name") {
+			t.Fatalf("expected empty route name error for %q, got: %v", name, err)
+		}
 	}
 }
 
@@ -198,6 +233,7 @@ func TestSpecScheduler_CompilesOriginTLS(t *testing.T) {
 			RoutingRecords: []entity.SpecRoutingRecord{
 				{
 					ID:      10,
+					Name:    "tls-route",
 					Host:    "secure-service.internal",
 					Status:  "Active",
 					Target:  "secure_backend",

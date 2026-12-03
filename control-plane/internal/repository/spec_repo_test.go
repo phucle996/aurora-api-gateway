@@ -31,7 +31,7 @@ func setupSpecTestDB(t *testing.T) *sql.DB {
 
 		-- Seed Route
 		INSERT INTO routes (id, name, host, path, upstream_name, enabled)
-		VALUES ('rt_1', 'service.local', 'service.local', '/', 'app', 1);
+		VALUES ('rt_1', 'service-root', 'service.local', '/', 'app', 1);
 
 		INSERT INTO extension_instances (id, manifest_key, manifest_version, enabled, config_json)
 		VALUES ('prometheus', 'builtin/prometheus', 1, 1, '{"port":9145,"prometheus":{"enabled":true,"path":"/metrics"}}');
@@ -50,7 +50,7 @@ func TestSpecSyncRepository_GetAuthorityData_Success(t *testing.T) {
 	repo := repository.NewSpecSyncRepository(db, db)
 	ctx := context.Background()
 
-	auth, err := repo.GetAuthorityData(ctx, "any-node")
+	auth, err := repo.GetAuthorityData(ctx)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -65,6 +65,8 @@ func TestSpecSyncRepository_GetAuthorityData_Success(t *testing.T) {
 
 	if len(auth.RoutingRecords) == 0 {
 		t.Errorf("expected seeded routes to be loaded, got 0")
+	} else if auth.RoutingRecords[0].Name != "service-root" {
+		t.Errorf("expected seeded route name 'service-root', got %q", auth.RoutingRecords[0].Name)
 	}
 
 	if len(auth.Extensions) == 0 {
@@ -80,7 +82,6 @@ func TestSpecSyncRepository_RecordReport(t *testing.T) {
 	ctx := context.Background()
 
 	cmd := entity.SpecReportCommand{
-		NodeID:    "node-test-1",
 		ReleaseID: 99,
 		Hash:      "abcd1234",
 		Status:    "in_sync",

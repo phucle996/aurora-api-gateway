@@ -1,10 +1,13 @@
 package service_test
 
 import (
+	"bytes"
 	"context"
+	"io"
 	"strings"
 	"testing"
 
+	"github.com/andybalholm/brotli"
 	"github.com/phucle996/aurora-api-gateway/control-plane/internal/domain/entity"
 	"github.com/phucle996/aurora-api-gateway/control-plane/internal/service"
 )
@@ -17,7 +20,7 @@ type mockSpecRepo struct {
 	publishedReleases []entity.ClusterSpecRelease
 }
 
-func (m *mockSpecRepo) GetAuthorityData(ctx context.Context, nodeID string) (*entity.SpecAuthorityData, error) {
+func (m *mockSpecRepo) GetAuthorityData(ctx context.Context) (*entity.SpecAuthorityData, error) {
 	if m.authorityErr != nil {
 		return nil, m.authorityErr
 	}
@@ -42,11 +45,7 @@ func (m *mockSpecRepo) PublishSpecRelease(ctx context.Context, release entity.Cl
 }
 
 func TestSpecSyncService_InSyncAndMismatch(t *testing.T) {
-	mockRepo := &mockSpecRepo{
-		activeRelease: &entity.ClusterSpecRelease{
-			ID:     1,
-			Digest: "abcd1234efgh5678",
-			SpecJSON: `{
+	specJSON := `{
   "version": 1,
   "release_id": 1,
   "routing_conf": "upstream backend { server 127.0.0.1:8080; }\nserver { server_name example.com; }",
@@ -55,14 +54,18 @@ func TestSpecSyncService_InSyncAndMismatch(t *testing.T) {
       "key": "builtin/metrics"
     }
   ]
-}`,
+}`
+	mockRepo := &mockSpecRepo{
+		activeRelease: &entity.ClusterSpecRelease{
+			ID:       1,
+			Digest:   "abcd1234efgh5678",
+			SpecJSON: specJSON,
 		},
 	}
 	svc := service.NewSpecSyncService(mockRepo)
 
-	// 1. Query with empty/mismatch hash -> returns full JSON and InSync=false
+	// 1. Query with empty/mismatch hash -> returns full JSON, Brotli payload, and InSync=false
 	res1, err := svc.SyncSpec(context.Background(), entity.SpecSyncQuery{
-		NodeID:      "node-01",
 		CurrentHash: "",
 	})
 	if err != nil {
@@ -76,6 +79,16 @@ func TestSpecSyncService_InSyncAndMismatch(t *testing.T) {
 	}
 	if res1.SpecJSON == "" {
 		t.Fatalf("expected non-empty SpecJSON")
+	}
+	if len(res1.SpecBrotli) == 0 {
+		t.Fatalf("expected non-empty SpecBrotli")
+	}
+	decoded, err := io.ReadAll(brotli.NewReader(bytes.NewReader(res1.SpecBrotli)))
+	if err != nil {
+		t.Fatalf("failed to decode SpecBrotli: %v", err)
+	}
+	if string(decoded) != specJSON {
+		t.Fatalf("decoded SpecBrotli mismatch: got %q, want %q", string(decoded), specJSON)
 	}
 	if res1.ReleaseID != 1 {
 		t.Fatalf("expected ReleaseID=1, got %d", res1.ReleaseID)
@@ -92,9 +105,17 @@ func TestSpecSyncService_InSyncAndMismatch(t *testing.T) {
 		t.Fatalf("expected SpecJSON to contain extensions.metrics config")
 	}
 
+	// Second read hits cached Brotli slice (pointer identity)
+	res1Cached, err := svc.SyncSpec(context.Background(), entity.SpecSyncQuery{})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(res1Cached.SpecBrotli) == 0 || &res1Cached.SpecBrotli[0] != &res1.SpecBrotli[0] {
+		t.Fatalf("expected second SyncSpec call to reuse cached SpecBrotli slice")
+	}
+
 	// 2. Query with matching hash -> returns InSync=true, SpecJSON="" (0 bytes payload)
 	res2, err := svc.SyncSpec(context.Background(), entity.SpecSyncQuery{
-		NodeID:      "node-01",
 		CurrentHash: res1.Hash,
 	})
 	if err != nil {
@@ -112,7 +133,6 @@ func TestSpecSyncService_InSyncAndMismatch(t *testing.T) {
 
 	// 3. ReportSpec forwards to repo
 	reportCmd := entity.SpecReportCommand{
-		NodeID:    "node-01",
 		ReleaseID: res1.ReleaseID,
 		Hash:      res1.Hash,
 		Status:    "in_sync",
@@ -126,17 +146,18 @@ func TestSpecSyncService_InSyncAndMismatch(t *testing.T) {
 	}
 }
 
-func TestSpecSyncService_EmptyNodeIDAllowed(t *testing.T) {
+func TestSpecSyncService_NoActiveRelease(t *testing.T) {
 	mockRepo := &mockSpecRepo{}
 	svc := service.NewSpecSyncService(mockRepo)
 
-	res, err := svc.SyncSpec(context.Background(), entity.SpecSyncQuery{
-		NodeID: "",
-	})
+	res, err := svc.SyncSpec(context.Background(), entity.SpecSyncQuery{})
 	if err != nil {
-		t.Fatalf("unexpected error for empty node_id: %v", err)
+		t.Fatalf("unexpected error when no active release exists: %v", err)
 	}
 	if res == nil {
 		t.Fatalf("expected result, got nil")
+	}
+	if res.InSync || res.SpecJSON != "" || len(res.SpecBrotli) != 0 {
+		t.Fatalf("unexpected result for empty active release: %+v", res)
 	}
 }

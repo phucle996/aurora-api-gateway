@@ -36,8 +36,7 @@ func RegisterRoutes(r *gin.Engine, m *Module, token string) {
 
 	// Unified Spec Sync
 	r.GET("/api/v1/sync/spec", authMidd, m.SpecHandler.GetSpec)
-
-	r.GET("/api/v1/sync/spec/:node", authMidd, m.SpecHandler.GetSpec)
+	r.POST("/api/v1/sync/spec/report", authMidd, m.SpecHandler.ReportSpec)
 
 	// Extension Management API
 	r.GET("/api/v1/extensions", authMidd, m.ExtensionHandler.List)

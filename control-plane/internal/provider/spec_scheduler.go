@@ -125,7 +125,7 @@ func (s *SpecScheduler) Reconcile(ctx context.Context) (*entity.ClusterSpecRelea
 		return nil, fmt.Errorf("repository is nil")
 	}
 
-	auth, err := r.GetAuthorityData(ctx, "")
+	auth, err := r.GetAuthorityData(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get authority data: %w", err)
 	}
@@ -178,11 +178,15 @@ func (s *SpecScheduler) compileDocument(auth *entity.SpecAuthorityData) (*Spec, 
 				if d.Host == "" {
 					continue
 				}
+				if strings.TrimSpace(d.Name) == "" {
+					return nil, "", "", fmt.Errorf("routing record %d (host=%q, path=%q) has empty route name", d.ID, d.Host, d.Path)
+				}
 				path := d.Path
 				if path == "" {
 					path = "/"
 				}
 				loc := LocationRoutingSpec{
+					Name:        d.Name,
 					Path:        path,
 					Upstream:    d.Target,
 					StripPath:   d.StripPath,
@@ -394,6 +398,7 @@ type DomainRoutingSpec struct {
 }
 
 type LocationRoutingSpec struct {
+	Name        string         `yaml:"name" json:"name"`
 	Path        string         `yaml:"path" json:"path"`
 	Upstream    string         `yaml:"upstream" json:"upstream"`
 	StripPath   bool           `yaml:"strip_path,omitempty" json:"strip_path,omitempty"`
