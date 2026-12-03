@@ -1,6 +1,6 @@
 use libc::c_void;
 
-pub const AURORA_ABI_VERSION: u32 = 7;
+pub const AURORA_ABI_VERSION: u32 = 8;
 pub const AURORA_MAX_HEADERS: usize = 64;
 
 pub const AURORA_INGRESS_ALLOW: u32 = 0;
@@ -27,6 +27,11 @@ pub const AURORA_INGRESS_FLAG_BODY: u32 = 1 << 0;
 pub const AURORA_INGRESS_FLAG_BODY_SHA256: u32 = 1 << 1;
 pub const AURORA_INGRESS_IN_BODY_TRUNCATED: u32 = 1 << 0;
 pub const AURORA_INGRESS_IN_HTTPS: u32 = 1 << 1;
+pub const AURORA_INGRESS_IN_HTTP_VER_SHIFT: u32 = 2;
+pub const AURORA_INGRESS_IN_HTTP_VER_MASK: u32 = 0x3 << AURORA_INGRESS_IN_HTTP_VER_SHIFT;
+pub const AURORA_INGRESS_IN_HTTP_11: u32 = 1 << AURORA_INGRESS_IN_HTTP_VER_SHIFT;
+pub const AURORA_INGRESS_IN_HTTP_2: u32 = 2 << AURORA_INGRESS_IN_HTTP_VER_SHIFT;
+pub const AURORA_INGRESS_IN_HTTP_3: u32 = 3 << AURORA_INGRESS_IN_HTTP_VER_SHIFT;
 pub const AURORA_INGRESS_MAX_BODY_BYTES: usize = 32 * 1024;
 
 pub const AURORA_LOG_FLAG_GATEWAY_RESPONSE: u16 = 1 << 0;
@@ -87,6 +92,10 @@ pub struct AuroraIngressInput {
     pub req_body_sha256: *const u8,
     pub now_unix_nanos: u64,
     pub request_id: u64,
+    pub ja4: u64,
+    pub tls_traits: u16,
+    pub wire_traits: u16,
+    pub _pad_fp: u32,
 }
 
 #[repr(C)]
@@ -188,7 +197,7 @@ const _: () = {
 
     assert!(size_of::<AuroraHeader>() == 40);
     assert!(size_of::<AuroraSha256Ctx>() == 256);
-    assert!(size_of::<AuroraIngressInput>() == 160);
+    assert!(size_of::<AuroraIngressInput>() == 176);
     assert!(size_of::<AuroraIngressOutcome>() == 2672);
     assert!(size_of::<AuroraEgressInput>() == 168);
     assert!(size_of::<AuroraEgressOutcome>() == 2592);
@@ -198,6 +207,9 @@ const _: () = {
     assert!(offset_of!(AuroraIngressInput, req_body_sha256) == 136);
     assert!(offset_of!(AuroraIngressInput, now_unix_nanos) == 144);
     assert!(offset_of!(AuroraIngressInput, request_id) == 152);
+    assert!(offset_of!(AuroraIngressInput, ja4) == 160);
+    assert!(offset_of!(AuroraIngressInput, tls_traits) == 168);
+    assert!(offset_of!(AuroraIngressInput, wire_traits) == 170);
     assert!(offset_of!(AuroraIngressOutcome, headers) == 112);
     assert!(offset_of!(AuroraEgressInput, body) == 128);
     assert!(offset_of!(AuroraEgressInput, now_unix_nanos) == 160);

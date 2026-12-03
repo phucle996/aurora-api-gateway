@@ -38,6 +38,10 @@ fn base_ingress_input(arena: &mut VecArena, path: &[u8]) -> AuroraIngressInput {
         req_body_sha256: ptr::null(),
         now_unix_nanos: 0,
         request_id: 0x0123_4567_89ab_cdef,
+        ja4: 0,
+        tls_traits: 0,
+        wire_traits: 0,
+        _pad_fp: 0,
     }
 }
 

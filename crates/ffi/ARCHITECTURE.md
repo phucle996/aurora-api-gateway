@@ -4,7 +4,7 @@
 
 | Path | Responsibility |
 |---|---|
-| [src/abi.rs](./src/abi.rs) | C ABI v7 constants, `#[repr(C)]` boundary structs, and compile-time `LP64` size/offset `const assert!` checks |
+| [src/abi.rs](./src/abi.rs) | C ABI v8 constants, `#[repr(C)]` boundary structs, and compile-time `LP64` size/offset `const assert!` checks |
 | [src/marshal.rs](./src/marshal.rs) | `c_slice`, fail-closed `r->pool` `alloc_and_copy`, `DropInPlace`, inline+spill `RawHeaderStorage`, `emit_directives`, and `#[cold]` error/clock fallbacks |
 | [src/lifecycle.rs](./src/lifecycle.rs) | Master/worker SHM arena lifecycle, `50 ms` binary SHM sync (`compile_bundle_from_shm`), `SPACE_EPOCH` + TLS `CompiledGatewaySpace` cache, and `SCHED_IDLE` shadow runtime |
 | [src/ingress.rs](./src/ingress.rs) | Phase 1 ingress execution, streaming SHA-256 wrappers, stack hex32 formatting of C-minted `request_id`, URI validation, and `Action` mapping |
@@ -15,15 +15,15 @@
 
 ---
 
-## 2. C ABI v7 Memory Layout (`LP64`)
+## 2. C ABI v8 Memory Layout (`LP64`)
 
-Enforced identically at compile time in [src/abi.rs](./src/abi.rs) and [adapters/nginx/include/ffi.h](../../adapters/nginx/include/ffi.h) (`AURORA_ABI_VERSION == 7`):
+Enforced identically at compile time in [src/abi.rs](./src/abi.rs) and [adapters/nginx/include/ffi.h](../../adapters/nginx/include/ffi.h) (`AURORA_ABI_VERSION == 8`):
 
 | Struct | Size | Critical Offsets | Layout Notes |
 |---|---:|---|---|
 | `AuroraHeader` | **40 B** | `name@0`, `value@8`, `lowcase_name@16`, `name_len@24`, `value_len@28`, `op@32` | 8-byte aligned; `AURORA_MAX_HEADERS = 64` per call |
 | `AuroraSha256Ctx` | **256 B** | `words[32]@0` | Opaque POD for incremental SHA-256 |
-| `AuroraIngressInput` | **160 B** | `req_body@120`, `req_body_sha256@136`, `now_unix_nanos@144`, `request_id@152` | 0 dead padding bytes; C mints `request_id` via SplitMix64 (`ngx_worker` + `g_req_seq`) |
+| `AuroraIngressInput` | **176 B** | `req_body@120`, `now_unix_nanos@144`, `request_id@152`, `ja4@160`, `tls_traits@168`, `wire_traits@170` | Carries C-minted `request_id`, OpenSSL FoxIO `ja4` + 16-bit `tls_traits`, H2 16-bit `wire_traits`, and `http_version` bits |
 | `AuroraIngressOutcome` | **2,672 B** | `headers@112` | `0` dead padding bytes; dropped `request_id` & `ingress_time_nanos` echo fields |
 | `AuroraEgressInput` | **168 B** | `body@128`, `now_unix_nanos@160` | 0 dead padding bytes; `upstream_status` (`u16`), `stage` (`u8`), `flags` (`u8`) |
 | `AuroraEgressOutcome` | **2,592 B** | `headers@16`, `out_body@2576` | 0 dead padding bytes |

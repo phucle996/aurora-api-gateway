@@ -297,8 +297,20 @@ static AURORA_NOINLINE ngx_int_t execute_ingress_phase(ngx_http_request_t *r,
 #if (NGX_HTTP_SSL)
     if (r->connection->ssl != NULL) {
       in.in_flags |= AURORA_INGRESS_IN_HTTPS;
+#ifdef AURORA_NGX_FINGERPRINT
+      in.ja4        = r->connection->ssl->aurora_ja4;
+      in.tls_traits = r->connection->ssl->aurora_tls_traits;
+#endif
     }
 #endif
+  }
+  if (r->http_version >= NGX_HTTP_VERSION_30) {
+    in.in_flags |= AURORA_INGRESS_IN_HTTP_3;
+  } else if (r->http_version >= NGX_HTTP_VERSION_20) {
+    in.in_flags    |= AURORA_INGRESS_IN_HTTP_2;
+    in.wire_traits  = ngx_http_gateway_read_wire_traits(r);
+  } else {
+    in.in_flags |= AURORA_INGRESS_IN_HTTP_11;
   }
   in.host           = host.data;
   in.host_len       = host.len;

@@ -117,6 +117,11 @@ extern ngx_http_request_body_filter_pt  ngx_http_next_request_body_filter;
 void                    ngx_http_gateway_sync_clock(void);
 uint64_t                ngx_http_gateway_mono_to_unix_ns(uint64_t mono_ns);
 uint64_t                ngx_http_gateway_next_request_id(void);
+uint16_t                ngx_http_gateway_read_wire_traits(const ngx_http_request_t *r);
+#if (NGX_HTTP_SSL) && defined(AURORA_NGX_FINGERPRINT) && defined(SSL_CLIENT_HELLO_SUCCESS)
+void                    ngx_http_gateway_capture_client_hello(ngx_connection_t *c,
+                                                              ngx_ssl_conn_t *ssl_conn);
+#endif
 void                   *ngx_http_gateway_pool_alloc(void *alloc_ctx, size_t len);
 ngx_http_gateway_ctx_t *ngx_http_gateway_ensure_ctx(ngx_http_request_t *r);
 aurora_req_body_t      *ngx_http_gateway_ensure_req_body(ngx_http_request_t *r,

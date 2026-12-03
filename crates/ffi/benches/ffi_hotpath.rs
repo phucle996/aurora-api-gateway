@@ -112,6 +112,10 @@ fn main() {
         req_body_sha256: ptr::null(),
         now_unix_nanos: now_ns,
         request_id: 0x1234_5678_9abc_def0,
+        ja4: 0,
+        tls_traits: 0,
+        wire_traits: 0,
+        _pad_fp: 0,
     };
     let allow_in = AuroraIngressInput {
         path: b"/allow".as_ptr(),

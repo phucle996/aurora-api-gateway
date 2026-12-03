@@ -172,6 +172,14 @@ if [[ -f "$aurora_root/scripts/patches/nginx-strip-static.patch" ]]; then
     fi
 fi
 
+# Apply Aurora TLS ClientHello + HTTP/2 wire fingerprinting hooks if not already applied
+if [[ -f "$aurora_root/scripts/patches/nginx-aurora-fingerprint.patch" ]]; then
+    if ! grep -q "AURORA_NGX_FINGERPRINT" "$aurora_source/nginx-${ver}/src/event/ngx_event_openssl.h"; then
+        echo "==> Applying Aurora TLS/HTTP2 fingerprint hooks..."
+        patch -p1 -d "$aurora_source/nginx-${ver}" < "$aurora_root/scripts/patches/nginx-aurora-fingerprint.patch"
+    fi
+fi
+
 echo "==> Configuring and compiling static aurora-gateway (NGINX ${ver} + in-tree module)..."
 cd "$aurora_source/nginx-${ver}"
 

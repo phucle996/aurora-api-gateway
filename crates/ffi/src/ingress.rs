@@ -1,8 +1,8 @@
 use crate::abi::{
-    AURORA_INGRESS_ALLOW, AURORA_INGRESS_IN_BODY_TRUNCATED, AURORA_INGRESS_IN_HTTPS,
-    AURORA_INGRESS_MAX_BODY_BYTES, AURORA_INGRESS_RESPOND, AURORA_RESPOND_CACHE_HIT,
-    AURORA_RESPOND_REDIRECT, AURORA_RESPOND_STATUS, AuroraIngressInput, AuroraIngressOutcome,
-    AuroraSha256Ctx,
+    AURORA_INGRESS_ALLOW, AURORA_INGRESS_IN_BODY_TRUNCATED, AURORA_INGRESS_IN_HTTP_VER_MASK,
+    AURORA_INGRESS_IN_HTTP_VER_SHIFT, AURORA_INGRESS_IN_HTTPS, AURORA_INGRESS_MAX_BODY_BYTES,
+    AURORA_INGRESS_RESPOND, AURORA_RESPOND_CACHE_HIT, AURORA_RESPOND_REDIRECT,
+    AURORA_RESPOND_STATUS, AuroraIngressInput, AuroraIngressOutcome, AuroraSha256Ctx,
 };
 use crate::lifecycle::with_active_space;
 use crate::marshal::{
@@ -371,13 +371,21 @@ unsafe fn run_ingress_plugins(ctx: &IngressExecCtx<'_>, out: &mut AuroraIngressO
         Body::Bytes(Bytes::copy_from_slice(&req_body_bytes[..cap]))
     };
 
+    let http_version = match (input.in_flags & AURORA_INGRESS_IN_HTTP_VER_MASK)
+        >> AURORA_INGRESS_IN_HTTP_VER_SHIFT
+    {
+        2 => Version::HTTP_2,
+        3 => Version::HTTP_3,
+        _ => Version::HTTP_11,
+    };
+
     let mut req_slot = MaybeUninit::<L7Request<'_>>::uninit();
     unsafe {
         L7Request::init_at(
             req_slot.as_mut_ptr(),
             method,
             uri,
-            Version::HTTP_11,
+            http_version,
             raw_storage.as_slice(),
             ingress_ns,
             body,
@@ -386,6 +394,9 @@ unsafe fn run_ingress_plugins(ctx: &IngressExecCtx<'_>, out: &mut AuroraIngressO
     let _req_guard = DropInPlace(req_slot.as_mut_ptr());
     let req = unsafe { req_slot.assume_init_mut() };
     req.state.request_id = ((ingress_ns as u128) << 64) | (input.request_id as u128);
+    req.state.ja4 = input.ja4;
+    req.state.tls_traits = input.tls_traits;
+    req.state.wire_traits = input.wire_traits;
     req.headers.insert("x-request-id", req_id_hdr);
     req.body_truncated = compute_body_truncated(
         input.in_flags,

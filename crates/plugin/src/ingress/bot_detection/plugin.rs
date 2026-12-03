@@ -20,7 +20,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use http::{StatusCode, Version};
-use aurora_engine::bitfield::*;
+use super::traits::*;
 use aurora_engine::lut::HttpMethod;
 use super::user_agent::{UaFamily, UaOs, classify_user_agent};
 use aurora_engine::{Action, L7Request, LocalResponse};
@@ -98,7 +98,7 @@ impl BotDetectionPlugin {
     pub fn evaluate_score(&self, req: &L7Request<'_>) -> u8 {
         let state = &req.state;
         let tls = state.tls_traits;
-        let wire = state.wire_traits();
+        let wire = state.wire_traits;
 
         let mut bool_bits = 0u64;
         if state.is_tls {
@@ -129,13 +129,13 @@ impl BotDetectionPlugin {
             Version::HTTP_3 => 3,
             _ => 0,
         };
-        let tls_ver_slot = (tls & TLS_VER_MASK) as u32;
-        let tls_alpn_slot = ((tls & TLS_ALPN_MASK) >> TLS_ALPN_SHIFT) as u32;
+        let tls_ver_slot = ((tls & TLS_VER_MASK) as u32).min(3);
+        let tls_alpn_slot = (((tls & TLS_ALPN_MASK) >> TLS_ALPN_SHIFT) as u32).min(4);
         let cipher_bkt_slot = ((tls & TLS_CIPHER_BUCKET_MASK) >> TLS_CIPHER_BUCKET_SHIFT) as u32;
         let ext_bkt_slot = ((tls & TLS_EXT_BUCKET_MASK) >> TLS_EXT_BUCKET_SHIFT) as u32;
         let pseudo_slot = pseudo_code_to_slot((wire & WIRE_PSEUDO_ORDER_MASK) as u8);
-        let init_win_slot = ((wire & WIRE_INIT_WIN_MASK) >> WIRE_INIT_WIN_SHIFT) as u32;
-        let conn_win_slot = ((wire & WIRE_CONN_WIN_MASK) >> WIRE_CONN_WIN_SHIFT) as u32;
+        let init_win_slot = (((wire & WIRE_INIT_WIN_MASK) >> WIRE_INIT_WIN_SHIFT) as u32).min(8);
+        let conn_win_slot = (((wire & WIRE_CONN_WIN_MASK) >> WIRE_CONN_WIN_SHIFT) as u32).min(5);
         let method_slot = HttpMethod::from_http_method(&req.method) as u32;
 
         let group_bit = (1u64 << (GRP_HTTP_VER_SHIFT + http_slot))
@@ -389,8 +389,7 @@ mod tests {
             | TLS_FLAG_HAS_CERT_COMPRESS
             | (2 << TLS_CIPHER_BUCKET_SHIFT)
             | (3 << TLS_EXT_BUCKET_SHIFT);
-        req.state
-            .set_wire_traits((WIRE_PROTO_H2 << WIRE_PROTO_SHIFT) | (PSEUDO_ORDER_MASP as u64));
+        req.state.wire_traits = WIRE_FLAG_OBSERVED | WIRE_PSEUDO_MASP;
         req
     }
 
@@ -415,11 +414,7 @@ mod tests {
             | TLS_FLAG_HAS_SNI
             | (2 << TLS_CIPHER_BUCKET_SHIFT)
             | (2 << TLS_EXT_BUCKET_SHIFT);
-        req.state.set_wire_traits(
-            (WIRE_PROTO_H2 << WIRE_PROTO_SHIFT)
-                | (PSEUDO_ORDER_MSAP as u64)
-                | WIRE_FLAG_ODD_SETTINGS,
-        );
+        req.state.wire_traits = WIRE_FLAG_OBSERVED | WIRE_PSEUDO_MSAP | WIRE_FLAG_ODD_SETTINGS;
         req
     }
 

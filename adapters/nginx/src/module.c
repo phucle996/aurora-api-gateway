@@ -152,6 +152,10 @@ static ngx_int_t ngx_http_gateway_init_module(ngx_cycle_t *cycle) {
     return NGX_ERROR;
   }
 
+#if (NGX_HTTP_SSL) && defined(AURORA_NGX_FINGERPRINT) && defined(SSL_CLIENT_HELLO_SUCCESS)
+  ngx_ssl_aurora_client_hello_hook = ngx_http_gateway_capture_client_hello;
+#endif
+
   return NGX_OK;
 }
 
@@ -167,6 +171,10 @@ static ngx_int_t ngx_http_gateway_init_process(ngx_cycle_t *cycle) {
     ngx_log_error(NGX_LOG_EMERG, cycle->log, 0, "aurora_process_init failed");
     return NGX_ERROR;
   }
+
+#if (NGX_HTTP_SSL) && defined(AURORA_NGX_FINGERPRINT) && defined(SSL_CLIENT_HELLO_SUCCESS)
+  ngx_ssl_aurora_client_hello_hook = ngx_http_gateway_capture_client_hello;
+#endif
 
   ngx_http_gateway_sync_clock();
 

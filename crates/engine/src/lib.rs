@@ -1,6 +1,5 @@
 //! Aurora Gateway Engine — Core Primitives, Routing, Hardware & SHM (`aurora-engine`).
 
-pub mod bitfield;
 pub mod catalog;
 pub mod clock;
 pub mod context;

@@ -4,7 +4,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define AURORA_ABI_VERSION 7
+#define AURORA_ABI_VERSION 8
 #define AURORA_MAX_HEADERS 64
 
 #define AURORA_INGRESS_ALLOW 0
@@ -31,7 +31,42 @@
 #define AURORA_INGRESS_FLAG_BODY_SHA256 (1U << 1)
 #define AURORA_INGRESS_IN_BODY_TRUNCATED (1U << 0)
 #define AURORA_INGRESS_IN_HTTPS (1U << 1)
+#define AURORA_INGRESS_IN_HTTP_VER_SHIFT 2U
+#define AURORA_INGRESS_IN_HTTP_11 (1U << AURORA_INGRESS_IN_HTTP_VER_SHIFT)
+#define AURORA_INGRESS_IN_HTTP_2 (2U << AURORA_INGRESS_IN_HTTP_VER_SHIFT)
+#define AURORA_INGRESS_IN_HTTP_3 (3U << AURORA_INGRESS_IN_HTTP_VER_SHIFT)
 #define AURORA_INGRESS_MAX_BODY_BYTES (32U * 1024U)
+
+#define AURORA_TLS_VER_NONE 0U
+#define AURORA_TLS_VER_LEGACY 1U
+#define AURORA_TLS_VER_12 2U
+#define AURORA_TLS_VER_13 3U
+#define AURORA_TLS_ALPN_SHIFT 3U
+#define AURORA_TLS_ALPN_NONE 0U
+#define AURORA_TLS_ALPN_H1 1U
+#define AURORA_TLS_ALPN_H2 2U
+#define AURORA_TLS_ALPN_H3 3U
+#define AURORA_TLS_ALPN_OTHER 4U
+#define AURORA_TLS_FLAG_HAS_SNI (1U << 6)
+#define AURORA_TLS_FLAG_HAS_GREASE (1U << 7)
+#define AURORA_TLS_FLAG_HAS_PSK (1U << 8)
+#define AURORA_TLS_FLAG_HAS_CERT_COMPRESS (1U << 9)
+#define AURORA_TLS_FLAG_HAS_ALPS (1U << 10)
+#define AURORA_TLS_FLAG_HAS_SESSION_TICKET (1U << 11)
+#define AURORA_TLS_CIPHER_BUCKET_SHIFT 12U
+#define AURORA_TLS_EXT_BUCKET_SHIFT 14U
+
+#define AURORA_WIRE_PSEUDO_OTHER 0U
+#define AURORA_WIRE_PSEUDO_MASP 1U
+#define AURORA_WIRE_PSEUDO_MPAS 2U
+#define AURORA_WIRE_PSEUDO_MSPA 3U
+#define AURORA_WIRE_PSEUDO_MSAP 4U
+#define AURORA_WIRE_PSEUDO_MAPS 5U
+#define AURORA_WIRE_FLAG_ODD_SETTINGS (1U << 3)
+#define AURORA_WIRE_FLAG_NO_RFC7540_PRIORITIES (1U << 4)
+#define AURORA_WIRE_FLAG_OBSERVED (1U << 5)
+#define AURORA_WIRE_INIT_WIN_SHIFT 8U
+#define AURORA_WIRE_CONN_WIN_SHIFT 12U
 #define AURORA_LOG_FLAG_GATEWAY_RESPONSE (1U << 0)
 #define AURORA_LOG_FLAG_TLS (1U << 1)
 #define AURORA_LOG_FLAGS_RETRY_SHIFT 8U
@@ -78,6 +113,10 @@ typedef struct {
   const uint8_t      *req_body_sha256;
   uint64_t            now_unix_nanos;
   uint64_t            request_id;
+  uint64_t            ja4;
+  uint16_t            tls_traits;
+  uint16_t            wire_traits;
+  uint32_t            _pad_fp;
 } AuroraIngressInput;
 
 typedef struct {
@@ -172,7 +211,7 @@ typedef struct {
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L && defined(__LP64__)
 _Static_assert(sizeof(AuroraHeader) == 40, "AuroraHeader ABI size mismatch");
 _Static_assert(sizeof(AuroraSha256Ctx) == 256, "AuroraSha256Ctx ABI size mismatch");
-_Static_assert(sizeof(AuroraIngressInput) == 160, "AuroraIngressInput ABI size mismatch");
+_Static_assert(sizeof(AuroraIngressInput) == 176, "AuroraIngressInput ABI size mismatch");
 _Static_assert(sizeof(AuroraIngressOutcome) == 2672, "AuroraIngressOutcome ABI size mismatch");
 _Static_assert(sizeof(AuroraEgressInput) == 168, "AuroraEgressInput ABI size mismatch");
 _Static_assert(sizeof(AuroraEgressOutcome) == 2592, "AuroraEgressOutcome ABI size mismatch");
@@ -180,6 +219,9 @@ _Static_assert(sizeof(AuroraLogInput) == 128, "AuroraLogInput ABI size mismatch"
 _Static_assert(offsetof(AuroraIngressInput, req_body) == 120, "AuroraIngressInput req_body offset mismatch");
 _Static_assert(offsetof(AuroraIngressInput, now_unix_nanos) == 144, "AuroraIngressInput offset mismatch");
 _Static_assert(offsetof(AuroraIngressInput, request_id) == 152, "AuroraIngressInput request_id offset mismatch");
+_Static_assert(offsetof(AuroraIngressInput, ja4) == 160, "AuroraIngressInput ja4 offset mismatch");
+_Static_assert(offsetof(AuroraIngressInput, tls_traits) == 168, "AuroraIngressInput tls_traits offset mismatch");
+_Static_assert(offsetof(AuroraIngressInput, wire_traits) == 170, "AuroraIngressInput wire_traits offset mismatch");
 _Static_assert(offsetof(AuroraIngressOutcome, headers) == 112, "AuroraIngressOutcome offset mismatch");
 _Static_assert(offsetof(AuroraEgressInput, body) == 128, "AuroraEgressInput body offset mismatch");
 _Static_assert(offsetof(AuroraEgressInput, now_unix_nanos) == 160, "AuroraEgressInput offset mismatch");

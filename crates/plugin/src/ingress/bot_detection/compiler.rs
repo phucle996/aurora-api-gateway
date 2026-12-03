@@ -10,9 +10,9 @@
 //! └─────────────────────────────────────────────────────────────────────────────────────────┘
 //! ```
 
-use aurora_engine::bitfield::*;
 use aurora_engine::HeaderKey;
 use aurora_engine::lut::HttpMethod;
+use super::traits::*;
 use super::user_agent::{UA_FAMILY_NAMES, UaFamily};
 
 use crate::error::PluginError;
@@ -59,22 +59,9 @@ pub(crate) const BOOL_TLS_HAS_ALPS: u64 = 1 << 4;
 pub(crate) const BOOL_WIRE_ODD_SETTINGS: u64 = 1 << 5;
 pub(crate) const BOOL_WIRE_NO_RFC7540: u64 = 1 << 6;
 
-/// Maps 5-bit `encode_pseudo_order` token into a 6-slot one-hot index (`0..=5`).
 #[inline(always)]
 pub(crate) fn pseudo_code_to_slot(code: u8) -> u32 {
-    if code == PSEUDO_ORDER_MASP {
-        0
-    } else if code == PSEUDO_ORDER_MPAS {
-        1
-    } else if code == PSEUDO_ORDER_MSPA {
-        2
-    } else if code == PSEUDO_ORDER_MSAP {
-        3
-    } else if code == PSEUDO_ORDER_MAPS {
-        4
-    } else {
-        5
-    }
+    (code.wrapping_sub(1) as u32).min(5)
 }
 
 /// Optional per-rule JA4 set matchers stored in a side table when referenced.

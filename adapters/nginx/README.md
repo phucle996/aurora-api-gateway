@@ -1,6 +1,6 @@
 # NGINX Dataplane C Adapter (`adapters/nginx`)
 
-`ngx_http_gateway_module` is an NGINX `HTTP_AUX_FILTER` dynamic module that bridges NGINX request/response phases to Rust `libaurora_ffi.a` ([crates/ffi](../../crates/ffi/README.md)) over C ABI v7.
+`ngx_http_gateway_module` is an NGINX `HTTP_AUX_FILTER` dynamic module that bridges NGINX request/response phases to Rust `libaurora_ffi.a` ([crates/ffi](../../crates/ffi/README.md)) over C ABI v8.
 
 ```text
 [Master]   aurora_master_init(workers) -> MAP_SHARED metrics + telemetry arenas
@@ -32,10 +32,10 @@ Prerequisites: NGINX `1.30.4` (`--with-compat`, SHA-256 pinned in [scripts/nginx
 # Build release libaurora_ffi.a + build/modules/ngx_http_gateway_module.so
 bash scripts/build-nginx-module.sh 1.30.4
 
-# Standalone C ABI v7 _Static_assert + binary SHM smoke harness
+# Standalone C ABI v8 _Static_assert + binary SHM smoke harness
 cc -std=gnu11 -O2 -Wall -Wextra -Werror -Iadapters/nginx/include \
   adapters/nginx/tests/ffi_smoke.c target/release/libaurora_ffi.a \
-  -lpthread -ldl -lm -o /tmp/ffi_smoke_v7 && /tmp/ffi_smoke_v7
+  -lpthread -ldl -lm -o /tmp/ffi_smoke_v8 && /tmp/ffi_smoke_v8
 
 # End-to-end live NGINX + aurora-control-worker verification
 bash scripts/test-nginx-live.sh

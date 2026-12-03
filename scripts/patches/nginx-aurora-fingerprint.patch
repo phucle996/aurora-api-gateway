@@ -1,0 +1,213 @@
+--- a/src/event/ngx_event_openssl.h
++++ b/src/event/ngx_event_openssl.h
+@@ -113,6 +113,8 @@
+ };
+ 
+ 
++#define AURORA_NGX_FINGERPRINT 1
++
+ struct ngx_ssl_connection_s {
+     ngx_ssl_conn_t             *connection;
+     SSL_CTX                    *session_ctx;
+@@ -133,6 +135,9 @@
+ 
+     u_char                      early_buf;
+ 
++    uint64_t                    aurora_ja4;
++    uint16_t                    aurora_tls_traits;
++
+     unsigned                    handshaked:1;
+     unsigned                    handshake_rejected:1;
+     unsigned                    renegotiation:1;
+@@ -295,6 +300,9 @@
+ 
+ ngx_int_t ngx_ssl_set_client_hello_callback(ngx_ssl_t *ssl,
+     ngx_ssl_client_hello_arg *cb);
++typedef void (*ngx_ssl_aurora_ch_pt)(ngx_connection_t *c,
++    ngx_ssl_conn_t *ssl_conn);
++extern ngx_ssl_aurora_ch_pt  ngx_ssl_aurora_client_hello_hook;
+ #ifdef SSL_CLIENT_HELLO_SUCCESS
+ int ngx_ssl_client_hello_callback(ngx_ssl_conn_t *ssl_conn, int *ad, void *arg);
+ #elif defined OPENSSL_IS_BORINGSSL
+--- a/src/event/ngx_event_openssl.c
++++ b/src/event/ngx_event_openssl.c
+@@ -1978,6 +1978,8 @@
+ }
+ 
+ 
++ngx_ssl_aurora_ch_pt  ngx_ssl_aurora_client_hello_hook = NULL;
++
+ ngx_int_t
+ ngx_ssl_set_client_hello_callback(ngx_ssl_t *ssl, ngx_ssl_client_hello_arg *cb)
+ {
+@@ -2022,6 +2024,10 @@
+     ngx_ssl_client_hello_arg  *cb;
+ 
+     c = ngx_ssl_get_connection(ssl_conn);
++    if (ngx_ssl_aurora_client_hello_hook != NULL) {
++        ngx_ssl_aurora_client_hello_hook(c, ssl_conn);
++    }
++
+     cb = SSL_CTX_get_ex_data(c->ssl->session_ctx,
+                              ngx_ssl_client_hello_arg_index);
+ 
+--- a/src/http/v2/ngx_http_v2.h
++++ b/src/http/v2/ngx_http_v2.h
+@@ -121,6 +121,8 @@
+ } ngx_http_v2_hpack_t;
+ 
+ 
++#define AURORA_NGX_H2_FINGERPRINT 1
++
+ struct ngx_http_v2_connection_s {
+     ngx_connection_t                *connection;
+     ngx_http_connection_t           *http_connection;
+@@ -164,6 +166,8 @@
+ 
+     time_t                           lingering_time;
+ 
++    uint16_t                         aurora_wire_conn;
++
+     unsigned                         settings_ack:1;
+     unsigned                         table_update:1;
+     unsigned                         blocked:1;
+@@ -213,6 +217,9 @@
+ 
+     ngx_pool_t                      *pool;
+ 
++    uint8_t                          aurora_pseudo_seq[4];
++    uint8_t                          aurora_pseudo_len;
++
+     unsigned                         initialized:1;
+     unsigned                         waiting:1;
+     unsigned                         blocked:1;
+--- a/src/http/v2/ngx_http_v2.c
++++ b/src/http/v2/ngx_http_v2.c
+@@ -2195,6 +2195,8 @@
+ 
+     window_delta = 0;
+ 
++    h2c->aurora_wire_conn |= (1U << 5);
++
+     while (h2c->state.length) {
+         if (end - pos < NGX_HTTP_V2_SETTINGS_PARAM_SIZE) {
+             return ngx_http_v2_state_save(h2c, pos, end,
+@@ -2222,6 +2224,20 @@
+                                                   NGX_HTTP_V2_FLOW_CTRL_ERROR);
+             }
+ 
++            {
++                uint16_t wb = 8U;
++                if (value == 65535U) { wb = 1U; }
++                else if (value == 131072U) { wb = 2U; }
++                else if (value == 1048576U) { wb = 3U; }
++                else if (value == 2097152U) { wb = 4U; }
++                else if (value == 4194304U) { wb = 5U; }
++                else if (value == 6291456U) { wb = 6U; }
++                else if (value == 16777216U || value == 33554432U) { wb = 7U; }
++                else { h2c->aurora_wire_conn |= (1U << 3); }
++                h2c->aurora_wire_conn =
++                    (uint16_t)((h2c->aurora_wire_conn & ~0x0F00U) | (wb << 8));
++            }
++
+             window_delta = value - h2c->init_window;
+             break;
+ 
+@@ -2238,6 +2254,11 @@
+                                                     NGX_HTTP_V2_PROTOCOL_ERROR);
+             }
+ 
++            if (value != 16384U && value != 32768U
++                && value != 65536U && value != 16777215U) {
++                h2c->aurora_wire_conn |= (1U << 3);
++            }
++
+             h2c->frame_size = value;
+             break;
+ 
+@@ -2256,10 +2277,26 @@
+ 
+         case NGX_HTTP_V2_HEADER_TABLE_SIZE_SETTING:
+ 
++            if (value != 0U && value != 4096U && value != 16384U
++                && value != 32768U && value != 65536U) {
++                h2c->aurora_wire_conn |= (1U << 3);
++            }
++
+             h2c->table_update = 1;
+             break;
+ 
++        case 9:
++            if (value == 1U) {
++                h2c->aurora_wire_conn |= (1U << 4);
++            } else if (value > 1U) {
++                h2c->aurora_wire_conn |= (1U << 3);
++            }
++            break;
++
+         default:
++            if (id == 0U || id > 9U || id == 7U) {
++                h2c->aurora_wire_conn |= (1U << 3);
++            }
+             break;
+         }
+ 
+@@ -2494,6 +2531,19 @@
+ 
+     h2c->send_window += window;
+ 
++    if ((h2c->aurora_wire_conn & 0x7000U) == 0U) {
++        uint16_t cb = 5U;
++        if (window <= 1048576U) { cb = 1U; }
++        else if (window >= 12000000U && window <= 13000000U) { cb = 2U; }
++        else if (window >= 15000000U && window <= 16000000U) { cb = 3U; }
++        else if (window == 10485760U || window == 16711681U
++                 || window == 33488897U || window >= 16777216U) { cb = 4U; }
++        else { h2c->aurora_wire_conn |= (1U << 3); }
++        h2c->aurora_wire_conn =
++            (uint16_t)((h2c->aurora_wire_conn & ~0x7000U)
++                       | (cb << 12) | (1U << 5));
++    }
++
+     while (!ngx_queue_empty(&h2c->waiting)) {
+         q = ngx_queue_head(&h2c->waiting);
+ 
+@@ -3305,6 +3355,9 @@
+         if (ngx_memcmp(header->name.data, "path", sizeof("path") - 1)
+             == 0)
+         {
++            if (r->stream != NULL && r->stream->aurora_pseudo_len < 4) {
++                r->stream->aurora_pseudo_seq[r->stream->aurora_pseudo_len++] = 3;
++            }
+             return ngx_http_v2_parse_path(r, &header->value);
+         }
+ 
+@@ -3314,12 +3367,18 @@
+         if (ngx_memcmp(header->name.data, "method", sizeof("method") - 1)
+             == 0)
+         {
++            if (r->stream != NULL && r->stream->aurora_pseudo_len < 4) {
++                r->stream->aurora_pseudo_seq[r->stream->aurora_pseudo_len++] = 0;
++            }
+             return ngx_http_v2_parse_method(r, &header->value);
+         }
+ 
+         if (ngx_memcmp(header->name.data, "scheme", sizeof("scheme") - 1)
+             == 0)
+         {
++            if (r->stream != NULL && r->stream->aurora_pseudo_len < 4) {
++                r->stream->aurora_pseudo_seq[r->stream->aurora_pseudo_len++] = 2;
++            }
+             return ngx_http_v2_parse_scheme(r, &header->value);
+         }
+ 
+@@ -3329,6 +3388,9 @@
+         if (ngx_memcmp(header->name.data, "authority", sizeof("authority") - 1)
+             == 0)
+         {
++            if (r->stream != NULL && r->stream->aurora_pseudo_len < 4) {
++                r->stream->aurora_pseudo_seq[r->stream->aurora_pseudo_len++] = 1;
++            }
+             return ngx_http_v2_parse_authority(r, &header->value);
+         }
+ 
