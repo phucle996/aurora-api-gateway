@@ -1,9 +1,14 @@
-//! Text & Common Log Format (CLF) Serialization (`kafka_log_shipper::format::text`).
+//! Text & Common Log Format (CLF) Serialization (`log_exporter::providers::kafka::format::text`).
 //!
-//! Emits uniform single-line text access logs with exact `http_status` and `source`.
+//! ```text
+//!   TelemetryRecord + RouteCatalog
+//!         │
+//!         '-- "<peer_ip> [<ISO-8601 UTC>] \"<METHOD> <url|-> HTTP\" http_status=... request_id=<hex32> ... route=<name>"
+//! ```
 
 use aurora_engine::lut::decimal::{DIGIT_PAIRS, fast_write_u64};
 use aurora_engine::lut::ip::fast_write_ip;
+use aurora_engine::request_id::fast_write_hex32;
 use aurora_observability::TelemetryRecord;
 
 /// Formats an exact 20-character ISO-8601 UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ`) into ASCII bytes
@@ -68,6 +73,7 @@ pub fn fast_write_iso8601_utc(buf: &mut Vec<u8>, ts: u32) {
 const TEXT_OPEN_BRACKET: &[u8] = b" [";
 const TEXT_CLOSE_BRACKET_QUOTE: &[u8] = b"] \"";
 const TEXT_HTTP_END_QUOTE: &[u8] = b"HTTP\" http_status=";
+const TEXT_REQUEST_ID: &[u8] = b" request_id=";
 const TEXT_SOURCE: &[u8] = b" source=";
 const TEXT_DURATION_NS: &[u8] = b" duration_ns=";
 const TEXT_GW_DURATION_NS: &[u8] = b" gateway_duration_ns=";
@@ -83,14 +89,19 @@ pub fn format_single_record_text(rec: &TelemetryRecord, out: &mut Vec<u8>) {
     fast_write_iso8601_utc(out, (rec.ingress_time_nanos / 1_000_000_000) as u32);
     out.extend_from_slice(TEXT_CLOSE_BRACKET_QUOTE);
 
-    out.extend_from_slice(rec.method.as_bytes());
+    out.extend_from_slice(rec.method.as_str().as_bytes());
     out.push(b' ');
     if !rec.url().is_empty() {
         out.extend_from_slice(rec.url().as_bytes());
         out.push(b' ');
+    } else {
+        out.extend_from_slice(b"- ");
     }
     out.extend_from_slice(TEXT_HTTP_END_QUOTE);
     fast_write_u64(out, rec.http_status as u64);
+
+    out.extend_from_slice(TEXT_REQUEST_ID);
+    fast_write_hex32(out, rec.ingress_time_nanos, rec.request_id);
 
     out.extend_from_slice(TEXT_SOURCE);
     out.extend_from_slice(rec.response_source.as_str().as_bytes());
@@ -111,17 +122,26 @@ pub fn format_single_record_text(rec: &TelemetryRecord, out: &mut Vec<u8>) {
     fast_write_u64(out, rec.bytes_tx as u64);
 
     out.extend_from_slice(TEXT_ROUTE);
-    fast_write_u64(out, rec.route_id as u64);
+    aurora_engine::catalog::with_route_bytes(rec.route_id, |bytes| {
+        out.extend_from_slice(bytes);
+    });
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use aurora_engine::HttpMethod;
+    use aurora_engine::catalog::{RouteCatalog, set_global_route_catalog};
     use aurora_observability::ResponseSource;
+
+    use super::*;
 
     #[test]
     fn test_format_single_record_text_upstream() {
+        let _lock = crate::background::log_exporter::providers::otlp::TEST_ROUTE_CATALOG_MUTEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        set_global_route_catalog(RouteCatalog::build(["route-upstream"]));
+
         let mut rec = TelemetryRecord::zeroed();
         rec.ingress_time_nanos = 1_700_000_000_000_000_000;
         rec.request_id = 99;
@@ -132,6 +152,7 @@ mod tests {
         rec.http_status = 200;
         rec.response_source = ResponseSource::Upstream;
         rec.method = HttpMethod::Get;
+        rec.route_id = 0;
         rec.set_url("/index.html");
 
         let mut out = Vec::new();
@@ -141,28 +162,35 @@ mod tests {
         assert!(s.contains("127.0.0.1"));
         assert!(s.contains("\"GET /index.html HTTP\" "));
         assert!(s.contains("http_status=200"));
+        assert!(s.contains("request_id="));
         assert!(s.contains("source=upstream"));
+        assert!(s.contains("route=route-upstream"));
         assert!(s.contains("duration_ns=250000"));
         assert!(s.contains("gateway_duration_ns=50000"));
         assert!(s.contains("upstream_duration_ns=200000"));
     }
 
     #[test]
-    fn test_format_single_record_text_gateway() {
+    fn test_format_single_record_text_gateway_and_empty_url() {
+        let _lock = crate::background::log_exporter::providers::otlp::TEST_ROUTE_CATALOG_MUTEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        set_global_route_catalog(RouteCatalog::build(["route-gw"]));
+
         let mut rec = TelemetryRecord::zeroed();
         rec.ingress_time_nanos = 1_700_000_000_000_000_000;
         rec.peer_ip = 0x0000_0000_0000_0000_0000_FFFF_7F00_0001;
         rec.http_status = 429;
         rec.response_source = ResponseSource::Gateway;
         rec.method = HttpMethod::Post;
-        rec.set_url("/api/v1/checkout");
+        rec.route_id = 0;
 
         let mut out = Vec::new();
         format_single_record_text(&rec, &mut out);
 
         let s = String::from_utf8(out).unwrap();
-        assert!(s.contains("\"POST /api/v1/checkout HTTP\" "));
-        assert!(s.contains("http_status=429"));
+        assert!(s.contains("\"POST - HTTP\" http_status=429"));
         assert!(s.contains("source=gateway"));
+        assert!(s.contains("route=route-gw"));
     }
 }

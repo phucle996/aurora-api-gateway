@@ -1,4 +1,14 @@
 //! Kafka Access Log Provider (`log_exporter::providers::kafka`).
+//!
+//! ```text
+//!   Startup:
+//!     prepare() ──► KafkaWireState::refresh_metadata() (non-fatal warn if broker offline)
+//!
+//!   Flush Tick:
+//!     flush_batches(batches)
+//!         ├─► chunk all records into slices <= max_batch_size (zero silent drop)
+//!         '-- wire_state.produce_records(&records_buf) ──► sum shipped count
+//! ```
 
 pub mod compress;
 pub mod format;
@@ -58,17 +68,33 @@ impl KafkaLogProvider {
         &mut self,
         batches: &[TelemetryBatch],
     ) -> Result<usize, PluginError> {
+        let mut total_shipped = 0usize;
         self.records_buf.clear();
+
         for b in batches {
-            self.records_buf.extend_from_slice(b.as_ref());
-            if self.records_buf.len() >= self.max_batch_size {
-                break;
+            let mut slice = b.as_ref();
+            while !slice.is_empty() {
+                let room = self.max_batch_size.saturating_sub(self.records_buf.len());
+                if room == 0 {
+                    total_shipped += self.wire_state.produce_records(&self.records_buf).await?;
+                    self.records_buf.clear();
+                    continue;
+                }
+                let take = room.min(slice.len());
+                self.records_buf.extend_from_slice(&slice[..take]);
+                slice = &slice[take..];
+                if self.records_buf.len() >= self.max_batch_size {
+                    total_shipped += self.wire_state.produce_records(&self.records_buf).await?;
+                    self.records_buf.clear();
+                }
             }
         }
-        if self.records_buf.is_empty() {
-            return Ok(0);
+
+        if !self.records_buf.is_empty() {
+            total_shipped += self.wire_state.produce_records(&self.records_buf).await?;
+            self.records_buf.clear();
         }
 
-        self.wire_state.produce_records(&self.records_buf).await
+        Ok(total_shipped)
     }
 }

@@ -1,10 +1,10 @@
-//! Raw Binary Access Log Formatting (`kafka_log_shipper::format::binary`).
+//! Raw Binary Access Log Formatting (`log_exporter::providers::kafka::format::binary`).
 //!
-//! Emits raw binary byte layout of [`TelemetryRecord`] with zero stringification overhead.
-//!
-//! # Binary Layout
-//! - `0..74`: Fixed primitive header fields in little-endian binary format (CL0 + `gateway_duration_ns` + `url_len`)
-//! - `74..74+url_len`: Raw UTF-8 / ASCII URL bytes (zero delimiter, length-specified)
+//! ```text
+//!   TelemetryRecord (C-ABI repr(C, align(64)))
+//!         ├─ [0..74]          ──► fixed POD fields (request_id..url_len, native-endian)
+//!         '-- [74..74+url_len]──► raw UTF-8 / ASCII URL bytes
+//! ```
 
 use aurora_observability::TelemetryRecord;
 

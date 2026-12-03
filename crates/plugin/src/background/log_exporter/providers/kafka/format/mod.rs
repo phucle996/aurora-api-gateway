@@ -1,9 +1,9 @@
-//! Kafka RecordBatch v2 Wire Formatter & Serialization (`kafka_log_shipper::format`).
+//! Kafka RecordBatch v2 Wire Formatter & Serialization (`log_exporter::providers::kafka::format`).
 //!
 //! # Architecture & Kafka RecordBatch v2 Layout
 //! ```text
 //! ┌────────────────────────────────────────────────────────────────────────┐
-//! │                    KAFKA RECORDBATCH V2 (MAGIC = 2)                   │
+//! │                    KAFKA RECORDBATCH V2 (MAGIC = 2)                    │
 //! ├────────────────────────┬───────────┬───────────────────────────────────┤
 //! │ Field                  │ Type      │ Description                       │
 //! ├────────────────────────┼───────────┼───────────────────────────────────┤
@@ -25,238 +25,14 @@
 //! ```
 
 pub mod binary;
+pub mod crc32c;
 pub mod json;
 pub mod text;
 
 use aurora_observability::TelemetryRecord;
 
-use super::compress::compress_records;
+use super::compress::KafkaCompressor;
 use crate::background::log_exporter::config::{CompressionCodec, KafkaLogFormat};
-
-// ── CRC32-C (Castagnoli 0x82F63B78) ──────────────────────────────────────────
-
-/// Precomputed 256-entry lookup table for CRC32-C (Castagnoli polynomial fallback).
-const CRC32C_TABLE: [u32; 256] = {
-    let mut table = [0u32; 256];
-    let mut i = 0;
-    while i < 256 {
-        let mut crc = i as u32;
-        let mut j = 0;
-        while j < 8 {
-            if (crc & 1) != 0 {
-                crc = (crc >> 1) ^ 0x82F63B78;
-            } else {
-                crc >>= 1;
-            }
-            j += 1;
-        }
-        table[i] = crc;
-        i += 1;
-    }
-    table
-};
-
-/// Computes Castagnoli CRC32-C via 256-entry lookup table (pure software fallback).
-#[inline]
-pub fn crc32c_table(data: &[u8]) -> u32 {
-    let mut crc = !0u32;
-    for &b in data {
-        crc = (crc >> 8) ^ CRC32C_TABLE[((crc ^ (b as u32)) & 0xFF) as usize];
-    }
-    !crc
-}
-
-/// Constant stride for 3-way interleaved pipeline (256 bytes per lane -> 768 bytes per block).
-#[cfg(target_arch = "x86_64")]
-const CRC32C_STRIDE_K: usize = 256;
-
-#[cfg(target_arch = "x86_64")]
-const fn crc_shift_byte(mut crc: u32, zero_bytes: usize) -> u32 {
-    let mut z = 0;
-    while z < zero_bytes {
-        crc = (crc >> 8) ^ CRC32C_TABLE[(crc & 0xFF) as usize];
-        z += 1;
-    }
-    crc
-}
-
-/// Precomputed 4x256 linear reduction table for shifting a 32-bit CRC by `K` (256 zero bytes).
-#[cfg(target_arch = "x86_64")]
-const SHIFT_K_TABLE: [[u32; 256]; 4] = {
-    let mut table = [[0u32; 256]; 4];
-    let mut b = 0;
-    while b < 4 {
-        let mut v = 0;
-        while v < 256 {
-            let crc = (v as u32) << (b * 8);
-            table[b][v] = crc_shift_byte(crc, CRC32C_STRIDE_K);
-            v += 1;
-        }
-        b += 1;
-    }
-    table
-};
-
-/// Precomputed 4x256 linear reduction table for shifting a 32-bit CRC by `2*K` (512 zero bytes).
-#[cfg(target_arch = "x86_64")]
-const SHIFT_2K_TABLE: [[u32; 256]; 4] = {
-    let mut table = [[0u32; 256]; 4];
-    let mut b = 0;
-    while b < 4 {
-        let mut v = 0;
-        while v < 256 {
-            let crc = (v as u32) << (b * 8);
-            table[b][v] = crc_shift_byte(crc, 2 * CRC32C_STRIDE_K);
-            v += 1;
-        }
-        b += 1;
-    }
-    table
-};
-
-#[cfg(target_arch = "x86_64")]
-#[inline(always)]
-fn shift_k(c: u32) -> u32 {
-    SHIFT_K_TABLE[0][(c & 0xFF) as usize]
-        ^ SHIFT_K_TABLE[1][((c >> 8) & 0xFF) as usize]
-        ^ SHIFT_K_TABLE[2][((c >> 16) & 0xFF) as usize]
-        ^ SHIFT_K_TABLE[3][((c >> 24) & 0xFF) as usize]
-}
-
-#[cfg(target_arch = "x86_64")]
-#[inline(always)]
-fn shift_2k(c: u32) -> u32 {
-    SHIFT_2K_TABLE[0][(c & 0xFF) as usize]
-        ^ SHIFT_2K_TABLE[1][((c >> 8) & 0xFF) as usize]
-        ^ SHIFT_2K_TABLE[2][((c >> 16) & 0xFF) as usize]
-        ^ SHIFT_2K_TABLE[3][((c >> 24) & 0xFF) as usize]
-}
-
-/// Hardware-accelerated CRC32-C (Castagnoli) using x86_64 SSE4.2 instructions.
-///
-/// Implements 3-Way Instruction-Level Parallelism (ILP) interleaving:
-/// - The 3-cycle serial latency of `crc32q` is hidden by running 3 independent streams
-///   simultaneously on 3 separate 64-bit general-purpose registers (`crc0`, `crc1`, `crc2`).
-/// - Operates with zero AVX vector instructions, preventing CPU core frequency throttling
-///   or `vzeroupper` penalties on edge servers.
-/// - Triples throughput from ~11 GB/s to ~30+ GB/s for medium/large batches.
-///
-/// # Safety
-/// Caller must ensure that CPU target feature `sse4.2` is supported and enabled.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "sse4.2")]
-unsafe fn crc32c_sse42(data: &[u8]) -> u32 {
-    unsafe {
-        let mut ptr = data.as_ptr();
-        let mut len = data.len();
-        let mut crc: u64 = !0u32 as u64;
-
-        // 3-Way Interleaved Pipeline for blocks >= 768 bytes (3 * 256 bytes)
-        const CHUNK: usize = 3 * CRC32C_STRIDE_K;
-        while len >= CHUNK {
-            let p0 = ptr;
-            let p1 = ptr.add(CRC32C_STRIDE_K);
-            let p2 = ptr.add(2 * CRC32C_STRIDE_K);
-
-            let mut crc0 = crc;
-            let mut crc1: u64 = 0;
-            let mut crc2: u64 = 0;
-
-            let mut off = 0;
-            while off < CRC32C_STRIDE_K {
-                let d0_0 = (p0.add(off) as *const u64).read_unaligned();
-                let d1_0 = (p1.add(off) as *const u64).read_unaligned();
-                let d2_0 = (p2.add(off) as *const u64).read_unaligned();
-                crc0 = core::arch::x86_64::_mm_crc32_u64(crc0, d0_0);
-                crc1 = core::arch::x86_64::_mm_crc32_u64(crc1, d1_0);
-                crc2 = core::arch::x86_64::_mm_crc32_u64(crc2, d2_0);
-
-                let d0_1 = (p0.add(off + 8) as *const u64).read_unaligned();
-                let d1_1 = (p1.add(off + 8) as *const u64).read_unaligned();
-                let d2_1 = (p2.add(off + 8) as *const u64).read_unaligned();
-                crc0 = core::arch::x86_64::_mm_crc32_u64(crc0, d0_1);
-                crc1 = core::arch::x86_64::_mm_crc32_u64(crc1, d1_1);
-                crc2 = core::arch::x86_64::_mm_crc32_u64(crc2, d2_1);
-
-                let d0_2 = (p0.add(off + 16) as *const u64).read_unaligned();
-                let d1_2 = (p1.add(off + 16) as *const u64).read_unaligned();
-                let d2_2 = (p2.add(off + 16) as *const u64).read_unaligned();
-                crc0 = core::arch::x86_64::_mm_crc32_u64(crc0, d0_2);
-                crc1 = core::arch::x86_64::_mm_crc32_u64(crc1, d1_2);
-                crc2 = core::arch::x86_64::_mm_crc32_u64(crc2, d2_2);
-
-                let d0_3 = (p0.add(off + 24) as *const u64).read_unaligned();
-                let d1_3 = (p1.add(off + 24) as *const u64).read_unaligned();
-                let d2_3 = (p2.add(off + 24) as *const u64).read_unaligned();
-                crc0 = core::arch::x86_64::_mm_crc32_u64(crc0, d0_3);
-                crc1 = core::arch::x86_64::_mm_crc32_u64(crc1, d1_3);
-                crc2 = core::arch::x86_64::_mm_crc32_u64(crc2, d2_3);
-
-                off += 32;
-            }
-
-            // Combine partial CRCs using precomputed constant linear tables
-            crc = (shift_2k(crc0 as u32) ^ shift_k(crc1 as u32) ^ (crc2 as u32)) as u64;
-
-            ptr = ptr.add(CHUNK);
-            len -= CHUNK;
-        }
-
-        // Remainder tail / small-buffer fast path (< 768 bytes)
-        while len >= 32 {
-            let c0 = (ptr as *const u64).read_unaligned();
-            let c1 = (ptr.add(8) as *const u64).read_unaligned();
-            let c2 = (ptr.add(16) as *const u64).read_unaligned();
-            let c3 = (ptr.add(24) as *const u64).read_unaligned();
-            crc = core::arch::x86_64::_mm_crc32_u64(crc, c0);
-            crc = core::arch::x86_64::_mm_crc32_u64(crc, c1);
-            crc = core::arch::x86_64::_mm_crc32_u64(crc, c2);
-            crc = core::arch::x86_64::_mm_crc32_u64(crc, c3);
-            ptr = ptr.add(32);
-            len -= 32;
-        }
-
-        while len >= 8 {
-            let chunk = (ptr as *const u64).read_unaligned();
-            crc = core::arch::x86_64::_mm_crc32_u64(crc, chunk);
-            ptr = ptr.add(8);
-            len -= 8;
-        }
-
-        if len >= 4 {
-            let chunk = (ptr as *const u32).read_unaligned();
-            crc = core::arch::x86_64::_mm_crc32_u32(crc as u32, chunk) as u64;
-            ptr = ptr.add(4);
-            len -= 4;
-        }
-
-        if len >= 2 {
-            let chunk = (ptr as *const u16).read_unaligned();
-            crc = core::arch::x86_64::_mm_crc32_u16(crc as u32, chunk) as u64;
-            ptr = ptr.add(2);
-            len -= 2;
-        }
-
-        if len == 1 {
-            crc = core::arch::x86_64::_mm_crc32_u8(crc as u32, *ptr) as u64;
-        }
-
-        !(crc as u32)
-    }
-}
-
-/// Computes Castagnoli CRC32-C checksum over the given slice using compile-time target dispatch.
-#[inline]
-pub fn crc32c(data: &[u8]) -> u32 {
-    #[cfg(all(target_arch = "x86_64", target_feature = "sse4.2"))]
-    {
-        unsafe { crc32c_sse42(data) }
-    }
-    #[cfg(not(all(target_arch = "x86_64", target_feature = "sse4.2")))]
-    {
-        crc32c_table(data)
-    }
-}
 
 // ── Zigzag Varint Encoding ───────────────────────────────────────────────────
 
@@ -407,80 +183,104 @@ pub fn encode_kafka_record(
     write_varint(record_buf, 0); // headersCount
 }
 
-/// Encodes a complete Kafka RecordBatch v2 from a slice of [`TelemetryRecord`].
+/// Reusable encoding and compression scratch space across batches.
+pub struct KafkaBatchScratch {
+    raw_records: Vec<u8>,
+    val_buf: Vec<u8>,
+    comp_buf: Vec<u8>,
+    compressor: KafkaCompressor,
+}
+
+impl KafkaBatchScratch {
+    pub fn new(codec: CompressionCodec) -> Self {
+        Self {
+            raw_records: Vec::with_capacity(64 * 1024),
+            val_buf: Vec::with_capacity(512),
+            comp_buf: Vec::with_capacity(64 * 1024),
+            compressor: KafkaCompressor::new(codec),
+        }
+    }
+}
+
+/// Encodes a complete Kafka RecordBatch v2 from `records` selected by `indices`.
 pub fn encode_record_batch(
-    records: &[&TelemetryRecord],
+    records: &[TelemetryRecord],
+    indices: &[usize],
     codec: CompressionCodec,
     format: KafkaLogFormat,
     record_key: Option<&[u8]>,
+    scratch: &mut KafkaBatchScratch,
     out: &mut Vec<u8>,
 ) -> usize {
-    if records.is_empty() {
+    if indices.is_empty() {
         return 0;
     }
 
-    let first_rec = records[0];
+    let first_rec = &records[indices[0]];
     let base_ts_ms = (first_rec.ingress_time_nanos / 1_000_000) as i64;
     let mut max_ts_ms = base_ts_ms;
 
-    let mut raw_records = Vec::with_capacity(records.len() * 256);
-    let mut val_buf = Vec::with_capacity(512);
+    scratch.raw_records.clear();
 
-    for (idx, rec) in records.iter().enumerate() {
+    for (batch_pos, &rec_idx) in indices.iter().enumerate() {
+        let rec = &records[rec_idx];
         let rec_ts_ms = (rec.ingress_time_nanos / 1_000_000) as i64;
         if rec_ts_ms > max_ts_ms {
             max_ts_ms = rec_ts_ms;
         }
 
-        val_buf.clear();
+        scratch.val_buf.clear();
         match format {
-            KafkaLogFormat::Json => json::format_single_record_json(rec, &mut val_buf),
-            KafkaLogFormat::Text => text::format_single_record_text(rec, &mut val_buf),
-            KafkaLogFormat::Binary => binary::format_single_record_binary(rec, &mut val_buf),
+            KafkaLogFormat::Json => json::format_single_record_json(rec, &mut scratch.val_buf),
+            KafkaLogFormat::Text => text::format_single_record_text(rec, &mut scratch.val_buf),
+            KafkaLogFormat::Binary => {
+                binary::format_single_record_binary(rec, &mut scratch.val_buf);
+            }
         }
 
         let ts_delta = rec_ts_ms - base_ts_ms;
-        let offset_delta = idx as i32;
+        let offset_delta = batch_pos as i32;
 
         encode_kafka_record(
             ts_delta,
             offset_delta,
             record_key,
-            &val_buf,
-            &mut raw_records,
+            &scratch.val_buf,
+            &mut scratch.raw_records,
         );
     }
 
-    // Compress records array orthogonally via separate compression engine
-    let compressed_records = compress_records(&raw_records, codec);
+    // Stamp the actual codec bits returned by compressor so fallback to None never mismatches header attrs.
+    let (actual_codec, payload) =
+        scratch
+            .compressor
+            .compress(&scratch.raw_records, codec, &mut scratch.comp_buf);
 
-    // Pre-stamp dynamic fields directly into stack skeleton (fixed [u8; 61] - zero bounds checks)
     let mut header = RECORDBATCH_HEADER_SKELETON;
-    let attrs = codec.attribute_bits();
+    let attrs = actual_codec.attribute_bits();
     header[21..23].copy_from_slice(&attrs.to_be_bytes());
-    let last_offset_delta = (records.len() - 1) as i32;
+    let last_offset_delta = (indices.len() - 1) as i32;
     header[23..27].copy_from_slice(&last_offset_delta.to_be_bytes());
     header[27..35].copy_from_slice(&base_ts_ms.to_be_bytes());
     header[35..43].copy_from_slice(&max_ts_ms.to_be_bytes());
-    let count = records.len() as i32;
+    let count = indices.len() as i32;
     header[57..61].copy_from_slice(&count.to_be_bytes());
 
     let start_pos = out.len();
-    out.reserve(RECORDBATCH_HEADER_LEN + compressed_records.len());
+    out.reserve(RECORDBATCH_HEADER_LEN + payload.len());
     out.extend_from_slice(&header);
-    out.extend_from_slice(&compressed_records);
+    out.extend_from_slice(payload);
 
-    // Compute batchLength (from offset 12 partitionLeaderEpoch to end of batch)
     let batch_length = (out.len() - (start_pos + 12)) as i32;
 
-    // Safety: out was extended by at least RECORDBATCH_HEADER_LEN (61 bytes), so start_pos + 21 <= out.len().
+    // Safety: out was extended by RECORDBATCH_HEADER_LEN (61 bytes), so start_pos + 21 <= out.len().
     let crc_val = unsafe {
         let crc_ptr = out.as_ptr().add(start_pos + 21);
         let crc_len = out.len() - (start_pos + 21);
-        crc32c(core::slice::from_raw_parts(crc_ptr, crc_len))
+        crc32c::crc32c(core::slice::from_raw_parts(crc_ptr, crc_len))
     };
 
-    // Safety: offsets 8..12 and 17..21 are strictly within the newly appended 61-byte region.
+    // Safety: offsets 8..12 and 17..21 are strictly within the newly appended 61-byte header.
     unsafe {
         let base = out.as_mut_ptr().add(start_pos);
         (base.add(8) as *mut i32).write_unaligned(batch_length.to_be());
@@ -493,21 +293,8 @@ pub fn encode_record_batch(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_crc32c_standard_vectors() {
-        assert_eq!(crc32c(b""), 0);
-        // Standard Castagnoli CRC32-C test vector for "123456789" is 0xe3069283
-        assert_eq!(crc32c(b"123456789"), 0xe3069283);
-        assert_eq!(crc32c_table(b"123456789"), 0xe3069283);
-
-        // Verify hardware vs table equality across diverse buffer boundaries (0..4096 bytes)
-        let sample: Vec<u8> = (0..4096).map(|i| (i * 31 + 7) as u8).collect();
-        for len in 0..=4096 {
-            let slice = &sample[..len];
-            assert_eq!(crc32c(slice), crc32c_table(slice), "Mismatch at len {len}");
-        }
-    }
+    use aurora_engine::HttpMethod;
+    use aurora_observability::ResponseSource;
 
     #[test]
     fn test_zigzag_varint() {
@@ -548,6 +335,63 @@ mod tests {
                 lbuf.len(),
                 "Varlong len mismatch for {val}"
             );
+        }
+    }
+
+    #[test]
+    fn test_encode_record_batch_framing_all_formats_and_codecs() {
+        let mut r0 = TelemetryRecord::zeroed();
+        r0.ingress_time_nanos = 1_700_000_000_000_000_000;
+        r0.http_status = 200;
+        r0.response_source = ResponseSource::Upstream;
+        r0.method = HttpMethod::Get;
+        r0.set_url("/r000");
+
+        let mut r1 = r0;
+        r1.ingress_time_nanos = 1_700_000_000_500_000_000;
+        r1.http_status = 404;
+        r1.set_url("/r001");
+
+        let records = [r0, r1];
+        let indices = [0usize, 1usize];
+
+        for codec in [
+            CompressionCodec::None,
+            CompressionCodec::Gzip,
+            CompressionCodec::Zstd,
+        ] {
+            for fmt in [
+                KafkaLogFormat::Json,
+                KafkaLogFormat::Text,
+                KafkaLogFormat::Binary,
+            ] {
+                let mut scratch = KafkaBatchScratch::new(codec);
+                let mut batch = Vec::new();
+                let n = encode_record_batch(
+                    &records,
+                    &indices,
+                    codec,
+                    fmt,
+                    None,
+                    &mut scratch,
+                    &mut batch,
+                );
+                assert_eq!(n, batch.len());
+                assert!(batch.len() > RECORDBATCH_HEADER_LEN);
+                assert_eq!(batch[16], 2); // magic == 2
+                let batch_len = i32::from_be_bytes([batch[8], batch[9], batch[10], batch[11]]);
+                assert_eq!(batch_len as usize, batch.len() - 12);
+                let stored_crc = u32::from_be_bytes([batch[17], batch[18], batch[19], batch[20]]);
+                assert_eq!(stored_crc, crc32c::crc32c(&batch[21..]));
+                let attrs = i16::from_be_bytes([batch[21], batch[22]]);
+                assert_eq!(attrs, codec.attribute_bits());
+                let last_offset_delta =
+                    i32::from_be_bytes([batch[23], batch[24], batch[25], batch[26]]);
+                assert_eq!(last_offset_delta, 1);
+                let records_count =
+                    i32::from_be_bytes([batch[57], batch[58], batch[59], batch[60]]);
+                assert_eq!(records_count, 2);
+            }
         }
     }
 }

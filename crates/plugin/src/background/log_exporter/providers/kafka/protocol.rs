@@ -1,27 +1,22 @@
-//! Kafka Wire Protocol Serialization & Parser (`kafka_log_shipper::protocol`).
+//! Kafka Wire Protocol Serialization & Parser (`log_exporter::providers::kafka::protocol`).
 //!
-//! Provides pure-Rust encoding and decoding for:
-//! - Metadata API (API Key = 3, Version = 4)
-//! - SaslHandshake API (API Key = 17, Version = 1)
-//! - ApiVersions API (API Key = 18, Version = 0)
-//! - SaslAuthenticate API (API Key = 36, Version = 1)
-//! - Produce API (API Key = 0, Version = 0..=8; default prebaked Version = 7)
-//!
-//! All frames conform to the Kafka wire specification with big-endian integer layout.
+//! ```text
+//!   Frame Layout (big-endian):
+//!   ┌─────────────────────────────────────────────────────────────────────────┐
+//!   │ [0..4] frame_len (i32) | [4..6] api_key (i16) | [6..8] api_ver (i16)    │
+//!   │ [8..12] correlation_id (i32) | [12..] client_id + API payload           │
+//!   └─────────────────────────────────────────────────────────────────────────┘
+//!     |-- Metadata API (key=3, ver=4)  --> broker list + active partition leaders
+//!     '-- Produce  API (key=0, ver=7)  --> prebaked header in wire.rs + RecordBatch v2
+//! ```
 
 use crate::error::PluginError;
 
 pub const API_KEY_PRODUCE: i16 = 0;
 pub const API_KEY_METADATA: i16 = 3;
-pub const API_KEY_SASL_HANDSHAKE: i16 = 17;
-pub const API_KEY_API_VERSIONS: i16 = 18;
-pub const API_KEY_SASL_AUTHENTICATE: i16 = 36;
 
 pub const API_VERSION_PRODUCE: i16 = 7;
 pub const API_VERSION_METADATA: i16 = 4;
-pub const API_VERSION_SASL_HANDSHAKE: i16 = 1;
-pub const API_VERSION_API_VERSIONS: i16 = 0;
-pub const API_VERSION_SASL_AUTHENTICATE: i16 = 1;
 
 // ── Kafka Wire Primitives ─────────────────────────────────────────────────────
 
@@ -166,24 +161,6 @@ pub fn read_nullable_string(cur: &mut &[u8]) -> Result<Option<String>, PluginErr
     Ok(Some(s))
 }
 
-#[inline]
-pub fn read_bytes(cur: &mut &[u8]) -> Result<Vec<u8>, PluginError> {
-    let len = read_i32(cur)?;
-    if len < 0 {
-        return Ok(Vec::new());
-    }
-    let usize_len = len as usize;
-    if cur.len() < usize_len {
-        return Err(PluginError::Io(std::io::Error::new(
-            std::io::ErrorKind::UnexpectedEof,
-            "Unexpected end of Kafka wire buffer reading byte payload",
-        )));
-    }
-    let data = cur[..usize_len].to_vec();
-    *cur = &cur[usize_len..];
-    Ok(data)
-}
-
 // ── Metadata API (Key 3, Version 4) ───────────────────────────────────────────
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -204,9 +181,10 @@ pub struct PartitionInfo {
 pub struct MetadataResponse {
     pub brokers: Vec<BrokerInfo>,
     pub partitions: Vec<PartitionInfo>,
+    pub topic_error_code: i16,
 }
 
-/// Encodes Metadata Request v4 for the specified topic.
+/// Encodes Metadata Request v4 for the specified topic (`allow_auto_topic_creation = 1`).
 pub fn encode_metadata_request(correlation_id: i32, client_id: &str, topic: &str) -> Vec<u8> {
     let mut body = Vec::with_capacity(64);
     write_request_header(
@@ -221,21 +199,17 @@ pub fn encode_metadata_request(correlation_id: i32, client_id: &str, topic: &str
     body.extend_from_slice(&1i32.to_be_bytes());
     write_string(&mut body, topic);
 
-    // allow_auto_topic_creation: bool (false = 0)
-    body.push(0);
+    // allow_auto_topic_creation = true
+    body.push(1);
 
     wrap_framed_request(body)
 }
 
 /// Decodes Metadata Response v4.
 pub fn decode_metadata_response(mut buf: &[u8]) -> Result<MetadataResponse, PluginError> {
-    // 1. Correlation ID
     let _correlation_id = read_i32(&mut buf)?;
-
-    // 2. throttle_time_ms
     let _throttle_time = read_i32(&mut buf)?;
 
-    // 3. Brokers array
     let broker_count = read_i32(&mut buf)?;
     let mut brokers = Vec::with_capacity(broker_count.max(0) as usize);
     for _ in 0..broker_count {
@@ -250,18 +224,18 @@ pub fn decode_metadata_response(mut buf: &[u8]) -> Result<MetadataResponse, Plug
         });
     }
 
-    // 4. cluster_id
     let _cluster_id = read_nullable_string(&mut buf)?;
-
-    // 5. controller_id
     let _controller_id = read_i32(&mut buf)?;
 
-    // 6. Topics array
     let topic_count = read_i32(&mut buf)?;
     let mut partitions = Vec::new();
+    let mut topic_error_code = 0i16;
 
     for _ in 0..topic_count {
         let topic_error = read_i16(&mut buf)?;
+        if topic_error != 0 && topic_error_code == 0 {
+            topic_error_code = topic_error;
+        }
         let _name = read_string(&mut buf)?;
         let _is_internal = read_u8(&mut buf)?;
 
@@ -271,13 +245,11 @@ pub fn decode_metadata_response(mut buf: &[u8]) -> Result<MetadataResponse, Plug
             let partition_index = read_i32(&mut buf)?;
             let leader_id = read_i32(&mut buf)?;
 
-            // Replicas array
             let replica_count = read_i32(&mut buf)?;
             for _ in 0..replica_count {
                 let _ = read_i32(&mut buf)?;
             }
 
-            // ISR array
             let isr_count = read_i32(&mut buf)?;
             for _ in 0..isr_count {
                 let _ = read_i32(&mut buf)?;
@@ -298,10 +270,11 @@ pub fn decode_metadata_response(mut buf: &[u8]) -> Result<MetadataResponse, Plug
     Ok(MetadataResponse {
         brokers,
         partitions,
+        topic_error_code,
     })
 }
 
-// ── Produce API (Key 0, Version 7) ────────────────────────────────────────────
+// ── Produce API Response (Key 0, Versions 0..=8) ──────────────────────────────
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PartitionProduceResponse {
@@ -316,59 +289,13 @@ pub struct ProduceResponse {
     pub throttle_time_ms: i32,
 }
 
-/// Encodes Produce Request v7 for partition batches targeting a single topic.
-pub fn encode_produce_request(
-    correlation_id: i32,
-    client_id: &str,
-    acks: i16,
-    timeout_ms: i32,
-    topic: &str,
-    partition_batches: &[(i32, &[u8])],
-) -> Vec<u8> {
-    let mut body = Vec::with_capacity(128);
-    write_request_header(
-        &mut body,
-        API_KEY_PRODUCE,
-        API_VERSION_PRODUCE,
-        correlation_id,
-        client_id,
-    );
-
-    // transactional_id: nullable string (null)
-    write_nullable_string(&mut body, None);
-
-    // acks
-    body.extend_from_slice(&acks.to_be_bytes());
-
-    // timeout_ms
-    body.extend_from_slice(&timeout_ms.to_be_bytes());
-
-    // topic_data array: 1 topic
-    body.extend_from_slice(&1i32.to_be_bytes());
-    write_string(&mut body, topic);
-
-    // partition_data array
-    let part_count = partition_batches.len() as i32;
-    body.extend_from_slice(&part_count.to_be_bytes());
-
-    for (part_id, record_bytes) in partition_batches {
-        body.extend_from_slice(&part_id.to_be_bytes());
-        write_bytes(&mut body, record_bytes);
-    }
-
-    wrap_framed_request(body)
-}
-
-/// Decodes Produce Response v7.
 /// Decodes Produce Response across API versions `0..=8` matching the prebaked request version.
 pub fn decode_produce_response(
     mut buf: &[u8],
     api_version: i16,
 ) -> Result<ProduceResponse, PluginError> {
-    // 1. Correlation ID
     let _correlation_id = read_i32(&mut buf)?;
 
-    // 2. Topics array
     let topic_count = read_i32(&mut buf)?;
     let mut partitions = Vec::new();
 
@@ -415,130 +342,87 @@ pub fn decode_produce_response(
     })
 }
 
-/// Supported API version range advertised by a Kafka broker for a single `api_key`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ApiVersionRange {
-    pub api_key: i16,
-    pub min_version: i16,
-    pub max_version: i16,
-}
-
-/// Encodes ApiVersions Request v0.
-pub fn encode_api_versions_request(correlation_id: i32, client_id: &str) -> Vec<u8> {
-    let mut body = Vec::with_capacity(24);
-    write_request_header(
-        &mut body,
-        API_KEY_API_VERSIONS,
-        API_VERSION_API_VERSIONS,
-        correlation_id,
-        client_id,
-    );
-    wrap_framed_request(body)
-}
-
-/// Decodes ApiVersions Response v0, returning `(error_code, ranges)`.
-pub fn decode_api_versions_response(
-    mut buf: &[u8],
-) -> Result<(i16, Vec<ApiVersionRange>), PluginError> {
-    let _correlation_id = read_i32(&mut buf)?;
-    let error_code = read_i16(&mut buf)?;
-    let count = read_i32(&mut buf)?.max(0) as usize;
-    let mut ranges = Vec::with_capacity(count.min(128));
-    for _ in 0..count {
-        ranges.push(ApiVersionRange {
-            api_key: read_i16(&mut buf)?,
-            min_version: read_i16(&mut buf)?,
-            max_version: read_i16(&mut buf)?,
-        });
-    }
-    Ok((error_code, ranges))
-}
-
-// ── SASL Handshake API (Key 17, Version 1) ────────────────────────────────────
-
-/// Encodes SaslHandshake Request v1.
-pub fn encode_sasl_handshake_request(
-    correlation_id: i32,
-    client_id: &str,
-    mechanism: &str,
-) -> Vec<u8> {
-    let mut body = Vec::with_capacity(32);
-    write_request_header(
-        &mut body,
-        API_KEY_SASL_HANDSHAKE,
-        API_VERSION_SASL_HANDSHAKE,
-        correlation_id,
-        client_id,
-    );
-    write_string(&mut body, mechanism);
-    wrap_framed_request(body)
-}
-
-/// Decodes SaslHandshake Response v1, returning the error code (0 = success).
-pub fn decode_sasl_handshake_response(mut buf: &[u8]) -> Result<i16, PluginError> {
-    let _correlation_id = read_i32(&mut buf)?;
-    let error_code = read_i16(&mut buf)?;
-    Ok(error_code)
-}
-
-// ── SASL Authenticate API (Key 36, Version 1) ─────────────────────────────────
-
-/// Encodes SaslAuthenticate Request v1.
-pub fn encode_sasl_authenticate_request(
-    correlation_id: i32,
-    client_id: &str,
-    auth_bytes: &[u8],
-) -> Vec<u8> {
-    let mut body = Vec::with_capacity(64 + auth_bytes.len());
-    write_request_header(
-        &mut body,
-        API_KEY_SASL_AUTHENTICATE,
-        API_VERSION_SASL_AUTHENTICATE,
-        correlation_id,
-        client_id,
-    );
-    write_bytes(&mut body, auth_bytes);
-    wrap_framed_request(body)
-}
-
-/// Decodes SaslAuthenticate Response v1, returning `(error_code, auth_bytes)`.
-pub fn decode_sasl_authenticate_response(mut buf: &[u8]) -> Result<(i16, Vec<u8>), PluginError> {
-    let _correlation_id = read_i32(&mut buf)?;
-    let error_code = read_i16(&mut buf)?;
-    let _error_message = read_nullable_string(&mut buf)?;
-    let auth_bytes = read_bytes(&mut buf)?;
-    Ok((error_code, auth_bytes))
-}
-
-// ── SASL PLAIN Auth Generator ─────────────────────────────────────────────────
-
-/// Generates the RFC 4616 SASL PLAIN payload: `\0username\0password`.
-#[inline]
-pub fn generate_sasl_plain_auth(username: &str, password: &str) -> Vec<u8> {
-    let mut payload = Vec::with_capacity(username.len() + password.len() + 2);
-    payload.push(0);
-    payload.extend_from_slice(username.as_bytes());
-    payload.push(0);
-    payload.extend_from_slice(password.as_bytes());
-    payload
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn test_sasl_plain_payload() {
-        let auth = generate_sasl_plain_auth("alice", "secret123");
-        assert_eq!(auth, b"\0alice\0secret123");
+    fn test_metadata_request_framing_and_response_decode() {
+        let req = encode_metadata_request(7, "aurora-edge", "aurora-logs");
+        let frame_len = i32::from_be_bytes([req[0], req[1], req[2], req[3]]) as usize;
+        assert_eq!(frame_len, req.len() - 4);
+        assert_eq!(i16::from_be_bytes([req[4], req[5]]), API_KEY_METADATA);
+        assert_eq!(i16::from_be_bytes([req[6], req[7]]), API_VERSION_METADATA);
+        assert_eq!(i32::from_be_bytes([req[8], req[9], req[10], req[11]]), 7);
+        assert_eq!(*req.last().unwrap(), 1); // allow_auto_topic_creation = 1
+
+        // Synthetic Metadata Response v4 (1 broker, 1 topic with 2 partitions)
+        let mut resp = Vec::new();
+        resp.extend_from_slice(&7i32.to_be_bytes());
+        resp.extend_from_slice(&0i32.to_be_bytes());
+        resp.extend_from_slice(&1i32.to_be_bytes());
+        resp.extend_from_slice(&1i32.to_be_bytes());
+        write_string(&mut resp, "127.0.0.1");
+        resp.extend_from_slice(&9092i32.to_be_bytes());
+        write_nullable_string(&mut resp, None);
+        write_nullable_string(&mut resp, Some("cluster-1"));
+        resp.extend_from_slice(&1i32.to_be_bytes());
+        resp.extend_from_slice(&1i32.to_be_bytes());
+        resp.extend_from_slice(&0i16.to_be_bytes());
+        write_string(&mut resp, "aurora-logs");
+        resp.push(0);
+        resp.extend_from_slice(&2i32.to_be_bytes());
+        for pid in [0i32, 1i32] {
+            resp.extend_from_slice(&0i16.to_be_bytes());
+            resp.extend_from_slice(&pid.to_be_bytes());
+            resp.extend_from_slice(&1i32.to_be_bytes());
+            resp.extend_from_slice(&0i32.to_be_bytes());
+            resp.extend_from_slice(&0i32.to_be_bytes());
+        }
+
+        let meta = decode_metadata_response(&resp).unwrap();
+        assert_eq!(meta.topic_error_code, 0);
+        assert_eq!(meta.brokers.len(), 1);
+        assert_eq!(meta.brokers[0].port, 9092);
+        assert_eq!(meta.partitions.len(), 2);
+        assert_eq!(meta.partitions[0].partition_id, 0);
+        assert_eq!(meta.partitions[1].partition_id, 1);
+
+        // Topic-level LEADER_NOT_AVAILABLE (5) during initial auto-creation
+        let mut err_resp = Vec::new();
+        err_resp.extend_from_slice(&8i32.to_be_bytes());
+        err_resp.extend_from_slice(&0i32.to_be_bytes());
+        err_resp.extend_from_slice(&0i32.to_be_bytes());
+        write_nullable_string(&mut err_resp, None);
+        err_resp.extend_from_slice(&1i32.to_be_bytes());
+        err_resp.extend_from_slice(&1i32.to_be_bytes());
+        err_resp.extend_from_slice(&5i16.to_be_bytes());
+        write_string(&mut err_resp, "auto-topic");
+        err_resp.push(0);
+        err_resp.extend_from_slice(&0i32.to_be_bytes());
+        let meta_err = decode_metadata_response(&err_resp).unwrap();
+        assert_eq!(meta_err.topic_error_code, 5);
+        assert!(meta_err.partitions.is_empty());
     }
 
     #[test]
-    fn test_produce_request_framing() {
-        let req =
-            encode_produce_request(42, "velda-test", 1, 5000, "test-topic", &[(0, b"batch0")]);
-        assert!(req.len() > 4);
-        let frame_len = i32::from_be_bytes([req[0], req[1], req[2], req[3]]) as usize;
-        assert_eq!(frame_len, req.len() - 4);
+    fn test_produce_response_v7_decode() {
+        let mut resp = Vec::new();
+        resp.extend_from_slice(&42i32.to_be_bytes());
+        resp.extend_from_slice(&1i32.to_be_bytes());
+        write_string(&mut resp, "aurora-logs");
+        resp.extend_from_slice(&1i32.to_be_bytes());
+        resp.extend_from_slice(&0i32.to_be_bytes());
+        resp.extend_from_slice(&0i16.to_be_bytes());
+        resp.extend_from_slice(&128i64.to_be_bytes());
+        resp.extend_from_slice(&(-1i64).to_be_bytes());
+        resp.extend_from_slice(&0i64.to_be_bytes());
+        resp.extend_from_slice(&5i32.to_be_bytes());
+
+        let parsed = decode_produce_response(&resp, API_VERSION_PRODUCE).unwrap();
+        assert_eq!(parsed.throttle_time_ms, 5);
+        assert_eq!(parsed.partitions.len(), 1);
+        assert_eq!(parsed.partitions[0].error_code, 0);
+        assert_eq!(parsed.partitions[0].base_offset, 128);
     }
 }
