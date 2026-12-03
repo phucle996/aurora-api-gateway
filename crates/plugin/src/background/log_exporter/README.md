@@ -74,6 +74,12 @@
 
 ## 5. Documentation Directory
 
+- [providers/stdout/COMPARE.md](./providers/stdout/COMPARE.md) — Empirical 2-KVM `tc netem` local stream/file (`providers/stdout`) comparison against Vanilla NGINX, APISIX 3.21.0, Kong 3.16.0.4, Envoy 1.40.2, and Traefik 3.8.0 (including `ENOSPC` disk-full resilience).
+- [providers/otlp/json/COMPARE.md](./providers/otlp/json/COMPARE.md) — OTLP/HTTP JSON (`:4318`) candidate support audit + empirical 2-KVM `tc netem` benchmark (`http/json` vs `http/protobuf` reference and collector blackhole resilience).
+- [providers/otlp/proto/COMPARE.md](./providers/otlp/proto/COMPARE.md) — Empirical 2-KVM `tc netem` comparison for OTLP/HTTP Protobuf (`:4318` vs Kong 3.16.0.4, Traefik 3.8.0) and OTLP/gRPC Protobuf (`:4317` vs Envoy 1.40.2, Traefik 3.8.0).
+- [providers/loki/json/COMPARE.md](./providers/loki/json/COMPARE.md) — Grafana Loki `3.3.2` HTTP JSON (`:3100/loki/api/v1/push`) candidate support audit and empirical 2-KVM `tc netem` comparison against Apache APISIX `3.21.0` (`loki-logger`).
+- [providers/loki/proto/COMPARE.md](./providers/loki/proto/COMPARE.md) — Grafana Loki `3.3.2` gRPC Protobuf (`/logproto.Pusher/Push`, `:9096`) candidate support audit and empirical 2-KVM `tc netem` benchmark (`grpc` vs `http` JSON reference).
+- [providers/clickhouse/COMPARE.md](./providers/clickhouse/COMPARE.md) — ClickHouse `24.8` HTTP (`:8123`) candidate support audit and empirical 2-KVM `tc netem` comparison (`RowBinary` vs `JSONEachRow` vs Apache APISIX `3.21.0` `clickhouse-logger`).
 - [RUNBOOK.md](./RUNBOOK.md) — Complete `LocalLogTargetConfig` / `EtpLogTargetConfig` schema, `etp.json` recipes across all 6 backends, backoff/cooldown guards, and triage playbook.
 - [ARCHITECTURE.md](./ARCHITECTURE.md) — `TelemetryRecord` 256B layout, `SpscTelemetryRing` + `TelemetryBatchPool`, ClickHouse `RowBinary` pointer stamping, Kafka RecordBatch v2, SigV4 daily key caching, and `JoinSet` isolation.
 - [BENCHMARK.md](./BENCHMARK.md) — 2-KVM `tc netem` 5-tier comparison against Nginx, APISIX, Kong, and Envoy pushing to **6 real containerized backends** (`ClickHouse 24.8`, `Elasticsearch 8.17`, `Loki 3.3.2`, `Redpanda`, `SeaweedFS S3`, `OTel Collector v0.166.0`), isolated 10% sampling verification, partial-outage isolation, and `x86-64-v3` release ASM audit.

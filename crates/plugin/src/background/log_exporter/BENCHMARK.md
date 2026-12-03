@@ -145,7 +145,7 @@ Audited from `RUSTFLAGS="-C target-cpu=x86-64-v3" cargo rustc -p aurora-plugin -
 | **`s3::format_ndjson`** | `1,537` | **`0`** | **`0`** | `0` | `0` | `53` |
 | **`loki::format_loki_push_payload`** | `2,232` | **`0`** | **`0`** | `0` | `0` | `47` |
 | **`loki::format_loki_records_proto`** | `44` *(outer frame)* | **`0`** | **`0`** | `0` | `0` | `0` |
-| **`local::format_ndjson_records`** | `2,386` | **`0`** | **`0`** | `0` | `0` | `42` |
+| **`stdout::format_ndjson_records`** | `2,386` | **`0`** | **`0`** | `0` | `0` | `42` |
 | **`kafka::compress_records`** | `484` | `6` *(per-batch compressed Vec)* | **`0`** | `1` *(match table)* | `0` | `32` |
 
 ---

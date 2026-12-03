@@ -16,7 +16,7 @@ cargo test -p aurora-observability
 | Crate / Module | Passed | Failed | Scope & Key Verified Cases |
 | :--- | :---: | :---: | :--- |
 | `validation` (`log_exporter`) | 2 | 0 | `test_validate_mixed_local_and_etp_targets`, `test_reject_empty_targets_and_missing_etp_id`. |
-| `providers::local` | 3 | 0 | `test_format_std_log_payload_all_modes` (`text`, `json`, `clf`), `test_file_sink_persistent_append`, `test_stdout_stderr_sink_init`. |
+| `providers::stdout` | 3 | 0 | `test_format_std_log_payload_all_modes` (`text`, `json`, `clf`), `test_file_sink_persistent_append`, `test_stdout_stderr_sink_init`. |
 | `providers::clickhouse` | 4 | 0 | `test_row_binary_serialization`, `test_row_binary_full_serialization`, `test_json_each_row_serialization`, `test_json_url_escape_and_max_row`. |
 | `providers::elasticsearch` | 1 | 0 | `test_bulk_ndjson_formatting`. |
 | `providers::loki` | 4 | 0 | `test_loki_json_empty_batch`, `test_loki_json_formatter_hex32_and_ipv6`, `test_loki_proto_decode`, `test_push_request_prost_roundtrip`. |
