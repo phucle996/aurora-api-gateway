@@ -12,17 +12,40 @@ use crate::background::wire::{
 };
 use crate::error::PluginError;
 
+#[cold]
+#[inline(never)]
+fn invalid_pipeline_err(pipeline: &str) -> PluginError {
+    PluginError::Config(format!(
+        "Invalid Elasticsearch pipeline query parameter '{pipeline}'"
+    ))
+}
+
+#[cold]
+#[inline(never)]
+fn protocol_err(msg: String) -> EtpError {
+    EtpError::Io(Error::new(ErrorKind::InvalidData, msg))
+}
+
+#[cold]
+#[inline(never)]
+fn timeout_err(id: &str, timeout_ms: u64) -> EtpError {
+    EtpError::Timeout {
+        id: id.to_string(),
+        timeout_ms,
+    }
+}
+
+#[cold]
+#[inline(never)]
 pub(super) fn bake_bulk_prefix(
     etp_cfg: &ElasticsearchEtpConfig,
     plugin_cfg: &ElasticsearchTargetConfig,
-) -> Result<Vec<u8>, PluginError> {
+) -> Result<Box<[u8]>, PluginError> {
     validate_http_header_pair("Host", &etp_cfg.host_header, "Elasticsearch")?;
     let bulk_path = match &plugin_cfg.pipeline {
         Some(p) => {
             if p.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0' | b' ')) {
-                return Err(PluginError::Config(format!(
-                    "Invalid Elasticsearch pipeline query parameter '{p}'"
-                )));
+                return Err(invalid_pipeline_err(p));
             }
             format!("{}/_bulk?pipeline={p}", etp_cfg.base_path)
         }
@@ -51,7 +74,8 @@ pub(super) fn bake_bulk_prefix(
          {encoding_hdr}{auth_header}Connection: keep-alive\r\nContent-Length: ",
         etp_cfg.host_header,
     )
-    .into_bytes())
+    .into_bytes()
+    .into_boxed_slice())
 }
 
 fn scan_bulk_errors(
@@ -163,21 +187,15 @@ pub(super) async fn push_bulk_payload(
             }
             Http1Outcome::Protocol(msg) => {
                 lease.recreate_in_background();
-                return Err(EtpError::Io(Error::new(ErrorKind::InvalidData, msg)));
+                return Err(protocol_err(msg));
             }
             Http1Outcome::Timeout => {
                 lease.recreate_in_background();
-                return Err(EtpError::Timeout {
-                    id: etp.id.clone(),
-                    timeout_ms,
-                });
+                return Err(timeout_err(&etp.id, timeout_ms));
             }
         }
     }
 
     lease.recreate_in_background();
-    Err(EtpError::Timeout {
-        id: etp.id.clone(),
-        timeout_ms,
-    })
+    Err(timeout_err(&etp.id, timeout_ms))
 }
