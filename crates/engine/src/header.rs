@@ -246,17 +246,6 @@ impl HeaderOpBuf {
     }
 
     #[inline(always)]
-    fn directive_at_mut(&mut self, idx: usize) -> &mut HeaderDirective {
-        let inline = self.ops_len as usize;
-        if idx < inline {
-            // SAFETY: Slots `0..ops_len` are initialized monotonically by `push_directive`.
-            unsafe { self.ops[idx].assume_init_mut() }
-        } else {
-            &mut self.overflow_ops[idx - inline]
-        }
-    }
-
-    #[inline(always)]
     fn resolve_bytes(&self, hb: HeaderBytes) -> &[u8] {
         match hb {
             HeaderBytes::Static(s) => s,
@@ -351,14 +340,42 @@ impl HeaderOpBuf {
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    fn matches_directive_name(&self, name: HeaderBytes, lower_name: &[u8]) -> bool {
+        self.resolve_bytes(name).eq_ignore_ascii_case(lower_name)
+    }
+
     fn suppress_prior(&mut self, hash64: u64, lower_name: &[u8], flags: u8) {
-        for i in 0..self.total_slots() {
-            let d = *self.directive_at(i);
-            if d.op == HEADER_OP_SKIP || d.flags != flags || d.hash64 != hash64 {
-                continue;
+        let inline = (self.ops_len as usize).min(MAX_INLINE_HEADER_OPS);
+        for i in 0..inline {
+            // SAFETY: `i < ops_len <= MAX_INLINE_HEADER_OPS`; slots `0..ops_len` are initialized.
+            let d = unsafe { self.ops.get_unchecked(i).assume_init_ref() };
+            if d.hash64 == hash64
+                && d.flags == flags
+                && d.op != HEADER_OP_SKIP
+                && self.matches_directive_name(d.name, lower_name)
+            {
+                // SAFETY: Same initialized slot `i < ops_len`.
+                unsafe { self.ops.get_unchecked_mut(i).assume_init_mut().op = HEADER_OP_SKIP };
             }
-            if self.resolve_bytes(d.name).eq_ignore_ascii_case(lower_name) {
-                self.directive_at_mut(i).op = HEADER_OP_SKIP;
+        }
+        if !self.overflow_ops.is_empty() {
+            self.suppress_prior_overflow(hash64, lower_name, flags);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn suppress_prior_overflow(&mut self, hash64: u64, lower_name: &[u8], flags: u8) {
+        for i in 0..self.overflow_ops.len() {
+            let d = self.overflow_ops[i];
+            if d.hash64 == hash64
+                && d.flags == flags
+                && d.op != HEADER_OP_SKIP
+                && self.matches_directive_name(d.name, lower_name)
+            {
+                self.overflow_ops[i].op = HEADER_OP_SKIP;
             }
         }
     }
