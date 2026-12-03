@@ -10,11 +10,10 @@ pub mod providers;
 pub mod validation;
 
 pub use config::{
-    ClickHouseTargetConfig, CompressionCodec, ElasticsearchTargetConfig, EsBulkOpType,
-    EsCompression, EtpLogTargetConfig, KafkaAckMode, KafkaLogFormat, KafkaTargetConfig,
-    LocalLogTargetConfig, LogExporterConfig, LogTargetConfig, LokiTargetConfig,
+    AURORA_ACCESS_LOGS_TABLE, ClickHouseTargetConfig, CompressionCodec, ElasticsearchTargetConfig,
+    EsBulkOpType, EsCompression, EtpLogTargetConfig, KafkaAckMode, KafkaLogFormat,
+    KafkaTargetConfig, LocalLogTargetConfig, LogExporterConfig, LogTargetConfig, LokiTargetConfig,
     OtlpLogTargetConfig, PartitionStrategy, S3Compression, S3TargetConfig, TargetStream,
-    VELDA_ACCESS_LOGS_TABLE,
 };
 pub use plugin::LogExporterPlugin;
 pub use validation::validate_log_exporter_config;

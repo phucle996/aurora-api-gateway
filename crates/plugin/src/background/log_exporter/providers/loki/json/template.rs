@@ -3,10 +3,11 @@
 //! ```text
 //!   [Initialization: LokiStreamTemplate::new(service_name, static_labels)]
 //!     '-- {"streams":[{"stream":{"service":"...","protocol":"http",...},"values":[ ... ]}]}
+//!         (service_name and static_labels JSON-escaped once at startup)
 //!
 //!   [Runtime: format_batches(batches, out)]
 //!     |-- Prefetch 256B TelemetryRecord (CL0 + CL1..3)
-//!     '-- Format HTTP gateway log line -> single http_values scratch buffer (0 heap allocs)
+//!     '-- Format "level=... request_id=... url=\"...\" ..." -> single http_values scratch buffer (0 heap allocs)
 //! ```
 
 use std::cell::RefCell;
@@ -46,6 +47,37 @@ fn write_json_escaped(out: &mut Vec<u8>, s: &[u8]) {
     out.extend_from_slice(&s[start..]);
 }
 
+#[inline]
+fn write_logfmt_in_json_escaped(out: &mut Vec<u8>, s: &[u8]) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut start = 0;
+    for (i, &b) in s.iter().enumerate() {
+        let rep: Option<&[u8]> = match b {
+            b'"' => Some(b"\\\\\\\""),
+            b'\\' => Some(b"\\\\\\\\"),
+            b'\n' => Some(b"\\\\n"),
+            b'\r' => Some(b"\\\\r"),
+            b'\t' => Some(b"\\\\t"),
+            0x00..=0x1F => {
+                out.extend_from_slice(&s[start..i]);
+                // Double-escaped backslash so JSON decodes to literal `\u00XX`, matching protobuf logfmt.
+                out.extend_from_slice(b"\\\\u00");
+                out.push(HEX[(b >> 4) as usize]);
+                out.push(HEX[(b & 0x0f) as usize]);
+                start = i + 1;
+                None
+            }
+            _ => None,
+        };
+        if let Some(esc) = rep {
+            out.extend_from_slice(&s[start..i]);
+            out.extend_from_slice(esc);
+            start = i + 1;
+        }
+    }
+    out.extend_from_slice(&s[start..]);
+}
+
 /// Pre-baked static stream header for Grafana Loki Push API HTTP gateway stream.
 #[derive(Debug, Clone)]
 pub struct LokiStreamTemplate {
@@ -57,13 +89,13 @@ impl LokiStreamTemplate {
     pub fn new(service_name: &str, static_labels: &HashMap<String, String>) -> Self {
         let mut buf = Vec::with_capacity(128);
         buf.extend_from_slice(b"{\"stream\":{\"service\":\"");
-        buf.extend_from_slice(service_name.as_bytes());
+        write_json_escaped(&mut buf, service_name.as_bytes());
         buf.extend_from_slice(b"\",\"protocol\":\"http\"");
         for (k, v) in static_labels {
             buf.extend_from_slice(b",\"");
-            buf.extend_from_slice(k.as_bytes());
+            write_json_escaped(&mut buf, k.as_bytes());
             buf.extend_from_slice(b"\":\"");
-            buf.extend_from_slice(v.as_bytes());
+            write_json_escaped(&mut buf, v.as_bytes());
             buf.push(b'"');
         }
         buf.extend_from_slice(b"},\"values\":[");
@@ -143,13 +175,22 @@ fn format_records_into_values(batches: &[TelemetryBatch], dst: &mut Vec<u8>) -> 
             }
             dst.extend_from_slice(b"[\"");
             fast_write_u64(dst, rec.ingress_time_nanos);
-            dst.extend_from_slice(b"\",\"request_id=");
+            dst.extend_from_slice(b"\",\"");
+            let level: &[u8] = if rec.http_status >= 500 {
+                b"level=error "
+            } else if rec.http_status >= 400 {
+                b"level=warn "
+            } else {
+                b"level=info "
+            };
+            dst.extend_from_slice(level);
+            dst.extend_from_slice(b"request_id=");
             fast_write_hex32(dst, rec.ingress_time_nanos, rec.request_id);
             dst.extend_from_slice(b" method=");
             dst.extend_from_slice(rec.method.as_str().as_bytes());
-            dst.extend_from_slice(b" url=");
-            write_json_escaped(dst, rec.url().as_bytes());
-            dst.extend_from_slice(b" route=");
+            dst.extend_from_slice(b" url=\\\"");
+            write_logfmt_in_json_escaped(dst, rec.url().as_bytes());
+            dst.extend_from_slice(b"\\\" route=");
             aurora_engine::catalog::with_route_bytes(rec.route_id, |bytes| {
                 dst.extend_from_slice(bytes);
             });
@@ -257,19 +298,82 @@ mod tests {
         assert!(json_str.contains("http_status=200 source=upstream"));
         assert!(json_str.contains("http_status=429 source=gateway"));
 
-        // Verify full 32-hex request_id: ingress_time_nanos + entropy
+        // Verify full 32-hex request_id with level prefix and quoted logfmt url
         assert!(
-            json_str
-                .contains("[\"1710000001123456789\",\"request_id=17bb23f0e8e19715aaaabbbbccccdddd")
+            json_str.contains(
+                "[\"1710000001123456789\",\"level=info request_id=17bb23f0e8e19715aaaabbbbccccdddd"
+            )
         );
         assert!(
-            json_str
-                .contains("[\"1710000002987654321\",\"request_id=17bb23f157fefcb11111222233334444")
+            json_str.contains(
+                "[\"1710000002987654321\",\"level=warn request_id=17bb23f157fefcb11111222233334444"
+            )
         );
+
+        let line0 = parsed["streams"][0]["values"][0][1].as_str().unwrap();
+        let line1 = parsed["streams"][0]["values"][1][1].as_str().unwrap();
+        assert!(line0.starts_with("level=info request_id="));
+        assert!(line0.contains(" url=\"-\" "));
+        assert!(line1.starts_with("level=warn request_id="));
+        assert!(line1.contains(" url=\"-\" "));
 
         // Verify RFC 5952 IPv6 compression
         assert!(json_str.contains("client=::1"));
         assert!(json_str.contains("client=192.168.1.10"));
+    }
+
+    #[test]
+    fn test_loki_json_logfmt_url_level_and_startup_label_escaping() {
+        let mut labels = HashMap::new();
+        labels.insert("env\"k\\1".to_string(), "prod\"v\\1\n".to_string());
+        let mut formatter = LokiJsonFormatter::new("svc\"name\\0", &labels);
+
+        let mut info_rec = TelemetryRecord::zeroed();
+        info_rec.request_id = 0x1;
+        info_rec.ingress_time_nanos = 1_710_000_001_000_000_000;
+        info_rec.http_status = 200;
+        info_rec.response_source = ResponseSource::Upstream;
+        info_rec.method = HttpMethod::Get;
+        info_rec.set_url("http://api.test/path?a=b&c=d");
+
+        let mut warn_rec = info_rec;
+        warn_rec.http_status = 404;
+        warn_rec.set_url("https://api.test/q=\"x\"\\y\n\r\t\x07");
+
+        let mut err_rec = info_rec;
+        err_rec.http_status = 502;
+        err_rec.response_source = ResponseSource::Gateway;
+        err_rec.set_url("https://api.test/err");
+
+        let batches = vec![TelemetryBatch::from_arc(std::sync::Arc::from(vec![
+            info_rec, warn_rec, err_rec,
+        ]))];
+        let mut out = Vec::new();
+        let count = formatter.format_batches(&batches, &mut out);
+        assert_eq!(count, 3);
+
+        let json_str = std::str::from_utf8(&out).expect("Valid UTF-8 JSON");
+        let parsed: serde_json::Value = serde_json::from_str(json_str).expect("Valid JSON");
+
+        // Startup-escaped stream labels
+        assert_eq!(parsed["streams"][0]["stream"]["service"], "svc\"name\\0");
+        assert_eq!(
+            parsed["streams"][0]["stream"]["env\"k\\1"],
+            "prod\"v\\1\n"
+        );
+
+        let l0 = parsed["streams"][0]["values"][0][1].as_str().unwrap();
+        let l1 = parsed["streams"][0]["values"][1][1].as_str().unwrap();
+        let l2 = parsed["streams"][0]["values"][2][1].as_str().unwrap();
+
+        assert!(l0.starts_with("level=info request_id="));
+        assert!(l0.contains(" url=\"http://api.test/path?a=b&c=d\" "));
+
+        assert!(l1.starts_with("level=warn request_id="));
+        assert!(l1.contains(" url=\"https://api.test/q=\\\"x\\\"\\\\y\\n\\r\\t\\u0007\" "));
+
+        assert!(l2.starts_with("level=error request_id="));
+        assert!(l2.contains(" url=\"https://api.test/err\" "));
     }
 
     #[test]

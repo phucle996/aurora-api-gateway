@@ -101,15 +101,15 @@ const PRE_GW_DURATION_NS: &[u8] = b"\x32\x00\x0a\x13gateway_duration_ns\x12\x00\
 const PRE_UP_DURATION_NS: &[u8] = b"\x32\x00\x0a\x14upstream_duration_ns\x12\x00\x18";
 const PRE_RESP_BODY_SIZE: &[u8] = b"\x32\x00\x0a\x17http.response.body.size\x12\x00\x18";
 const PRE_REQ_BODY_SIZE: &[u8] = b"\x32\x00\x0a\x16http.request.body.size\x12\x00\x18";
-const PRE_ROUTE_ID: &[u8] = b"\x32\x00\x0a\x0evelda.route_id\x12\x00\x18";
 
 // Pre-baked Protobuf StringValue attribute prefix for client.address:
 // Format: [0x32, kv_len_placeholder, 0x0A, 0x0E, "client.address", 0x12, any_val_len_placeholder, 0x0A, str_len_placeholder]
 const PRE_CLIENT_ADDR: &[u8] = b"\x32\x00\x0a\x0eclient.address\x12\x00\x0a\x00";
 
-/// Upper bound of one raw-stamped LogRecord (worst-case enum names, IPv6, 184B URL, 10-byte varints).
-/// Verified by `test_max_log_record_fits_reserve`; the 2-byte length backpatch also caps it at 16 KiB.
+/// Upper bound of one raw-stamped LogRecord excluding `http.route` value bytes (worst-case enum names, IPv6, 182B URL, 10-byte varints).
+/// Verified by `test_max_log_record_fits_reserve`; `http.route` length is reserved dynamically and capped to fit the 2-byte varint (< 16 KiB).
 const MAX_LOG_RECORD_BYTES: usize = 1024;
+const MAX_ROUTE_ATTR_BYTES: usize = 4096;
 
 #[inline(always)]
 unsafe fn write_varint_ptr(mut p: *mut u8, mut v: usize) -> *mut u8 {
@@ -220,7 +220,7 @@ impl OtlpProtoWireEnvelope {
             &mut resource_payload,
             0x0A,
             b"\x0a\x12telemetry.sdk.name",
-            b"velda-edge",
+            b"aurora-edge",
         );
         write_str_attribute(
             &mut resource_payload,
@@ -241,14 +241,16 @@ impl OtlpProtoWireEnvelope {
         resource_wire.extend_from_slice(OTLP_SCHEMA_URL);
 
         // ScopeLogs wire prefix:
-        // tag 1 (0x0A) -> Scope ("velda.access_log")
+        // tag 1 (0x0A) -> Scope ("aurora.access_log")
+        let scope_name = b"aurora.access_log";
+        let version = env!("CARGO_PKG_VERSION").as_bytes();
         let mut scope_payload = Vec::new();
         scope_payload.push(0x0A);
-        write_varint(&mut scope_payload, 16);
-        scope_payload.extend_from_slice(b"velda.access_log");
+        write_varint(&mut scope_payload, scope_name.len() as u64);
+        scope_payload.extend_from_slice(scope_name);
         scope_payload.push(0x12);
-        write_varint(&mut scope_payload, 5);
-        scope_payload.extend_from_slice(b"0.1.0");
+        write_varint(&mut scope_payload, version.len() as u64);
+        scope_payload.extend_from_slice(version);
 
         let mut scope_wire = Vec::new();
         scope_wire.push(0x0A);
@@ -268,103 +270,106 @@ impl OtlpProtoWireEnvelope {
     /// Serializes a single [`TelemetryRecord`] directly into `out` with pre-baked wire skeleton and SIMD stamping.
     #[inline(always)]
     pub fn encode_log_record_wire(&self, rec: &TelemetryRecord, out: &mut Vec<u8>) {
-        out.reserve(MAX_LOG_RECORD_BYTES);
-
         let ts_nano = rec.ingress_time_nanos;
         let req_hi = rec.ingress_time_nanos;
         let req_lo = rec.request_id;
 
-        unsafe {
-            let base_ptr = out.as_mut_ptr().add(out.len());
-            let mut p = base_ptr;
+        aurora_engine::catalog::with_route_bytes(rec.route_id, |route_bytes| {
+            let route_slice = &route_bytes[..route_bytes.len().min(MAX_ROUTE_ATTR_BYTES)];
+            out.reserve(MAX_LOG_RECORD_BYTES + route_slice.len());
 
-            // Repeated LogRecord header (tag 2 = 0x12) + 2 bytes for length varint placeholder
-            *p = 0x12;
-            let len_ptr = p.add(1);
-            p = p.add(3);
-            let start_rec = p;
+            unsafe {
+                let base_ptr = out.as_mut_ptr().add(out.len());
+                let mut p = base_ptr;
 
-            // 1. Dual-timestamp (18 bytes): time_unix_nano (tag 1, fixed64 = 0x09) & observed_time_unix_nano (tag 11, fixed64 = 0x59)
-            #[cfg(target_arch = "x86_64")]
-            {
-                use core::arch::x86_64::*;
-                *p = 0x09;
-                let ts_vec = _mm_set1_epi64x(ts_nano as i64);
-                _mm_storeu_si128(p.add(1) as *mut __m128i, ts_vec);
-                *p.add(9) = 0x59;
-                _mm_storeu_si64(p.add(10), ts_vec);
-                p = p.add(18);
+                // Repeated LogRecord header (tag 2 = 0x12) + 2 bytes for length varint placeholder
+                *p = 0x12;
+                let len_ptr = p.add(1);
+                p = p.add(3);
+                let start_rec = p;
+
+                // 1. Dual-timestamp (18 bytes): time_unix_nano (tag 1, fixed64 = 0x09) & observed_time_unix_nano (tag 11, fixed64 = 0x59)
+                #[cfg(target_arch = "x86_64")]
+                {
+                    use core::arch::x86_64::*;
+                    *p = 0x09;
+                    let ts_vec = _mm_set1_epi64x(ts_nano as i64);
+                    _mm_storeu_si128(p.add(1) as *mut __m128i, ts_vec);
+                    *p.add(9) = 0x59;
+                    _mm_storeu_si64(p.add(10), ts_vec);
+                    p = p.add(18);
+                }
+                #[cfg(not(target_arch = "x86_64"))]
+                {
+                    *p = 0x09;
+                    core::ptr::copy_nonoverlapping(ts_nano.to_le_bytes().as_ptr(), p.add(1), 8);
+                    *p.add(9) = 0x59;
+                    core::ptr::copy_nonoverlapping(ts_nano.to_le_bytes().as_ptr(), p.add(10), 8);
+                    p = p.add(18);
+                }
+
+                // 2. Pre-baked wire skeleton: Severity + Body + Request ID attribute prefix
+                let skeleton = if rec.http_status >= 500 {
+                    SKELETON_ERROR
+                } else if rec.http_status >= 400 {
+                    SKELETON_WARN
+                } else {
+                    SKELETON_INFO
+                };
+                core::ptr::copy_nonoverlapping(skeleton.as_ptr(), p, skeleton.len());
+                p = p.add(skeleton.len());
+
+                // 3. Stamping request_id: exactly 32 lowercase hex characters via SSSE3 PSHUFB SIMD
+                let hex_bytes = aurora_engine::request_id::format_hex32_bytes(req_hi, req_lo);
+                core::ptr::copy_nonoverlapping(hex_bytes.as_ptr(), p, 32);
+                p = p.add(32);
+
+                // 4. Attribute 1: http.request.method
+                p = stamp_str_attribute(p, b"\x0a\x13http.request.method", rec.method.as_bytes());
+
+                // 5. Attribute 2: url
+                p = stamp_str_attribute(p, b"\x0a\x03url", rec.url().as_bytes());
+
+                // 6. Attribute 3: http.response.status_code
+                p = stamp_int_attribute(p, PRE_HTTP_STATUS, rec.http_status as u64);
+
+                // 7. Attribute 4: source
+                p = stamp_str_attribute(
+                    p,
+                    b"\x0a\x06source",
+                    rec.response_source.as_str().as_bytes(),
+                );
+
+                // 8. Attribute 5: duration_ns
+                p = stamp_int_attribute(p, PRE_DURATION_NS, rec.duration_ns);
+
+                // 9. Attribute 6: gateway_duration_ns
+                p = stamp_int_attribute(p, PRE_GW_DURATION_NS, rec.gateway_duration_ns);
+
+                // 10. Attribute 7: upstream_duration_ns
+                p = stamp_int_attribute(p, PRE_UP_DURATION_NS, rec.upstream_duration_ns);
+
+                // 11. Attribute 8: http.response.body.size
+                p = stamp_int_attribute(p, PRE_RESP_BODY_SIZE, rec.bytes_tx as u64);
+
+                // 12. Attribute 9: http.request.body.size
+                p = stamp_int_attribute(p, PRE_REQ_BODY_SIZE, rec.bytes_rx as u64);
+
+                // 13. Attribute 10: http.route
+                p = stamp_str_attribute(p, b"\x0a\x0ahttp.route", route_slice);
+
+                // 14. Attribute 11: client.address
+                p = stamp_ip_attribute(p, rec.peer_ip);
+
+                // 15. Backpatch length of LogRecord:
+                let rec_len = p as usize - start_rec as usize;
+                *len_ptr = (rec_len as u8 & 0x7F) | 0x80;
+                *len_ptr.add(1) = (rec_len >> 7) as u8;
+
+                let written = p as usize - base_ptr as usize;
+                out.set_len(out.len() + written);
             }
-            #[cfg(not(target_arch = "x86_64"))]
-            {
-                *p = 0x09;
-                core::ptr::copy_nonoverlapping(ts_nano.to_le_bytes().as_ptr(), p.add(1), 8);
-                *p.add(9) = 0x59;
-                core::ptr::copy_nonoverlapping(ts_nano.to_le_bytes().as_ptr(), p.add(10), 8);
-                p = p.add(18);
-            }
-
-            // 2. Pre-baked wire skeleton: Severity + Body + Request ID attribute prefix
-            let skeleton = if rec.http_status >= 500 {
-                SKELETON_ERROR
-            } else if rec.http_status >= 400 {
-                SKELETON_WARN
-            } else {
-                SKELETON_INFO
-            };
-            core::ptr::copy_nonoverlapping(skeleton.as_ptr(), p, skeleton.len());
-            p = p.add(skeleton.len());
-
-            // 3. Stamping request_id: exactly 32 lowercase hex characters via SSSE3 PSHUFB SIMD
-            let hex_bytes = aurora_engine::request_id::format_hex32_bytes(req_hi, req_lo);
-            core::ptr::copy_nonoverlapping(hex_bytes.as_ptr(), p, 32);
-            p = p.add(32);
-
-            // 4. Attribute 1: http.request.method
-            p = stamp_str_attribute(p, b"\x0a\x13http.request.method", rec.method.as_bytes());
-
-            // 5. Attribute 2: url
-            p = stamp_str_attribute(p, b"\x0a\x03url", rec.url().as_bytes());
-
-            // 6. Attribute 3: http.response.status_code
-            p = stamp_int_attribute(p, PRE_HTTP_STATUS, rec.http_status as u64);
-
-            // 7. Attribute 4: source
-            p = stamp_str_attribute(
-                p,
-                b"\x0a\x06source",
-                rec.response_source.as_str().as_bytes(),
-            );
-
-            // 8. Attribute 5: duration_ns
-            p = stamp_int_attribute(p, PRE_DURATION_NS, rec.duration_ns);
-
-            // 9. Attribute 6: gateway_duration_ns
-            p = stamp_int_attribute(p, PRE_GW_DURATION_NS, rec.gateway_duration_ns);
-
-            // 10. Attribute 7: upstream_duration_ns
-            p = stamp_int_attribute(p, PRE_UP_DURATION_NS, rec.upstream_duration_ns);
-
-            // 11. Attribute 8: http.response.body.size
-            p = stamp_int_attribute(p, PRE_RESP_BODY_SIZE, rec.bytes_tx as u64);
-
-            // 12. Attribute 9: http.request.body.size
-            p = stamp_int_attribute(p, PRE_REQ_BODY_SIZE, rec.bytes_rx as u64);
-
-            // 13. Attribute 10: velda.route_id
-            p = stamp_int_attribute(p, PRE_ROUTE_ID, rec.route_id as u64);
-
-            // 14. Attribute 11: client.address
-            p = stamp_ip_attribute(p, rec.peer_ip);
-
-            // 15. Backpatch length of LogRecord:
-            let rec_len = p as usize - start_rec as usize;
-            *len_ptr = (rec_len as u8 & 0x7F) | 0x80;
-            *len_ptr.add(1) = (rec_len >> 7) as u8;
-
-            let written = p as usize - base_ptr as usize;
-            out.set_len(out.len() + written);
-        }
+        });
     }
 
     /// Serializes a batch of [`TelemetryRecord`] directly into compliant Protobuf wire bytes (`out`).
@@ -433,6 +438,13 @@ mod tests {
 
     #[test]
     fn test_otlp_proto_wire_template() {
+        let _lock = crate::background::log_exporter::providers::otlp::TEST_ROUTE_CATALOG_MUTEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let route_cat =
+            aurora_engine::catalog::RouteCatalog::build(["health-check", "orders-api"]);
+        aurora_engine::catalog::set_global_route_catalog(route_cat);
+
         let envelope = OtlpProtoWireEnvelope::new("edge-prod");
         let mut rec = TelemetryRecord::zeroed();
         rec.request_id = 0x4bf9_2f35_77b3_4da6;
@@ -456,6 +468,7 @@ mod tests {
         assert_eq!(count, 1);
         assert!(!out.is_empty());
         assert_eq!(out[0], 0x0A);
+        assert!(!out.windows(5).any(|w| w == b"velda"));
 
         // Decode wire bytes back through official Prost model to verify 100% standard compliance
         let decoded =
@@ -468,6 +481,9 @@ mod tests {
         );
         assert_eq!(res_logs.scope_logs.len(), 1);
         let scope_logs = &res_logs.scope_logs[0];
+        let scope = scope_logs.scope.as_ref().unwrap();
+        assert_eq!(scope.name, "aurora.access_log");
+        assert_eq!(scope.version, env!("CARGO_PKG_VERSION"));
         assert_eq!(scope_logs.log_records.len(), 1);
         let log_rec = &scope_logs.log_records[0];
 
@@ -490,6 +506,14 @@ mod tests {
         assert_eq!(log_rec.attributes[2].key, "url");
         assert_eq!(log_rec.attributes[3].key, "http.response.status_code");
         assert_eq!(log_rec.attributes[4].key, "source");
+        assert_eq!(log_rec.attributes[10].key, "http.route");
+        assert_eq!(
+            log_rec.attributes[10]
+                .value
+                .as_ref()
+                .and_then(|v| v.value.as_ref()),
+            Some(&any_value::Value::StringValue("orders-api".to_string()))
+        );
         if let Some(any_value::Value::StringValue(s)) = log_rec.attributes[0]
             .value
             .as_ref()
@@ -517,7 +541,18 @@ mod tests {
             )
         );
         assert_eq!(off_res.attributes[1].key, "telemetry.sdk.name");
+        assert_eq!(
+            off_res.attributes[1].value.as_ref().unwrap().value,
+            Some(
+                opentelemetry_proto::tonic::common::v1::any_value::Value::StringValue(
+                    "aurora-edge".into()
+                )
+            )
+        );
         assert_eq!(off_res.attributes[2].key, "telemetry.sdk.language");
+        let off_scope = official.resource_logs[0].scope_logs[0].scope.as_ref().unwrap();
+        assert_eq!(off_scope.name, "aurora.access_log");
+        assert_eq!(off_scope.version, env!("CARGO_PKG_VERSION"));
 
         let off_rec = &official.resource_logs[0].scope_logs[0].log_records[0];
         assert_eq!(off_rec.time_unix_nano, 1_710_000_000 * 1_000_000_000);
@@ -528,10 +563,26 @@ mod tests {
         assert_eq!(off_rec.severity_number, 9);
         assert_eq!(off_rec.severity_text, "INFO");
         assert_eq!(off_rec.attributes.len(), 12);
+        assert_eq!(off_rec.attributes[10].key, "http.route");
+        assert_eq!(
+            off_rec.attributes[10].value.as_ref().unwrap().value,
+            Some(
+                opentelemetry_proto::tonic::common::v1::any_value::Value::StringValue(
+                    "orders-api".into()
+                )
+            )
+        );
     }
 
     #[test]
     fn test_max_log_record_fits_reserve() {
+        let _lock = crate::background::log_exporter::providers::otlp::TEST_ROUTE_CATALOG_MUTEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let route_cat =
+            aurora_engine::catalog::RouteCatalog::build(["health-check", "orders-api"]);
+        aurora_engine::catalog::set_global_route_catalog(route_cat);
+
         let envelope = OtlpProtoWireEnvelope::new("edge-prod");
         let mut rec = TelemetryRecord::zeroed();
         rec.request_id = u64::MAX;
@@ -559,7 +610,53 @@ mod tests {
     }
 
     #[test]
+    fn test_long_route_name_reserves_safely_and_decodes() {
+        let _lock = crate::background::log_exporter::providers::otlp::TEST_ROUTE_CATALOG_MUTEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let long_route = "r".repeat(2048);
+        let route_cat = aurora_engine::catalog::RouteCatalog::build([long_route.as_str()]);
+        aurora_engine::catalog::set_global_route_catalog(route_cat);
+
+        let envelope = OtlpProtoWireEnvelope::new("edge-prod");
+        let mut rec = TelemetryRecord::zeroed();
+        rec.request_id = 7;
+        rec.ingress_time_nanos = 1_710_000_000_000_000_000;
+        rec.route_id = 0;
+        rec.http_status = 200;
+        rec.response_source = ResponseSource::Upstream;
+        rec.method = HttpMethod::Get;
+
+        let batches = vec![TelemetryBatch::from_arc(Arc::from(vec![rec]))];
+        let mut records_buf = Vec::new();
+        let mut out = Vec::new();
+        let count = envelope.format_records_wire(&batches, &mut records_buf, &mut out);
+        assert_eq!(count, 1);
+
+        let official = <opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest as prost_otlp::Message>::decode(&out[..])
+            .expect("long http.route must decode cleanly");
+        let off_rec = &official.resource_logs[0].scope_logs[0].log_records[0];
+        assert_eq!(off_rec.attributes[10].key, "http.route");
+        assert_eq!(
+            off_rec.attributes[10].value.as_ref().unwrap().value,
+            Some(
+                opentelemetry_proto::tonic::common::v1::any_value::Value::StringValue(long_route)
+            )
+        );
+    }
+
+    #[test]
     fn test_otlp_proto_severity() {
+        let _lock = crate::background::log_exporter::providers::otlp::TEST_ROUTE_CATALOG_MUTEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let route_cat = aurora_engine::catalog::RouteCatalog::build([
+            "health-check",
+            "orders-api",
+            "checkout-api",
+        ]);
+        aurora_engine::catalog::set_global_route_catalog(route_cat);
+
         let envelope = OtlpProtoWireEnvelope::new("edge-prod");
         let mut warn_rec = TelemetryRecord::zeroed();
         warn_rec.request_id = 1;
@@ -592,7 +689,23 @@ mod tests {
         let recs = &official.resource_logs[0].scope_logs[0].log_records;
         assert_eq!(recs[0].severity_number, 13);
         assert_eq!(recs[0].severity_text, "WARN");
+        assert_eq!(
+            recs[0].attributes[10].value.as_ref().unwrap().value,
+            Some(
+                opentelemetry_proto::tonic::common::v1::any_value::Value::StringValue(
+                    "orders-api".into()
+                )
+            )
+        );
         assert_eq!(recs[1].severity_number, 17);
         assert_eq!(recs[1].severity_text, "ERROR");
+        assert_eq!(
+            recs[1].attributes[10].value.as_ref().unwrap().value,
+            Some(
+                opentelemetry_proto::tonic::common::v1::any_value::Value::StringValue(
+                    "checkout-api".into()
+                )
+            )
+        );
     }
 }

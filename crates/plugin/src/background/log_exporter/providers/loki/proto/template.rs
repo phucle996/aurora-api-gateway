@@ -5,7 +5,7 @@
 //!     '-- http_labels: {service="aurora-gateway",protocol="http",...}
 //!
 //!   [Runtime: LokiProtoFormatter::format_batches(batches, out)]
-//!     '-- TelemetryRecord (256B) -> line_buf -> EntryAdapter -> single HTTP StreamAdapter
+//!     '-- TelemetryRecord (256B) -> line_buf ("level=... request_id=... url=\"...\" ...") -> EntryAdapter -> single HTTP StreamAdapter
 //! ```
 
 use std::collections::HashMap;
@@ -15,6 +15,36 @@ use aurora_observability::{TelemetryBatch, TelemetryRecord};
 use aurora_engine::lut::decimal::fast_write_u64;
 use aurora_engine::lut::ip::fast_write_ip;
 use aurora_engine::request_id::fast_write_hex32;
+
+#[inline]
+fn write_logfmt_escaped(out: &mut Vec<u8>, s: &[u8]) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut start = 0;
+    for (i, &b) in s.iter().enumerate() {
+        let rep: Option<&[u8]> = match b {
+            b'"' => Some(b"\\\""),
+            b'\\' => Some(b"\\\\"),
+            b'\n' => Some(b"\\n"),
+            b'\r' => Some(b"\\r"),
+            b'\t' => Some(b"\\t"),
+            0x00..=0x1F => {
+                out.extend_from_slice(&s[start..i]);
+                out.extend_from_slice(b"\\u00");
+                out.push(HEX[(b >> 4) as usize]);
+                out.push(HEX[(b & 0x0f) as usize]);
+                start = i + 1;
+                None
+            }
+            _ => None,
+        };
+        if let Some(esc) = rep {
+            out.extend_from_slice(&s[start..i]);
+            out.extend_from_slice(esc);
+            start = i + 1;
+        }
+    }
+    out.extend_from_slice(&s[start..]);
+}
 
 /// Fast inline varint encoding for u64.
 #[inline(always)]
@@ -128,13 +158,21 @@ impl LokiProtoFormatter {
                 let nanos = (rec.ingress_time_nanos % 1_000_000_000) as i32;
 
                 self.line_buf.clear();
+                let level: &[u8] = if rec.http_status >= 500 {
+                    b"level=error "
+                } else if rec.http_status >= 400 {
+                    b"level=warn "
+                } else {
+                    b"level=info "
+                };
+                self.line_buf.extend_from_slice(level);
                 self.line_buf.extend_from_slice(b"request_id=");
                 fast_write_hex32(&mut self.line_buf, rec.ingress_time_nanos, rec.request_id);
                 self.line_buf.extend_from_slice(b" method=");
                 self.line_buf.extend_from_slice(rec.method.as_str().as_bytes());
-                self.line_buf.extend_from_slice(b" url=");
-                self.line_buf.extend_from_slice(rec.url().as_bytes());
-                self.line_buf.extend_from_slice(b" route=");
+                self.line_buf.extend_from_slice(b" url=\"");
+                write_logfmt_escaped(&mut self.line_buf, rec.url().as_bytes());
+                self.line_buf.extend_from_slice(b"\" route=");
                 aurora_engine::catalog::with_route_bytes(rec.route_id, |bytes| {
                     self.line_buf.extend_from_slice(bytes);
                 });
@@ -304,8 +342,9 @@ mod tests {
         assert_eq!(e0.timestamp.as_ref().unwrap().nanos, 123_456_789);
         assert!(
             e0.line
-                .contains("request_id=17bb23f0e8e19715aaaabbbbccccdddd")
+                .starts_with("level=info request_id=17bb23f0e8e19715aaaabbbbccccdddd")
         );
+        assert!(e0.line.contains(" url=\"-\" "));
         assert!(e0.line.contains("client=192.168.1.10"));
         assert!(e0.line.contains("http_status=200 source=upstream"));
 
@@ -314,9 +353,73 @@ mod tests {
         assert_eq!(e1.timestamp.as_ref().unwrap().nanos, 987_654_321);
         assert!(
             e1.line
-                .contains("request_id=17bb23f157fefcb11111222233334444")
+                .starts_with("level=warn request_id=17bb23f157fefcb11111222233334444")
         );
+        assert!(e1.line.contains(" url=\"-\" "));
         assert!(e1.line.contains("client=::1"));
         assert!(e1.line.contains("http_status=429 source=gateway"));
+    }
+
+    #[test]
+    fn test_loki_proto_matches_json_log_lines_byte_for_byte() {
+        use crate::background::log_exporter::providers::loki::json::LokiJsonFormatter;
+
+        let labels = HashMap::new();
+        let mut proto_fmt = LokiProtoFormatter::new("svc", &labels);
+        let mut json_fmt = LokiJsonFormatter::new("svc", &labels);
+
+        let mut r_info = TelemetryRecord::zeroed();
+        r_info.request_id = 0x10;
+        r_info.ingress_time_nanos = 1_710_000_001_000_000_000;
+        r_info.http_status = 200;
+        r_info.response_source = ResponseSource::Upstream;
+        r_info.method = HttpMethod::Get;
+        r_info.set_url("http://api.test/path?a=b&c=d");
+
+        let mut r_warn = r_info;
+        r_warn.http_status = 400;
+        r_warn.set_url("https://api.test/q=\"x\"\\y\n\r\t\x07");
+
+        let mut r_err = r_info;
+        r_err.http_status = 500;
+        r_err.response_source = ResponseSource::Gateway;
+        r_err.set_url("https://api.test/500");
+
+        let batches = vec![TelemetryBatch::from_arc(Arc::from(vec![
+            r_info, r_warn, r_err,
+        ]))];
+
+        let mut proto_out = Vec::new();
+        let mut json_out = Vec::new();
+        assert_eq!(proto_fmt.format_batches(&batches, &mut proto_out), 3);
+        assert_eq!(json_fmt.format_batches(&batches, &mut json_out), 3);
+
+        let decoded = PushRequest::decode(&proto_out[..]).expect("Valid PushRequest");
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&json_out).expect("Valid JSON PushRequest");
+        let json_values = parsed["streams"][0]["values"].as_array().unwrap();
+
+        assert_eq!(decoded.streams[0].entries.len(), 3);
+        assert_eq!(json_values.len(), 3);
+
+        assert!(decoded.streams[0].entries[0].line.starts_with("level=info "));
+        assert!(decoded.streams[0].entries[0].line.contains(" url=\"http://api.test/path?a=b&c=d\" "));
+        assert!(decoded.streams[0].entries[1].line.starts_with("level=warn "));
+        assert!(
+            decoded.streams[0].entries[1]
+                .line
+                .contains(" url=\"https://api.test/q=\\\"x\\\"\\\\y\\n\\r\\t\\u0007\" ")
+        );
+        assert!(decoded.streams[0].entries[2].line.starts_with("level=error "));
+        assert!(decoded.streams[0].entries[2].line.contains(" url=\"https://api.test/500\" "));
+
+        for (i, entry) in decoded.streams[0].entries.iter().enumerate() {
+            let json_line = json_values[i][1].as_str().unwrap();
+            assert_eq!(
+                entry.line.as_bytes(),
+                json_line.as_bytes(),
+                "entry {i} mismatch between protobuf and json decoded logfmt line"
+            );
+        }
     }
 }

@@ -33,7 +33,7 @@ use aurora_etp::{EtpError, EtpInstance};
 use aurora_etp::clickhouse::ClickHouseEtpConfig;
 
 use super::format::ClickHouseFormat;
-use crate::background::log_exporter::config::VELDA_ACCESS_LOGS_TABLE;
+use crate::background::log_exporter::config::AURORA_ACCESS_LOGS_TABLE;
 
 fn format_auth_headers(etp_cfg: &ClickHouseEtpConfig) -> String {
     let mut auth = String::new();
@@ -62,7 +62,7 @@ pub fn bake_insert_prefix(
          Host: {}\r\nContent-Type: {}\r\nConnection: keep-alive\r\n{}Content-Length: ",
         etp_cfg.base_path,
         database,
-        VELDA_ACCESS_LOGS_TABLE,
+        AURORA_ACCESS_LOGS_TABLE,
         format.as_clickhouse_format_str(),
         etp_cfg.host_header,
         format.content_type(),
@@ -75,20 +75,22 @@ pub fn bake_insert_prefix(
 pub fn bake_ddl_request(etp_cfg: &ClickHouseEtpConfig, database: &str) -> Vec<u8> {
     let auth = format_auth_headers(etp_cfg);
     let ddl_body = format!(
-        "CREATE TABLE IF NOT EXISTS {database}.{VELDA_ACCESS_LOGS_TABLE} (\
+        "CREATE TABLE IF NOT EXISTS {database}.{AURORA_ACCESS_LOGS_TABLE} (\
             timestamp DateTime64(9) CODEC(DoubleDelta, ZSTD(1)),\
-            request_id UInt64 CODEC(DoubleDelta, ZSTD(1)),\
+            request_id FixedString(32) CODEC(ZSTD(1)),\
             duration_ns UInt64 CODEC(T64, ZSTD(1)),\
             gateway_duration_ns UInt64 CODEC(T64, ZSTD(1)),\
             upstream_duration_ns UInt64 CODEC(T64, ZSTD(1)),\
             peer_ip String CODEC(ZSTD(1)),\
-            route_id UInt16 CODEC(T64, ZSTD(1)),\
+            route LowCardinality(String) CODEC(ZSTD(1)),\
             http_status UInt16 CODEC(T64, ZSTD(1)),\
             source LowCardinality(String) CODEC(ZSTD(1)),\
-            method LowCardinality(String) CODEC(ZSTD(1)),url String CODEC(ZSTD(3)),\
-            bytes_rx UInt32 CODEC(T64, ZSTD(1)),bytes_tx UInt32 CODEC(T64, ZSTD(1))\
+            method LowCardinality(String) CODEC(ZSTD(1)),\
+            url String CODEC(ZSTD(3)),\
+            bytes_rx UInt32 CODEC(T64, ZSTD(1)),\
+            bytes_tx UInt32 CODEC(T64, ZSTD(1))\
         ) ENGINE = MergeTree() PARTITION BY toYYYYMM(timestamp) \
-        ORDER BY (route_id, http_status, timestamp) SETTINGS index_granularity = 8192"
+        ORDER BY (route, http_status, timestamp) SETTINGS index_granularity = 8192"
     );
     let mut ddl_request = format!(
         "POST {}/ HTTP/1.1\r\nHost: {}\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: keep-alive\r\n{}Content-Length: ",
@@ -217,6 +219,10 @@ pub async fn send_clickhouse_request(
                     }
                 };
 
+                let mut close_after = connection_close;
+                let mut err_snippet = [0u8; 512];
+                let mut err_len = 0usize;
+
                 if chunked {
                     let mut pos = hdr_len;
                     loop {
@@ -301,9 +307,20 @@ pub async fn send_clickhouse_request(
                             break;
                         }
 
-                        let need = chunk_size + 2;
+                        let need = chunk_size.checked_add(2).ok_or_else(|| {
+                            Error::new(ErrorKind::InvalidData, "Chunk size overflow")
+                        })?;
                         let avail = resp_buf.len().saturating_sub(pos);
                         if avail >= need {
+                            if status >= 400
+                                && err_len < err_snippet.len()
+                                && let Some(chunk_body) = resp_buf.get(pos..pos + chunk_size)
+                            {
+                                let take = chunk_body.len().min(err_snippet.len() - err_len);
+                                err_snippet[err_len..err_len + take]
+                                    .copy_from_slice(&chunk_body[..take]);
+                                err_len += take;
+                            }
                             pos += need;
                             if pos >= resp_buf.len() {
                                 resp_buf.clear();
@@ -321,6 +338,18 @@ pub async fn send_clickhouse_request(
                                 pos = 0;
                             }
                         } else {
+                            let body_in_buf = avail.min(chunk_size);
+                            if status >= 400
+                                && err_len < err_snippet.len()
+                                && body_in_buf > 0
+                                && let Some(chunk_body) = resp_buf.get(pos..pos + body_in_buf)
+                            {
+                                let take = chunk_body.len().min(err_snippet.len() - err_len);
+                                err_snippet[err_len..err_len + take]
+                                    .copy_from_slice(&chunk_body[..take]);
+                                err_len += take;
+                            }
+                            let mut body_rem = chunk_size.saturating_sub(avail);
                             let mut remaining = need - avail;
                             resp_buf.clear();
                             pos = 0;
@@ -329,27 +358,68 @@ pub async fn send_clickhouse_request(
                                 let to_read = remaining.min(sink.len());
                                 if let Some(buf) = sink.get_mut(..to_read) {
                                     lease.read_exact(buf).await?;
+                                    if status >= 400
+                                        && err_len < err_snippet.len()
+                                        && body_rem > 0
+                                    {
+                                        let take = to_read
+                                            .min(body_rem)
+                                            .min(err_snippet.len() - err_len);
+                                        err_snippet[err_len..err_len + take]
+                                            .copy_from_slice(&buf[..take]);
+                                        err_len += take;
+                                    }
                                 }
+                                body_rem = body_rem.saturating_sub(to_read);
                                 remaining -= to_read;
                             }
                         }
                     }
-                } else if let Some(len) = content_length
-                    && len > 0
-                {
-                    let already = resp_buf.len().saturating_sub(hdr_len);
-                    let mut remaining = len.saturating_sub(already);
-                    let mut sink = [0u8; 8192];
-                    while remaining > 0 {
-                        let to_read = remaining.min(sink.len());
-                        if let Some(buf) = sink.get_mut(..to_read) {
-                            lease.read_exact(buf).await?;
+                } else if let Some(len) = content_length {
+                    if len > 0 {
+                        let already = resp_buf.len().saturating_sub(hdr_len);
+                        if status >= 400
+                            && err_len < err_snippet.len()
+                            && already > 0
+                            && let Some(body) = resp_buf.get(hdr_len..hdr_len + already.min(len))
+                        {
+                            let take = body.len().min(err_snippet.len() - err_len);
+                            err_snippet[err_len..err_len + take].copy_from_slice(&body[..take]);
+                            err_len += take;
                         }
-                        remaining -= to_read;
+                        let mut remaining = len.saturating_sub(already);
+                        let mut sink = [0u8; 8192];
+                        while remaining > 0 {
+                            let to_read = remaining.min(sink.len());
+                            if let Some(buf) = sink.get_mut(..to_read) {
+                                lease.read_exact(buf).await?;
+                                if status >= 400 && err_len < err_snippet.len() {
+                                    let take = to_read.min(err_snippet.len() - err_len);
+                                    err_snippet[err_len..err_len + take]
+                                        .copy_from_slice(&buf[..take]);
+                                    err_len += take;
+                                }
+                            }
+                            remaining -= to_read;
+                        }
+                    }
+                } else if status != 204 {
+                    close_after = true;
+                    if status >= 400
+                        && let Some(body) = resp_buf.get(hdr_len..)
+                    {
+                        let take = body.len().min(err_snippet.len());
+                        err_snippet[..take].copy_from_slice(&body[..take]);
+                        err_len = take;
                     }
                 }
 
-                Ok((status, connection_close))
+                resp_buf.clear();
+                if status >= 400 {
+                    resp_buf.extend_from_slice(&err_snippet[..err_len]);
+                }
+
+                Ok((status, close_after))
             })
             .await;
 
@@ -387,4 +457,49 @@ pub async fn send_clickhouse_request(
     }
 
     outcome
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aurora_etp::config::EtpPoolSettings;
+
+    fn sample_cfg() -> ClickHouseEtpConfig {
+        ClickHouseEtpConfig {
+            id: "ch-test".to_string(),
+            host: "127.0.0.1".to_string(),
+            port: 8123,
+            host_header: "127.0.0.1:8123".to_string(),
+            base_path: String::new(),
+            database: "default".to_string(),
+            user: None,
+            password: None,
+            pool: EtpPoolSettings::default(),
+            tls: None,
+            seed_ip: None,
+        }
+    }
+
+    #[test]
+    fn test_bake_ddl_and_insert_prefix_schema() {
+        let cfg = sample_cfg();
+        let ddl = String::from_utf8(bake_ddl_request(&cfg, "aurora_analytics")).unwrap();
+        assert!(ddl.contains("CREATE TABLE IF NOT EXISTS aurora_analytics.aurora_access_logs ("));
+        assert!(ddl.contains("timestamp DateTime64(9) CODEC(DoubleDelta, ZSTD(1))"));
+        assert!(ddl.contains("request_id FixedString(32) CODEC(ZSTD(1))"));
+        assert!(ddl.contains("route LowCardinality(String) CODEC(ZSTD(1))"));
+        assert!(ddl.contains("ORDER BY (route, http_status, timestamp)"));
+        assert!(!ddl.contains("velda"));
+        assert!(!ddl.contains("route_id"));
+
+        let prefix = String::from_utf8(bake_insert_prefix(
+            &cfg,
+            "aurora_analytics",
+            ClickHouseFormat::RowBinary,
+        ))
+        .unwrap();
+        assert!(prefix.contains(
+            "POST /?query=INSERT%20INTO%20aurora_analytics.aurora_access_logs%20FORMAT%20RowBinary HTTP/1.1"
+        ));
+    }
 }

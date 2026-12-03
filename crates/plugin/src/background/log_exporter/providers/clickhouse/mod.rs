@@ -9,7 +9,7 @@ use std::time::Duration;
 use aurora_etp::EtpInstance;
 use aurora_observability::TelemetryBatch;
 
-use crate::background::log_exporter::config::{ClickHouseTargetConfig, VELDA_ACCESS_LOGS_TABLE};
+use crate::background::log_exporter::config::{AURORA_ACCESS_LOGS_TABLE, ClickHouseTargetConfig};
 use crate::error::PluginError;
 
 use self::format::{ClickHouseFormat, format_json_each_row, format_row_binary};
@@ -35,14 +35,18 @@ impl ClickHouseLogProvider {
         } else {
             cfg.database.trim().to_string()
         };
-        if database.is_empty() {
-            return Err(PluginError::Config(
-                "ClickHouse target database resolved to empty string".into(),
-            ));
+        if database.is_empty()
+            || !database
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            return Err(PluginError::Config(format!(
+                "ClickHouse target database '{database}' must be non-empty ASCII alphanumeric or '_'"
+            )));
         }
 
-        let prebaked_insert_prefix = wire::bake_insert_prefix(&etp_cfg, &database, cfg.format);
-        let ddl_request = wire::bake_ddl_request(&etp_cfg, &database);
+        let prebaked_insert_prefix = wire::bake_insert_prefix(etp_cfg, &database, cfg.format);
+        let ddl_request = wire::bake_ddl_request(etp_cfg, &database);
         let head_cap = prebaked_insert_prefix.len() + 32;
 
         Ok(Self {
@@ -75,15 +79,18 @@ impl ClickHouseLogProvider {
             Ok(status) if (200..300).contains(&status) => {
                 tracing::info!(
                     database = %self.database,
-                    table = %VELDA_ACCESS_LOGS_TABLE,
+                    table = %AURORA_ACCESS_LOGS_TABLE,
                     "Verified ClickHouse access logs table exists"
                 );
             }
             Ok(status) => {
+                let err_snippet = String::from_utf8_lossy(&self.resp_buf);
+                let err_snippet = err_snippet.trim();
                 tracing::warn!(
                     etp_id = %self.etp.id,
                     status,
                     database = %self.database,
+                    error_body = %err_snippet,
                     "Could not ensure ClickHouse table on startup"
                 );
             }
@@ -126,9 +133,17 @@ impl ClickHouseLogProvider {
         if (200..300).contains(&status) {
             Ok(encoded_recs)
         } else {
-            Err(PluginError::Http(format!(
-                "ClickHouse returned HTTP {status} for {encoded_recs} records"
-            )))
+            let err_snippet = String::from_utf8_lossy(&self.resp_buf);
+            let err_snippet = err_snippet.trim();
+            if err_snippet.is_empty() {
+                Err(PluginError::Http(format!(
+                    "ClickHouse returned HTTP {status} for {encoded_recs} records"
+                )))
+            } else {
+                Err(PluginError::Http(format!(
+                    "ClickHouse returned HTTP {status} for {encoded_recs} records: {err_snippet}"
+                )))
+            }
         }
     }
 }

@@ -265,7 +265,7 @@ mod tests {
                 {
                     "mode": "etp",
                     "etp_id": "clickhouse-logs",
-                    "database": "velda_analytics",
+                    "database": "aurora_analytics",
                     "format": "row_binary",
                     "flush_interval_ms": 1000,
                     "max_batch_size": 8000,
@@ -274,7 +274,7 @@ mod tests {
                 {
                     "mode": "etp",
                     "etp_id": "loki-logs",
-                    "service_name": "velda-edge",
+                    "service_name": "aurora-edge",
                     "labels": { "env": "prod" }
                 }
             ]

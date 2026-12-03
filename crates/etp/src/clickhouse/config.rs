@@ -75,6 +75,16 @@ impl ClickHouseEtpConfig {
             .filter(|s| !s.is_empty())
             .unwrap_or("default")
             .to_string();
+        if database.is_empty()
+            || !database
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            return Err(EtpError::Config(format!(
+                "ClickHouse ETP '{}' database '{database}' must be non-empty ASCII alphanumeric or '_'",
+                entry.id
+            )));
+        }
 
         let user = obj
             .get("user")
@@ -150,76 +160,6 @@ fn local_parse_host_only(raw: &str, id: &str) -> Result<String, EtpError> {
     Ok(trimmed.to_string())
 }
 
-fn parse_nonzero_port(port_str: &str, id: &str, raw: &str) -> Result<u16, EtpError> {
-    let port: u16 = port_str.parse().map_err(|_| {
-        EtpError::Config(format!(
-            "ETP '{id}' target '{raw}' has invalid port '{port_str}'"
-        ))
-    })?;
-    if port == 0 {
-        return Err(EtpError::Config(format!(
-            "ETP '{id}' target '{raw}' port must be greater than 0"
-        )));
-    }
-    Ok(port)
-}
-
-#[allow(dead_code)]
-fn parse_host_port_target(
-    raw: &str,
-    _kind: EtpKind,
-    is_tls: bool,
-    id: &str,
-) -> Result<(String, u16), EtpError> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err(EtpError::Config(format!("ETP '{id}' node target cannot be empty")));
-    }
-    if trimmed.contains("://")
-        || trimmed.contains('/')
-        || trimmed.contains('?')
-        || trimmed.contains('#')
-        || trimmed.contains('@')
-        || trimmed.chars().any(char::is_whitespace)
-    {
-        return Err(EtpError::Config(format!(
-            "ETP '{id}' target '{trimmed}' must be 'host' or 'host:port' without URL schemes or paths"
-        )));
-    }
-    if let Some(after_open) = trimmed.strip_prefix('[') {
-        let (addr, rest) = after_open.split_once(']').ok_or_else(|| {
-            EtpError::Config(format!("ETP '{id}' target '{trimmed}' has unclosed '['"))
-        })?;
-        if addr.is_empty() || addr.parse::<std::net::Ipv6Addr>().is_err() {
-            return Err(EtpError::Config(format!(
-                "ETP '{id}' target '{trimmed}' has invalid IPv6 host"
-            )));
-        }
-        let port = if rest.is_empty() {
-            local_default_port(is_tls)
-        } else if let Some(port_str) = rest.strip_prefix(':') {
-            parse_nonzero_port(port_str, id, trimmed)?
-        } else {
-            return Err(EtpError::Config(format!(
-                "ETP '{id}' target '{trimmed}' has invalid authority suffix '{rest}'"
-            )));
-        };
-        return Ok((addr.to_string(), port));
-    }
-    if let Some((host, port_str)) = trimmed.rsplit_once(':')
-        && !host.contains(':')
-    {
-        if host.is_empty() {
-            return Err(EtpError::Config(format!(
-                "ETP '{id}' target '{trimmed}' has empty host"
-            )));
-        }
-        let port = parse_nonzero_port(port_str, id, trimmed)?;
-        return Ok((host.to_string(), port));
-    }
-    Ok((trimmed.to_string(), local_default_port(is_tls)))
-}
-
 fn resolve_local_endpoint(entry: &EtpEntryConfig) -> Result<(String, u16), EtpError> {
     let obj = entry.settings.as_object().ok_or_else(|| {
         EtpError::Config(format!("ETP '{}' settings must be a JSON object", entry.id))
@@ -266,7 +206,6 @@ fn resolve_local_endpoint(entry: &EtpEntryConfig) -> Result<(String, u16), EtpEr
     )))
 }
 
-#[allow(dead_code)]
 fn normalize_base_path(raw: &str, id: &str) -> Result<String, EtpError> {
     let trimmed = raw.trim();
     if trimmed.contains("://") || trimmed.contains('?') || trimmed.contains('#') {
@@ -284,7 +223,6 @@ fn normalize_base_path(raw: &str, id: &str) -> Result<String, EtpError> {
     }
 }
 
-#[allow(dead_code)]
 fn read_base_path(
     obj: &serde_json::Map<String, serde_json::Value>,
     id: &str,
@@ -295,21 +233,6 @@ fn read_base_path(
     }
 }
 
-#[allow(dead_code)]
-fn format_host_port(host: &str, port: u16) -> String {
-    if host.contains(':') && !host.starts_with('[') {
-        format!("[{host}]:{port}")
-    } else {
-        format!("{host}:{port}")
-    }
-}
-
-#[allow(dead_code)]
-fn synthesize_endpoint_uri(scheme: &str, host: &str, port: u16, base_path: &str) -> String {
-    format!("{scheme}://{}{base_path}", format_host_port(host, port))
-}
-
-#[allow(dead_code)]
 fn format_host_header(host: &str, port: u16, is_tls: bool) -> String {
     let is_default = (is_tls && port == 443) || (!is_tls && port == 80);
     if is_default {
@@ -318,5 +241,47 @@ fn format_host_header(host: &str, port: u16, is_tls: bool) -> String {
         format!("[{host}]:{port}")
     } else {
         format!("{host}:{port}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn make_entry(settings: serde_json::Value) -> EtpEntryConfig {
+        EtpEntryConfig {
+            id: "ch-test".to_string(),
+            kind: EtpKind::ClickHouse,
+            security: EtpTransportSecurity::Plain,
+            pool: EtpPoolSettings::default(),
+            tls: None,
+            settings,
+        }
+    }
+
+    #[test]
+    fn test_clickhouse_database_validation() {
+        let default_cfg = ClickHouseEtpConfig::compile(&make_entry(json!({
+            "host": "127.0.0.1"
+        })))
+        .expect("omitted database should default to 'default'");
+        assert_eq!(default_cfg.database, "default");
+
+        let valid_cfg = ClickHouseEtpConfig::compile(&make_entry(json!({
+            "host": "127.0.0.1",
+            "database": "aurora_analytics_01"
+        })))
+        .expect("alphanumeric + underscore database must succeed");
+        assert_eq!(valid_cfg.database, "aurora_analytics_01");
+
+        for bad_db in ["aurora-logs", "db; DROP TABLE x", "db.name", "db name", "a/b"] {
+            let err = ClickHouseEtpConfig::compile(&make_entry(json!({
+                "host": "127.0.0.1",
+                "database": bad_db
+            })))
+            .expect_err("invalid database identifier must be rejected");
+            assert!(matches!(err, EtpError::Config(_)), "unexpected err: {err:?}");
+        }
     }
 }

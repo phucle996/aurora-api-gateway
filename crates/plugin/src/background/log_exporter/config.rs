@@ -28,7 +28,7 @@ use super::providers::clickhouse::format::ClickHouseFormat;
 use crate::error::PluginError;
 
 /// Canonical ClickHouse access logs table name managed by Aurora Edge.
-pub const VELDA_ACCESS_LOGS_TABLE: &str = "velda_access_logs";
+pub const AURORA_ACCESS_LOGS_TABLE: &str = "aurora_access_logs";
 
 /// Top-level configuration for the unified `log_exporter` background plugin.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -472,7 +472,7 @@ impl EtpLogTargetConfig {
         let service_name = self
             .service_name
             .clone()
-            .unwrap_or_else(|| "velda-edge".to_string());
+            .unwrap_or_else(|| "aurora-edge".to_string());
         if service_name.trim().is_empty() {
             return Err(PluginError::Config(format!(
                 "Loki target '{}': service_name cannot be empty",
@@ -624,7 +624,7 @@ impl EtpLogTargetConfig {
         let service_name = self
             .service_name
             .clone()
-            .unwrap_or_else(|| "velda-edge".to_string());
+            .unwrap_or_else(|| "aurora-edge".to_string());
         if service_name.trim().is_empty() {
             return Err(PluginError::Config(format!(
                 "OTLP Logs target '{}': service_name cannot be empty",

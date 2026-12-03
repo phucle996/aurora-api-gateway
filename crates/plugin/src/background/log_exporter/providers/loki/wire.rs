@@ -117,7 +117,7 @@ pub fn bake_wire_template(etp_cfg: &LokiEtpConfig) -> Result<LokiWireTemplate, P
             headers.insert(http::header::TE, HeaderValue::from_static("trailers"));
             headers.insert(
                 http::header::USER_AGENT,
-                HeaderValue::from_static("velda-edge/0.1.0"),
+                HeaderValue::from_static("aurora-edge/0.1.0"),
             );
             if let Some(tid) = &etp_cfg.tenant_id {
                 let val = HeaderValue::from_str(tid).map_err(|e| {

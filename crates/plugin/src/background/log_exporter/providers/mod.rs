@@ -17,10 +17,10 @@
 pub mod clickhouse;
 pub mod elasticsearch;
 pub mod kafka;
-pub mod local;
 pub mod loki;
 pub mod otlp;
 pub mod s3;
+pub mod stdout;
 
 use std::sync::Arc;
 
@@ -37,10 +37,10 @@ use super::config::{
 use self::clickhouse::ClickHouseLogProvider;
 use self::elasticsearch::ElasticsearchLogProvider;
 use self::kafka::KafkaLogProvider;
-use self::local::LocalLogProvider;
 use self::loki::LokiLogProvider;
 use self::otlp::OtlpLogProvider;
 use self::s3::S3LogProvider;
+use self::stdout::LocalLogProvider;
 
 /// Validated, pre-bound ETP pool handle paired with its resolved target configuration.
 #[derive(Clone)]

@@ -90,3 +90,6 @@ impl OtlpLogProvider {
         Ok(record_count)
     }
 }
+
+#[cfg(test)]
+pub(crate) static TEST_ROUTE_CATALOG_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());

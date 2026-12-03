@@ -168,7 +168,7 @@ impl LogRecord {
             KeyValue::int("upstream_duration_ns", 0),
             KeyValue::int("http.response.body.size", 0),
             KeyValue::int("http.request.body.size", 0),
-            KeyValue::int("velda.route_id", 0),
+            KeyValue::string("http.route", ""),
             KeyValue {
                 key: "client.address".to_string(),
                 value: Some(AnyValue {
@@ -326,12 +326,19 @@ impl LogRecord {
                 *v = rec.bytes_rx as i64;
             }
 
-            // 10: velda.route_id
+            // 10: http.route
             if let Some(AnyValue {
-                value: Some(any_value::Value::IntValue(ref mut v)),
+                value: Some(any_value::Value::StringValue(ref mut s)),
             }) = self.attributes[10].value
             {
-                *v = rec.route_id as i64;
+                s.clear();
+                aurora_engine::catalog::with_route_bytes(rec.route_id, |bytes| {
+                    if let Ok(route_str) = std::str::from_utf8(bytes) {
+                        s.push_str(route_str);
+                    } else {
+                        s.push_str(&String::from_utf8_lossy(bytes));
+                    }
+                });
             }
 
             // 11: client.address
@@ -381,15 +388,15 @@ pub fn format_otlp_records_proto(
             resource: Some(Resource {
                 attributes: vec![
                     KeyValue::string("service.name", service_name),
-                    KeyValue::string("telemetry.sdk.name", "velda-edge"),
+                    KeyValue::string("telemetry.sdk.name", "aurora-edge"),
                     KeyValue::string("telemetry.sdk.language", "rust"),
                 ],
                 dropped_attributes_count: 0,
             }),
             scope_logs: vec![ScopeLogs {
                 scope: Some(InstrumentationScope {
-                    name: "velda.access_log".to_string(),
-                    version: "0.1.0".to_string(),
+                    name: "aurora.access_log".to_string(),
+                    version: env!("CARGO_PKG_VERSION").to_string(),
                     attributes: Vec::new(),
                     dropped_attributes_count: 0,
                 }),

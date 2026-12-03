@@ -7,7 +7,7 @@
 //! │  1. Pre-Baked Static Prefix (~350 Bytes, baked once at new()):                               │
 //! │  {"resourceLogs":[{"resource":{"attributes":[{"key":"service.name",...}]},                   │
 //! │   "schemaUrl":"https://opentelemetry.io/schemas/1.26.0",                                     │
-//! │   "scopeLogs":[{"scope":{"name":"velda.access_log",...},"logRecords":[                      │
+//! │   "scopeLogs":[{"scope":{"name":"aurora.access_log",...},"logRecords":[                    │
 //! └───────────────────────────────────────────────┬──────────────────────────────────────────────┘
 //!                                                 │
 //!        ┌────────────────────────────────────────┴───────────────────────────────────────┐
@@ -50,10 +50,12 @@ impl OtlpJsonEnvelope {
     pub fn new(service_name: &str) -> Self {
         let mut prefix = Vec::with_capacity(512);
         prefix.extend_from_slice(b"{\"resourceLogs\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"");
-        prefix.extend_from_slice(service_name.as_bytes());
-        prefix.extend_from_slice(b"\"}},{\"key\":\"telemetry.sdk.name\",\"value\":{\"stringValue\":\"velda-edge\"}},{\"key\":\"telemetry.sdk.language\",\"value\":{\"stringValue\":\"rust\"}}]},\"schemaUrl\":\"");
+        write_json_escaped(&mut prefix, service_name.as_bytes());
+        prefix.extend_from_slice(b"\"}},{\"key\":\"telemetry.sdk.name\",\"value\":{\"stringValue\":\"aurora-edge\"}},{\"key\":\"telemetry.sdk.language\",\"value\":{\"stringValue\":\"rust\"}}]},\"schemaUrl\":\"");
         prefix.extend_from_slice(OTLP_SCHEMA_URL);
-        prefix.extend_from_slice(b"\",\"scopeLogs\":[{\"scope\":{\"name\":\"velda.access_log\",\"version\":\"0.1.0\"},\"schemaUrl\":\"");
+        prefix.extend_from_slice(b"\",\"scopeLogs\":[{\"scope\":{\"name\":\"aurora.access_log\",\"version\":\"");
+        prefix.extend_from_slice(env!("CARGO_PKG_VERSION").as_bytes());
+        prefix.extend_from_slice(b"\"},\"schemaUrl\":\"");
         prefix.extend_from_slice(OTLP_SCHEMA_URL);
         prefix.extend_from_slice(b"\",\"logRecords\":[");
 
@@ -82,7 +84,7 @@ const OTLP_K_GW_DURATION: &[u8] = b"\"}},{\"key\":\"gateway_duration_ns\",\"valu
 const OTLP_K_UP_DURATION: &[u8] = b"\"}},{\"key\":\"upstream_duration_ns\",\"value\":{\"intValue\":\"";
 const OTLP_K_RESP_SIZE: &[u8] = b"\"}},{\"key\":\"http.response.body.size\",\"value\":{\"intValue\":\"";
 const OTLP_K_REQ_SIZE: &[u8] = b"\"}},{\"key\":\"http.request.body.size\",\"value\":{\"intValue\":\"";
-const OTLP_K_ROUTE_ID: &[u8] = b"\"}},{\"key\":\"velda.route_id\",\"value\":{\"intValue\":\"";
+const OTLP_K_ROUTE: &[u8] = b"\"}},{\"key\":\"http.route\",\"value\":{\"stringValue\":\"";
 const OTLP_K_CLIENT_ADDR: &[u8] = b"\"}},{\"key\":\"client.address\",\"value\":{\"stringValue\":\"";
 const OTLP_REC_END: &[u8] = b"\"}}]}";
 
@@ -214,9 +216,11 @@ pub fn format_otlp_records_json(
             out.extend_from_slice(OTLP_K_REQ_SIZE);
             fast_write_u64(out, rec.bytes_rx as u64);
 
-            // Attr: velda.route_id
-            out.extend_from_slice(OTLP_K_ROUTE_ID);
-            fast_write_u64(out, rec.route_id as u64);
+            // Attr: http.route
+            out.extend_from_slice(OTLP_K_ROUTE);
+            aurora_engine::catalog::with_route_bytes(rec.route_id, |bytes| {
+                write_json_escaped(out, bytes);
+            });
 
             // Attr: client.address (RFC 4291 / RFC 5952 zero-alloc IP)
             out.extend_from_slice(OTLP_K_CLIENT_ADDR);
@@ -242,6 +246,13 @@ mod tests {
 
     #[test]
     fn test_otlp_json_schema() {
+        let _lock = crate::background::log_exporter::providers::otlp::TEST_ROUTE_CATALOG_MUTEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let route_cat =
+            aurora_engine::catalog::RouteCatalog::build(["health-check", "orders-api"]);
+        aurora_engine::catalog::set_global_route_catalog(route_cat);
+
         let envelope = OtlpJsonEnvelope::new("edge-test");
         let mut rec = TelemetryRecord::zeroed();
         rec.request_id = 0x4bf9_2f35_77b3_4da6;
@@ -264,7 +275,11 @@ mod tests {
         let json_str = std::str::from_utf8(&out).expect("Valid UTF-8 JSON");
         assert!(json_str.contains("https://opentelemetry.io/schemas/1.26.0"));
         assert!(json_str.contains("\"service.name\",\"value\":{\"stringValue\":\"edge-test\"}"));
+        assert!(json_str.contains("\"telemetry.sdk.name\",\"value\":{\"stringValue\":\"aurora-edge\"}"));
+        assert!(json_str.contains("\"scope\":{\"name\":\"aurora.access_log\",\"version\":\""));
         assert!(json_str.contains("\"body\":{\"stringValue\":\"HTTP access log\"}"));
+        assert!(json_str.contains("\"http.route\",\"value\":{\"stringValue\":\"orders-api\"}"));
+        assert!(!json_str.contains("velda"));
         assert!(
             json_str.contains("\"client.address\",\"value\":{\"stringValue\":\"192.168.1.50\"}")
         );
@@ -276,8 +291,64 @@ mod tests {
             serde_json::from_slice(&out).expect(
                 "OTLP JSON must deserialize cleanly into official opentelemetry-proto schema",
             );
+        let res_attrs = &official.resource_logs[0].resource.as_ref().unwrap().attributes;
+        assert_eq!(res_attrs[1].key, "telemetry.sdk.name");
+        assert_eq!(
+            res_attrs[1].value.as_ref().unwrap().value,
+            Some(
+                opentelemetry_proto::tonic::common::v1::any_value::Value::StringValue(
+                    "aurora-edge".into()
+                )
+            )
+        );
+        let scope = official.resource_logs[0].scope_logs[0].scope.as_ref().unwrap();
+        assert_eq!(scope.name, "aurora.access_log");
+        assert_eq!(scope.version, env!("CARGO_PKG_VERSION"));
         let off_rec = &official.resource_logs[0].scope_logs[0].log_records[0];
         assert_eq!(off_rec.attributes.len(), 12);
+        assert_eq!(off_rec.attributes[10].key, "http.route");
+        assert_eq!(
+            off_rec.attributes[10].value.as_ref().unwrap().value,
+            Some(
+                opentelemetry_proto::tonic::common::v1::any_value::Value::StringValue(
+                    "orders-api".into()
+                )
+            )
+        );
         assert_eq!(off_rec.severity_number, 9);
+    }
+
+    #[test]
+    fn test_otlp_json_service_name_escaping() {
+        let _lock = crate::background::log_exporter::providers::otlp::TEST_ROUTE_CATALOG_MUTEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let route_cat = aurora_engine::catalog::RouteCatalog::build(["health-check"]);
+        aurora_engine::catalog::set_global_route_catalog(route_cat);
+
+        let service_name = "edge-\"gw\"\\prod\x07";
+        let envelope = OtlpJsonEnvelope::new(service_name);
+        let mut rec = TelemetryRecord::zeroed();
+        rec.ingress_time_nanos = 1_710_000_000_000_000_000;
+        rec.http_status = 200;
+        rec.method = HttpMethod::Get;
+        let batches = vec![TelemetryBatch::from_arc(Arc::from(vec![rec]))];
+        let mut out = Vec::new();
+        let count = format_otlp_records_json(&batches, &envelope, &mut out);
+        assert_eq!(count, 1);
+
+        let official: opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest =
+            serde_json::from_slice(&out)
+                .expect("Escaped service_name must deserialize into ExportLogsServiceRequest");
+        let svc_attr = &official.resource_logs[0].resource.as_ref().unwrap().attributes[0];
+        assert_eq!(svc_attr.key, "service.name");
+        assert_eq!(
+            svc_attr.value.as_ref().unwrap().value,
+            Some(
+                opentelemetry_proto::tonic::common::v1::any_value::Value::StringValue(
+                    service_name.into()
+                )
+            )
+        );
     }
 }
