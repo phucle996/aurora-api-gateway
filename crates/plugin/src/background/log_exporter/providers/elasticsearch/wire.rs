@@ -44,12 +44,14 @@ pub(super) fn bake_bulk_prefix(
     validate_http_header_pair("Host", &etp_cfg.host_header, "Elasticsearch")?;
     let bulk_path = match &plugin_cfg.pipeline {
         Some(p) => {
-            if p.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0' | b' ')) {
+            if p.bytes()
+                .any(|b| matches!(b, b'\r' | b'\n' | b'\0' | b' ' | b'&' | b'#' | b'?'))
+            {
                 return Err(invalid_pipeline_err(p));
             }
-            format!("{}/_bulk?pipeline={p}", etp_cfg.base_path)
+            format!("{}/_bulk?pipeline={p}&filter_path=errors", etp_cfg.base_path)
         }
-        None => format!("{}/_bulk", etp_cfg.base_path),
+        None => format!("{}/_bulk?filter_path=errors", etp_cfg.base_path),
     };
     let encoding_hdr = match plugin_cfg.compression {
         EsCompression::Gzip => "Content-Encoding: gzip\r\n",
@@ -198,4 +200,65 @@ pub(super) async fn push_bulk_payload(
 
     lease.recreate_in_background();
     Err(timeout_err(&etp.id, timeout_ms))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::background::log_exporter::config::EsBulkOpType;
+    use aurora_etp::config::EtpPoolSettings;
+
+    fn sample_etp_cfg() -> ElasticsearchEtpConfig {
+        ElasticsearchEtpConfig {
+            id: "es-0".into(),
+            endpoint: "http://127.0.0.1:9200".into(),
+            host: "127.0.0.1".into(),
+            port: 9200,
+            host_header: "127.0.0.1:9200".into(),
+            base_path: String::new(),
+            index: None,
+            api_key: None,
+            basic_auth: None,
+            bearer_token: None,
+            pool: EtpPoolSettings::default(),
+            tls: None,
+            seed_ip: None,
+        }
+    }
+
+    fn sample_target_cfg(pipeline: Option<&str>) -> ElasticsearchTargetConfig {
+        ElasticsearchTargetConfig {
+            etp_id: "es-0".into(),
+            index: "velda-logs".into(),
+            op_type: EsBulkOpType::Create,
+            pipeline: pipeline.map(str::to_string),
+            compression: EsCompression::Gzip,
+            max_drain_batches: 16,
+            flush_interval_ms: 100,
+            request_timeout_ms: 5000,
+        }
+    }
+
+    #[test]
+    fn bake_bulk_prefix_filter_path() {
+        let etp = sample_etp_cfg();
+        let p0 = bake_bulk_prefix(&etp, &sample_target_cfg(None)).unwrap();
+        assert!(std::str::from_utf8(&p0).unwrap().starts_with("POST /_bulk?filter_path=errors HTTP/1.1\r\n"));
+
+        let p1 = bake_bulk_prefix(&etp, &sample_target_cfg(Some("ingest-a"))).unwrap();
+        assert!(std::str::from_utf8(&p1).unwrap().starts_with("POST /_bulk?pipeline=ingest-a&filter_path=errors HTTP/1.1\r\n"));
+
+        assert!(bake_bulk_prefix(&etp, &sample_target_cfg(Some("a&b=1"))).is_err());
+    }
+
+    #[test]
+    fn scan_errors_across_chunks() {
+        let mut tail = [0u8; 12];
+        let mut tail_len = 0usize;
+        let mut has_err = false;
+        scan_bulk_errors(&mut tail, &mut tail_len, &mut has_err, b"{\"err");
+        assert!(!has_err);
+        scan_bulk_errors(&mut tail, &mut tail_len, &mut has_err, b"ors\":true}");
+        assert!(has_err);
+    }
 }

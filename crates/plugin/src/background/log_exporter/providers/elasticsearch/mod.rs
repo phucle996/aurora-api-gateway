@@ -75,6 +75,7 @@ impl EsGzipCompressor {
                 out.reserve(raw.len().saturating_sub(in_offset).max(4096));
             }
             let before_in = deflate.total_in();
+            let before_out = out.len();
             let status = deflate
                 .compress_vec(&raw[in_offset..], out, FlushCompress::Finish)
                 .map_err(|_| gzip_encode_err("ES gzip compress_vec failed"))?;
@@ -82,8 +83,8 @@ impl EsGzipCompressor {
             match status {
                 Status::StreamEnd => break,
                 Status::Ok | Status::BufError => {
-                    if out.len() == out.capacity() {
-                        out.reserve(4096);
+                    if out.len() == out.capacity() || out.len() == before_out {
+                        out.reserve(raw.len().saturating_sub(in_offset).max(4096));
                     }
                 }
             }
