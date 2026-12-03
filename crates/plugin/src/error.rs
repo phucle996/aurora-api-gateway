@@ -46,12 +46,6 @@ pub enum PluginError {
     InvalidPluginConfig { plugin_id: String, reason: String },
 }
 
-impl From<aurora_engine::tls::TlsError> for PluginError {
-    fn from(err: aurora_engine::tls::TlsError) -> Self {
-        Self::Tls(err.to_string())
-    }
-}
-
 impl From<aurora_etp::EtpError> for PluginError {
     fn from(err: aurora_etp::EtpError) -> Self {
         match err {

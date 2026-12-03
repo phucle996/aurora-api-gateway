@@ -30,10 +30,17 @@
 //! - **Inflation Safeguard**: If compressed payload size is larger than original, the original
 //!   uncompressed body is preserved to prevent bandwidth degradation.
 
+use std::borrow::Cow;
+
+use aurora_engine::{HeaderKey, HeaderView, L7Response};
+
 use crate::config::PluginConfig;
-use http::header::{ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, VARY};
-use http::StatusCode;
-use aurora_engine::{Body, HeaderView, L7Response};
+
+const KEY_ACCEPT_ENCODING: HeaderKey = HeaderKey::from_static("accept-encoding");
+const KEY_CONTENT_ENCODING: HeaderKey = HeaderKey::from_static("content-encoding");
+const KEY_CONTENT_LENGTH: HeaderKey = HeaderKey::from_static("content-length");
+const KEY_CONTENT_TYPE: HeaderKey = HeaderKey::from_static("content-type");
+const KEY_VARY: HeaderKey = HeaderKey::from_static("vary");
 
 use super::config::ResponseCompressionConfig;
 use super::dictionary::ZstdDictionaryConfig;
@@ -110,14 +117,13 @@ impl ResponseCompressionPlugin {
     fn is_compressible_content_type(&self, resp: &L7Response<'_>) -> bool {
         let content_type = match resp
             .headers
-            .get(CONTENT_TYPE)
+            .get(&KEY_CONTENT_TYPE)
             .and_then(|v| std::str::from_utf8(v).ok())
         {
             Some(ct) => ct,
             None => return false,
         };
 
-        // Extract media type prefix before optional parameters (e.g. "application/json; charset=utf-8")
         let media_type = content_type.split(';').next().unwrap_or("").trim();
 
         self.config.content_types.iter().any(|pattern| {
@@ -145,47 +151,34 @@ impl PostResponsePlugin for ResponseCompressionPlugin {
         req_headers: &HeaderView<'_>,
         resp: &mut L7Response<'_>,
     ) {
-        // Guard 0: Explicit Declaration Invariant
         if self.config.algorithms.is_empty() || self.config.content_types.is_empty() {
             return;
         }
 
-        // Guard 1: Status Code Eligibility (RFC 9110)
-        // 204 No Content, 304 Not Modified, and 1xx Informational MUST NOT contain body or be compressed.
-        if resp.status == StatusCode::NO_CONTENT
-            || resp.status == StatusCode::NOT_MODIFIED
-            || resp.status.is_informational()
-        {
+        if resp.status == 204 || resp.status == 304 || (100..200).contains(&resp.status) {
             return;
         }
 
-        // Guard 2: Already Compressed Check
-        // If upstream or cache already applied Content-Encoding, never double-compress.
-        if resp.headers.contains_key(CONTENT_ENCODING) {
+        if resp.headers.contains_key(&KEY_CONTENT_ENCODING) {
             return;
         }
 
-        // Guard 3: Body and Minimum Size Threshold
-        let original_bytes = resp.body.as_slice();
+        let original_bytes = resp.body.as_ref();
 
         if original_bytes.is_empty() || original_bytes.len() < self.config.min_length {
             return;
         }
 
-        // Guard 4: MIME Type Whitelist
         if !self.is_compressible_content_type(resp) {
             return;
         }
 
-        // Guard 5: Downstream Content Negotiation (RFC 9110 § 12.5.3)
-        // Strictly inspects `Accept-Encoding` from THIS specific request's borrowed workspace.
-        let accept_encoding = req_headers.get(ACCEPT_ENCODING);
+        let accept_encoding = req_headers.get(&KEY_ACCEPT_ENCODING);
         let selected_algo = match negotiate_algorithm(accept_encoding, &self.config.algorithms) {
             Some(algo) => algo,
-            None => return, // Client does not accept or support configured compression
+            None => return,
         };
 
-        // Execute In-Place Compression
         let compressed = match compress_payload_with_dict(
             original_bytes,
             selected_algo,
@@ -201,28 +194,23 @@ impl PostResponsePlugin for ResponseCompressionPlugin {
             }
         };
 
-        // Safeguard: Content Expansion Guard
-        // If compressed size is not strictly smaller than original, keep raw body to avoid bandwidth expansion.
         if compressed.len() >= original_bytes.len() {
             return;
         }
 
-        // Apply Response Transformations
         let new_len = compressed.len();
-        resp.body = Body::Bytes(compressed);
+        resp.body = Cow::Owned(Vec::from(compressed));
 
-        // Emit updated Content-Length directive without heap allocation
-        resp.headers.set_u64(CONTENT_LENGTH, new_len as u64);
+        resp.headers.set_u64(&KEY_CONTENT_LENGTH, new_len as u64);
 
-        // Inject Content-Encoding
-        resp.headers
-            .insert(CONTENT_ENCODING, selected_algo.as_header_value().as_bytes());
+        resp.headers.insert(
+            &KEY_CONTENT_ENCODING,
+            selected_algo.as_header_value().as_bytes(),
+        );
 
-        // Inject Vary: Accept-Encoding (RFC 9110 § 12.5.5)
-        // Prevents downstream caching proxies from serving compressed variants to uncompressed clients.
         if let Some(existing_vary) = resp
             .headers
-            .get(VARY)
+            .get(&KEY_VARY)
             .and_then(|v| std::str::from_utf8(v).ok())
         {
             let has_vary = existing_vary.split(',').any(|part| {
@@ -271,7 +259,7 @@ fn log_compression_failure(
 fn append_vary_accept_encoding(resp: &mut L7Response<'_>) {
     let Some(existing_vary) = resp
         .headers
-        .get(VARY)
+        .get(&KEY_VARY)
         .and_then(|v| std::str::from_utf8(v).ok())
     else {
         return;
@@ -284,11 +272,11 @@ fn append_vary_accept_encoding(resp: &mut L7Response<'_>) {
         let (dst_head, dst_tail) = dst.split_at_mut(eb.len());
         dst_head.copy_from_slice(eb);
         dst_tail.copy_from_slice(SUFFIX);
-        resp.headers.insert(VARY, dst);
+        resp.headers.insert(&KEY_VARY, dst);
     } else {
         let mut heap = Vec::with_capacity(total);
         heap.extend_from_slice(eb);
         heap.extend_from_slice(SUFFIX);
-        resp.headers.insert(VARY, &heap);
+        resp.headers.insert(&KEY_VARY, &heap);
     }
 }

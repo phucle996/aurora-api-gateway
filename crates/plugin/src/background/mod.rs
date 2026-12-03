@@ -15,7 +15,7 @@ mod wire;
 pub(super) static TEST_ROUTE_CATALOG_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 pub use crate::config::OutboundTlsConfig;
-pub use health_probe::{HealthProbeConfig, HealthProbePlugin, HealthState};
+pub use health_probe::{HealthProbeConfig, HealthProbePlugin, HealthState, WorkerHeartbeats};
 pub use log_exporter::{LogExporterConfig, LogExporterPlugin};
 pub use metrics_exporter::{MetricsExporterConfig, MetricsExporterPlugin};
 pub use trace_exporter::{TraceExporterConfig, TraceExporterPlugin};
@@ -107,7 +107,7 @@ pub trait BackgroundPlugin: Send + Sync {
 
     /// Attaches the process-wide traffic-worker watchdog heartbeats when supported by the plugin.
     #[inline(always)]
-    fn attach_worker_heartbeats(&self, _heartbeats: Arc<aurora_engine::WorkerHeartbeats>) {}
+    fn attach_worker_heartbeats(&self, _heartbeats: Arc<WorkerHeartbeats>) {}
 
     /// Stable configuration fingerprint used by management supervisors to detect changes cleanly.
     #[inline(always)]

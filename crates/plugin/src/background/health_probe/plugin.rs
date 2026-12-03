@@ -79,8 +79,66 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
+use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::task::JoinSet;
-use aurora_engine::WorkerHeartbeats;
+
+#[repr(C, align(64))]
+#[derive(Debug)]
+struct WatchdogCacheLine {
+    slots: [AtomicU64; 8],
+}
+
+#[derive(Debug)]
+pub struct WorkerHeartbeats {
+    lines: Box<[WatchdogCacheLine]>,
+    worker_count: usize,
+}
+
+impl WorkerHeartbeats {
+    pub fn new(worker_count: usize) -> Self {
+        let count = worker_count.max(1);
+        let num_lines = count.div_ceil(8);
+        let lines = (0..num_lines)
+            .map(|_| WatchdogCacheLine {
+                slots: std::array::from_fn(|_| AtomicU64::new(0)),
+            })
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        Self {
+            lines,
+            worker_count: count,
+        }
+    }
+
+    #[inline(always)]
+    pub const fn worker_count(&self) -> usize {
+        self.worker_count
+    }
+
+    #[inline(always)]
+    pub fn touch(&self, worker_id: usize, now_ns: u64) {
+        if worker_id < self.worker_count {
+            self.lines[worker_id >> 3].slots[worker_id & 7].store(now_ns, Ordering::Relaxed);
+        }
+    }
+
+    pub fn stamp_all(&self, now_ns: u64) {
+        for id in 0..self.worker_count {
+            self.touch(id, now_ns);
+        }
+    }
+
+    #[inline]
+    pub fn all_alive(&self, now_ns: u64, max_stall_ns: u64) -> bool {
+        for id in 0..self.worker_count {
+            let last = self.lines[id >> 3].slots[id & 7].load(Ordering::Relaxed);
+            if last == 0 || now_ns.saturating_sub(last) > max_stall_ns {
+                return false;
+            }
+        }
+        true
+    }
+}
 
 use super::response::{
     HealthProbeTokens, RequestHead, eval_fallback, eval_probe_request, eval_swar, evaluate_path,

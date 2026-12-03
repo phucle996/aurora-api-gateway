@@ -24,7 +24,7 @@ pub enum ResponseDynamicVar {
     RequestId,
     /// HTTP status code as a 16-bit integer (e.g. `200`, `404`).
     Status,
-    /// Coarse UNIX epoch timestamp in seconds (`req_headers.ingress_time_sec`).
+    /// Coarse UNIX epoch timestamp in seconds (`req_state.ingress_time_sec`).
     TimestampEpoch,
 }
 
@@ -68,22 +68,21 @@ impl ResponseHeaderValueSpec {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use http::StatusCode;
 
     #[test]
     fn test_status_blob_integrity() {
-        let test_codes = [
-            StatusCode::OK,
-            StatusCode::CREATED,
-            StatusCode::NO_CONTENT,
-            StatusCode::NOT_FOUND,
-            StatusCode::BAD_GATEWAY,
-            StatusCode::SERVICE_UNAVAILABLE,
+        let test_codes: [(u16, &str); 6] = [
+            (200, "200"),
+            (201, "201"),
+            (204, "204"),
+            (404, "404"),
+            (502, "502"),
+            (503, "503"),
         ];
         let mut buf = [0u8; 24];
-        for code in test_codes {
-            let n = aurora_engine::lut::decimal::fast_write_u64_slice(&mut buf, code.as_u16() as u64);
-            assert_eq!(std::str::from_utf8(&buf[..n]).unwrap(), code.as_str());
+        for (code, expected) in test_codes {
+            let n = aurora_engine::lut::decimal::fast_write_u64_slice(&mut buf, code as u64);
+            assert_eq!(std::str::from_utf8(&buf[..n]).unwrap(), expected);
         }
     }
 

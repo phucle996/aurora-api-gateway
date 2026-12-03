@@ -22,8 +22,14 @@
 //! ```
 
 use http::header::HeaderValue;
-use http::header::{ACCESS_CONTROL_ALLOW_ORIGIN, ACCESS_CONTROL_EXPOSE_HEADERS, ORIGIN, VARY};
-use aurora_engine::{HeaderView, L7Response};
+use aurora_engine::{HeaderKey, HeaderView, L7Response};
+
+const KEY_ORIGIN: HeaderKey = HeaderKey::from_static("origin");
+const KEY_VARY: HeaderKey = HeaderKey::from_static("vary");
+const KEY_ACCESS_CONTROL_ALLOW_ORIGIN: HeaderKey =
+    HeaderKey::from_static("access-control-allow-origin");
+const KEY_ACCESS_CONTROL_EXPOSE_HEADERS: HeaderKey =
+    HeaderKey::from_static("access-control-expose-headers");
 
 use crate::capability::{AccessLevel, PluginCapability, SupportedProtocols};
 use crate::config::PluginConfig;
@@ -276,16 +282,13 @@ impl PostResponsePlugin for CorsResponsePlugin {
         req_headers: &HeaderView<'_>,
         resp: &mut L7Response<'_>,
     ) {
-        // Step 1 (read-only): borrow Origin directly from immutable request headers (zero heap alloc).
         let allowed_origin = req_headers
-            .get(ORIGIN)
+            .get(&KEY_ORIGIN)
             .filter(|val| self.is_origin_allowed(val));
 
-        // Step 2 (write): `Vary: Origin` for origin-dependent policies (RFC 9110 §12.5.5),
-        // emitted for allowed, disallowed and missing `Origin` alike.
         if (self.flags & CORS_FLAG_NEEDS_VARY_ORIGIN) != 0 {
             let (has_any, has_origin) = {
-                let mut vary_iter = resp.headers.get_all(VARY);
+                let mut vary_iter = resp.headers.get_all(&KEY_VARY);
                 match vary_iter.next() {
                     None => (false, false),
                     Some(first) => {
@@ -302,15 +305,13 @@ impl PostResponsePlugin for CorsResponsePlugin {
             }
         }
 
-        // Step 3: missing or disallowed Origin -> no `Access-Control-*` header is written.
         let Some(origin_val) = allowed_origin else {
             return;
         };
 
-        // Step 4 (write): allowed Origin -> each enabled header is inserted exactly once.
         if (self.flags & CORS_FLAG_REFLECT_ORIGIN) != 0 {
             resp.headers
-                .insert(ACCESS_CONTROL_ALLOW_ORIGIN, origin_val);
+                .insert(&KEY_ACCESS_CONTROL_ALLOW_ORIGIN, origin_val);
         } else {
             resp.headers
                 .set_static(b"access-control-allow-origin", b"*");
@@ -323,7 +324,7 @@ impl PostResponsePlugin for CorsResponsePlugin {
 
         if let Some(ref expose_val) = self.expose_headers {
             resp.headers
-                .insert(ACCESS_CONTROL_EXPOSE_HEADERS, expose_val.as_bytes());
+                .insert(&KEY_ACCESS_CONTROL_EXPOSE_HEADERS, expose_val.as_bytes());
         }
     }
 
@@ -341,8 +342,6 @@ impl PostResponsePlugin for CorsResponsePlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use http::StatusCode;
-    use http::header::ACCESS_CONTROL_ALLOW_CREDENTIALS;
 
     #[test]
     fn test_swar_vary_scanner() {
@@ -361,9 +360,9 @@ mod tests {
     #[test]
     fn test_wildcard_without_credentials() {
         let plugin = CorsResponsePlugin::new("cors", "*", false).unwrap();
-        let mut resp = L7Response::empty(StatusCode::OK);
+        let mut resp = L7Response::empty(200);
         let mut req_headers = HeaderView::empty();
-        req_headers.insert(ORIGIN, b"https://random.com");
+        req_headers.insert(&KEY_ORIGIN, b"https://random.com");
 
         plugin.on_response(
             &aurora_engine::RequestState::default(),
@@ -371,9 +370,12 @@ mod tests {
             &mut resp,
         );
 
-        assert_eq!(resp.headers.get(ACCESS_CONTROL_ALLOW_ORIGIN).unwrap(), b"*");
-        assert!(!resp.headers.contains_key(ACCESS_CONTROL_ALLOW_CREDENTIALS));
-        assert!(!resp.headers.contains_key(VARY));
+        assert_eq!(
+            resp.headers.get(&KEY_ACCESS_CONTROL_ALLOW_ORIGIN).unwrap(),
+            b"*"
+        );
+        assert!(!resp.headers.contains_key("access-control-allow-credentials"));
+        assert!(!resp.headers.contains_key(&KEY_VARY));
     }
 
     #[test]
@@ -387,11 +389,11 @@ mod tests {
         let plugin = CorsResponsePlugin::new("cors", "https://app.velda.io", true).unwrap();
 
         for origin in [Some(b"https://evil.com".as_slice()), None] {
-            let mut resp = L7Response::empty(StatusCode::OK);
-            let len_before = resp.headers.len_hint();
+            let mut resp = L7Response::empty(200);
+            let len_before = resp.headers.len();
             let mut req_headers = HeaderView::empty();
             if let Some(o) = origin {
-                req_headers.insert(ORIGIN, o);
+                req_headers.insert(&KEY_ORIGIN, o);
             }
 
             plugin.on_response(
@@ -400,13 +402,11 @@ mod tests {
                 &mut resp,
             );
 
-            assert!(!resp.headers.contains_key(ACCESS_CONTROL_ALLOW_ORIGIN));
-            assert!(!resp.headers.contains_key(ACCESS_CONTROL_ALLOW_CREDENTIALS));
-            assert!(!resp.headers.contains_key(ACCESS_CONTROL_EXPOSE_HEADERS));
-            // RFC 9110 §12.5.5: origin-dependent policy emits Vary: Origin even on rejected origin
-            assert_eq!(resp.headers.get(VARY).unwrap(), b"Origin");
-            // Only `Vary` was added; nothing else was written.
-            assert_eq!(resp.headers.len_hint(), len_before + 1);
+            assert!(!resp.headers.contains_key(&KEY_ACCESS_CONTROL_ALLOW_ORIGIN));
+            assert!(!resp.headers.contains_key("access-control-allow-credentials"));
+            assert!(!resp.headers.contains_key(&KEY_ACCESS_CONTROL_EXPOSE_HEADERS));
+            assert_eq!(resp.headers.get(&KEY_VARY).unwrap(), b"Origin");
+            assert_eq!(resp.headers.len(), len_before + 1);
         }
     }
 
@@ -414,9 +414,9 @@ mod tests {
     fn test_allowed_origin_writes_only_enabled_headers() {
         let plugin = CorsResponsePlugin::new("cors", "https://app.velda.io", false).unwrap();
 
-        let mut resp = L7Response::empty(StatusCode::OK);
+        let mut resp = L7Response::empty(200);
         let mut req_headers = HeaderView::empty();
-        req_headers.insert(ORIGIN, b"https://app.velda.io");
+        req_headers.insert(&KEY_ORIGIN, b"https://app.velda.io");
 
         plugin.on_response(
             &aurora_engine::RequestState::default(),
@@ -425,12 +425,12 @@ mod tests {
         );
 
         assert_eq!(
-            resp.headers.get(ACCESS_CONTROL_ALLOW_ORIGIN).unwrap(),
+            resp.headers.get(&KEY_ACCESS_CONTROL_ALLOW_ORIGIN).unwrap(),
             b"https://app.velda.io"
         );
-        assert!(!resp.headers.contains_key(ACCESS_CONTROL_ALLOW_CREDENTIALS));
-        assert!(!resp.headers.contains_key(ACCESS_CONTROL_EXPOSE_HEADERS));
-        assert_eq!(resp.headers.get(VARY).unwrap(), b"Origin");
+        assert!(!resp.headers.contains_key("access-control-allow-credentials"));
+        assert!(!resp.headers.contains_key(&KEY_ACCESS_CONTROL_EXPOSE_HEADERS));
+        assert_eq!(resp.headers.get(&KEY_VARY).unwrap(), b"Origin");
     }
 
     #[test]
@@ -446,11 +446,11 @@ mod tests {
         };
 
         let plugin = CorsResponsePlugin::from_config(&cfg).expect("valid config");
-        let mut resp = L7Response::empty(StatusCode::OK);
-        resp.headers.insert(VARY, b"Accept-Encoding");
+        let mut resp = L7Response::empty(200);
+        resp.headers.insert(&KEY_VARY, b"Accept-Encoding");
 
         let mut req_headers = HeaderView::empty();
-        req_headers.insert(ORIGIN, b"https://portal.partner.io");
+        req_headers.insert(&KEY_ORIGIN, b"https://portal.partner.io");
 
         plugin.on_response(
             &aurora_engine::RequestState::default(),
@@ -459,20 +459,22 @@ mod tests {
         );
 
         assert_eq!(
-            resp.headers.get(ACCESS_CONTROL_ALLOW_ORIGIN).unwrap(),
+            resp.headers.get(&KEY_ACCESS_CONTROL_ALLOW_ORIGIN).unwrap(),
             b"https://portal.partner.io"
         );
         assert_eq!(
-            resp.headers.get(ACCESS_CONTROL_ALLOW_CREDENTIALS).unwrap(),
+            resp.headers
+                .get("access-control-allow-credentials")
+                .unwrap(),
             b"true"
         );
         assert_eq!(
-            resp.headers.get(ACCESS_CONTROL_EXPOSE_HEADERS).unwrap(),
+            resp.headers.get(&KEY_ACCESS_CONTROL_EXPOSE_HEADERS).unwrap(),
             b"x-request-id, x-total-count"
         );
         let vary_vals: Vec<_> = resp
             .headers
-            .get_all(VARY)
+            .get_all(&KEY_VARY)
             .map(|v| std::str::from_utf8(v).unwrap())
             .collect();
         assert_eq!(vary_vals, vec!["Accept-Encoding", "Origin"]);

@@ -15,8 +15,6 @@
 //! ```
 
 use aho_corasick::{AhoCorasick, AhoCorasickKind, Anchored, Input, MatchKind, StartKind};
-use bytes::{BufMut, BytesMut};
-use http::{StatusCode, Uri};
 use http::uri::PathAndQuery;
 use aurora_engine::{Action, L7Request, LocalResponse};
 
@@ -253,15 +251,15 @@ fn spans_slice<'a>(
     }
 }
 
-/// Copies `slice` into uninitialized/spare tail of `BytesMut` via SIMD without bounds loops.
 #[inline(always)]
-fn append_simd(dst: &mut BytesMut, src: &[u8]) {
+fn append_simd(dst: &mut Vec<u8>, src: &[u8]) {
     let len = src.len();
     if len == 0 {
         return;
     }
     let old_len = dst.len();
     debug_assert!(dst.capacity() - old_len >= len);
+    // SAFETY: Caller reserves `total_len` upfront; `src` does not alias `dst`.
     unsafe {
         simd_copy_nonoverlapping(src.as_ptr(), dst.as_mut_ptr().add(old_len), len);
         dst.set_len(old_len + len);
@@ -280,11 +278,17 @@ impl PreUpstreamPlugin for UrlRewritePlugin {
     }
 
     fn on_upstream_request(&self, req: &mut L7Request<'_>, _targets: &mut u32) -> Action {
-        let path_bytes = req.uri.path().as_bytes();
-        let query_str = req.uri.query();
-        let query_bytes = query_str.unwrap_or("").as_bytes();
+        let (path_bytes, query_bytes, has_orig_query) = match req.rewrite_uri.as_deref() {
+            Some(rw) => {
+                let raw = rw.as_bytes();
+                match find_byte_simd(raw, b'?') {
+                    Some(q) => (&raw[..q], &raw[q + 1..], true),
+                    None => (raw, b"".as_slice(), false),
+                }
+            }
+            None => (req.path, req.query, !req.query.is_empty()),
+        };
 
-        // 1. Single-pass Aho-Corasick literal path plan (stack spans -> 0 heap alloc for <= 8 matches).
         let mut stack_spans = [PathMatchSpan {
             start: 0,
             end: 0,
@@ -320,7 +324,6 @@ impl PreUpstreamPlugin for UrlRewritePlugin {
             new_path_len = (path_bytes.len() as isize + delta) as usize;
         }
 
-        // 2. Query plan: Keep (+ Aho-Corasick key removal + append) | Drop | Replace.
         let mut kept_query_spans = [(0usize, 0usize); STACK_SPAN_CAP];
         let mut kept_stack_len = 0usize;
         let mut kept_overflow: Vec<(usize, usize)> = Vec::new();
@@ -331,11 +334,11 @@ impl PreUpstreamPlugin for UrlRewritePlugin {
 
         match &self.query_engine {
             CompiledQueryEngine::Drop => {
-                query_changed = query_str.is_some();
+                query_changed = has_orig_query;
             }
             CompiledQueryEngine::Replace(rep) => {
                 let rep_bytes = rep.as_bytes();
-                query_changed = query_str != Some(rep.as_ref());
+                query_changed = !has_orig_query || query_bytes != rep_bytes;
                 query_static_tail = rep_bytes;
                 has_output_query = true;
             }
@@ -373,7 +376,7 @@ impl PreUpstreamPlugin for UrlRewritePlugin {
                             filtered = true;
                         } else if !seg.is_empty() {
                             if kept_query_len > 0 {
-                                kept_query_len += 1; // '&' separator
+                                kept_query_len += 1;
                             }
                             kept_query_len += seg.len();
                             if kept_stack_len < STACK_SPAN_CAP {
@@ -413,12 +416,10 @@ impl PreUpstreamPlugin for UrlRewritePlugin {
             }
         }
 
-        // 3. Zero-allocation fast bypass when neither path nor query changed.
         if !path_changed && !query_changed {
             return Action::Continue;
         }
 
-        // 4. Single contiguous BytesMut allocation assembled with SIMD copy.
         let need_amp_between = kept_query_len > 0 && !query_static_tail.is_empty();
         let total_query_len =
             kept_query_len + usize::from(need_amp_between) + query_static_tail.len();
@@ -429,7 +430,7 @@ impl PreUpstreamPlugin for UrlRewritePlugin {
                 0
             };
 
-        let mut buf = BytesMut::with_capacity(total_len);
+        let mut buf = Vec::with_capacity(total_len);
 
         if path_changed {
             let pe = self
@@ -449,7 +450,7 @@ impl PreUpstreamPlugin for UrlRewritePlugin {
         }
 
         if has_output_query {
-            buf.put_u8(b'?');
+            buf.push(b'?');
             if kept_query_len > 0 {
                 let kspans: &[(usize, usize)] = if kept_overflow.is_empty() {
                     &kept_query_spans[..kept_stack_len]
@@ -458,39 +459,37 @@ impl PreUpstreamPlugin for UrlRewritePlugin {
                 };
                 for (i, &(s, e)) in kspans.iter().enumerate() {
                     if i > 0 {
-                        buf.put_u8(b'&');
+                        buf.push(b'&');
                     }
                     append_simd(&mut buf, &query_bytes[s..e]);
                 }
             }
             if need_amp_between {
-                buf.put_u8(b'&');
+                buf.push(b'&');
             }
             append_simd(&mut buf, query_static_tail);
         }
 
-        let Ok(pq) = PathAndQuery::from_maybe_shared(buf.freeze()) else {
-            return Action::Respond(LocalResponse::json_error(
-                StatusCode::BAD_REQUEST,
+        let Ok(pq) = PathAndQuery::try_from(buf.as_slice()) else {
+            return Action::Respond(LocalResponse::from_static(
+                400,
                 br#"{"error":"bad_request"}"#,
             ));
         };
         if !pq.path().starts_with('/') {
-            return Action::Respond(LocalResponse::json_error(
-                StatusCode::BAD_REQUEST,
+            return Action::Respond(LocalResponse::from_static(
+                400,
                 br#"{"error":"bad_request"}"#,
             ));
         }
 
-        let mut parts = req.uri.clone().into_parts();
-        parts.path_and_query = Some(pq);
-        match Uri::from_parts(parts) {
-            Ok(updated_uri) => {
-                req.uri = updated_uri;
+        match String::from_utf8(buf) {
+            Ok(rewritten) => {
+                req.rewrite_uri = Some(rewritten);
                 Action::Continue
             }
-            Err(_) => Action::Respond(LocalResponse::json_error(
-                StatusCode::BAD_REQUEST,
+            Err(_) => Action::Respond(LocalResponse::from_static(
+                400,
                 br#"{"error":"bad_request"}"#,
             )),
         }
@@ -511,17 +510,22 @@ impl PreUpstreamPlugin for UrlRewritePlugin {
 mod tests {
     use super::*;
     use crate::ingress::url_rewrite::config::PathRewriteRule;
-    use http::{Method, Version};
-    use aurora_engine::{Body, HeaderView};
+    use aurora_engine::{HeaderView, HttpMethod, HttpVersion};
 
-    fn req_with(uri: &str) -> L7Request<'static> {
-        L7Request::new(
-            Method::GET,
-            uri.parse().unwrap(),
-            Version::HTTP_11,
+    fn req_with(uri: &'static str) -> L7Request<'static> {
+        let (path, query) = match uri.split_once('?') {
+            Some((p, q)) => (p.as_bytes(), q.as_bytes()),
+            None => (uri.as_bytes(), b"".as_slice()),
+        };
+        let mut req = L7Request::new(
+            HttpMethod::Get,
+            path,
+            HttpVersion::Http11,
             HeaderView::empty(),
-            Body::Empty,
-        )
+            &[],
+        );
+        req.query = query;
+        req
     }
 
     #[test]
@@ -552,29 +556,26 @@ mod tests {
         .unwrap();
 
         let mut t = 1;
-        // LeftmostLongest selects "/api/v1/legacy" over "/api/v1"
         let mut r1 = req_with("/api/v1/legacy/items");
         assert!(matches!(
             plugin.on_upstream_request(&mut r1, &mut t),
             Action::Continue
         ));
-        assert_eq!(r1.uri.path(), "/modern/items");
+        assert_eq!(r1.rewrite_uri.as_deref(), Some("/modern/items"));
 
-        // Exact literal behavior (no magic boundary trimming)
         let mut r2 = req_with("/api/v1/old/users");
         assert!(matches!(
             plugin.on_upstream_request(&mut r2, &mut t),
             Action::Continue
         ));
-        assert_eq!(r2.uri.path(), "/v2/new/users");
+        assert_eq!(r2.rewrite_uri.as_deref(), Some("/v2/new/users"));
 
-        // No-op request bypasses cleanly
         let mut r3 = req_with("/healthz?a=1");
         assert!(matches!(
             plugin.on_upstream_request(&mut r3, &mut t),
             Action::Continue
         ));
-        assert_eq!(r3.uri.to_string(), "/healthz?a=1");
+        assert_eq!(r3.rewrite_uri, None);
     }
 
     #[test]
@@ -600,14 +601,13 @@ mod tests {
             plugin.on_upstream_request(&mut r1, &mut t),
             Action::Continue
         ));
-        assert_eq!(r1.uri.path(), "/orders");
+        assert_eq!(r1.rewrite_uri.as_deref(), Some("/orders"));
 
-        // Literal replacement of entire "/api/v1" with "" yields "" -> fails missing '/' (no magic '/')
         let mut r2 = req_with("/api/v1");
         match plugin.on_upstream_request(&mut r2, &mut t) {
             Action::Respond(resp) => {
-                assert_eq!(resp.status, StatusCode::BAD_REQUEST);
-                assert_eq!(resp.body.as_slice(), br#"{"error":"bad_request"}"#);
+                assert_eq!(resp.status, 400);
+                assert_eq!(resp.body.as_ref(), br#"{"error":"bad_request"}"#);
             }
             other => panic!("Expected Action::Respond(400 bad_request), got {other:?}"),
         }
@@ -615,7 +615,6 @@ mod tests {
 
     #[test]
     fn test_query_modes_drop_replace_and_aho_remove_params_boundary() {
-        // 1. Replace mode replaces (does not append!)
         let replace_plugin = UrlRewritePlugin::from_config(&PluginConfig {
             id: "url_rewrite".into(),
             kind: "url_rewrite".into(),
@@ -634,9 +633,8 @@ mod tests {
             replace_plugin.on_upstream_request(&mut r1, &mut t),
             Action::Continue
         ));
-        assert_eq!(r1.uri.to_string(), "/items?ver=2");
+        assert_eq!(r1.rewrite_uri.as_deref(), Some("/items?ver=2"));
 
-        // 2. Drop mode clears query completely
         let drop_plugin = UrlRewritePlugin::from_config(&PluginConfig {
             id: "url_rewrite".into(),
             kind: "url_rewrite".into(),
@@ -654,9 +652,8 @@ mod tests {
             drop_plugin.on_upstream_request(&mut r2, &mut t),
             Action::Continue
         ));
-        assert_eq!(r2.uri.to_string(), "/items");
+        assert_eq!(r2.rewrite_uri.as_deref(), Some("/items"));
 
-        // 3. Keep + remove_params + append respects exact key boundaries (`my_token` preserved)
         let filter_plugin = UrlRewritePlugin::from_config(&PluginConfig {
             id: "url_rewrite".into(),
             kind: "url_rewrite".into(),
@@ -674,15 +671,17 @@ mod tests {
             filter_plugin.on_upstream_request(&mut r3, &mut t),
             Action::Continue
         ));
-        assert_eq!(r3.uri.to_string(), "/v2/pay?my_token=ok&flag&edge=1");
+        assert_eq!(
+            r3.rewrite_uri.as_deref(),
+            Some("/v2/pay?my_token=ok&flag&edge=1")
+        );
 
-        // When all original params removed, query_append stands alone without leading '&'
         let mut r4 = req_with("/v1/pay?token=secret");
         assert!(matches!(
             filter_plugin.on_upstream_request(&mut r4, &mut t),
             Action::Continue
         ));
-        assert_eq!(r4.uri.to_string(), "/v2/pay?edge=1");
+        assert_eq!(r4.rewrite_uri.as_deref(), Some("/v2/pay?edge=1"));
     }
 
     #[test]

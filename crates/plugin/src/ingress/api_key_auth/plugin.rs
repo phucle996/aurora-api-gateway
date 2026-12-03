@@ -37,7 +37,6 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use http::header::{HeaderName, HeaderValue};
-use http::StatusCode;
 use aurora_engine::{Action, HeaderKey, L7Request, LocalResponse};
 use aurora_etp::EtpInstance;
 
@@ -120,7 +119,7 @@ impl ApiKeyAuthPlugin {
                 .etp_id
                 .as_deref()
                 .map(|s| s.to_string().into_boxed_str()),
-            header_key: HeaderKey::from_name(hname),
+            header_key: HeaderKey::from_bytes(hname.as_str().as_bytes()),
             strip_prefix: cfg
                 .strip_prefix
                 .as_deref()
@@ -145,7 +144,7 @@ impl ApiKeyAuthPlugin {
 
     #[inline]
     fn extract_raw_key<'a>(&self, req: &'a L7Request<'_>) -> Option<(&'a [u8], bool)> {
-        if let Some(val) = req.headers.get_prehashed(&self.header_key) {
+        if let Some(val) = req.headers.get(&self.header_key) {
             let trimmed = val.trim_ascii();
             if let Some(pfx) = self.strip_prefix.as_deref() {
                 let pfx_b = pfx.as_bytes();
@@ -166,7 +165,8 @@ impl ApiKeyAuthPlugin {
         }
 
         if let Some(qp) = self.query_param.as_deref()
-            && let Some(query_str) = req.uri.query()
+            && !req.query.is_empty()
+            && let Ok(query_str) = std::str::from_utf8(req.query)
         {
             for pair in query_str.split('&') {
                 if let Some((k, v)) = pair.split_once('=')
@@ -191,7 +191,7 @@ impl ApiKeyAuthPlugin {
         headers: Option<&SharedInjectedHeaders>,
     ) {
         if self.hide_credentials && from_header {
-            req.headers.remove(&self.header_key.name);
+            req.headers.remove(&self.header_key);
         }
         if let Some(pairs) = headers {
             apply_injected_slice(req, pairs);
@@ -229,8 +229,8 @@ impl ApiKeyAuthPlugin {
         now: u64,
     ) -> Action {
         let Some((raw_key, from_header)) = self.extract_raw_key(req) else {
-            return Action::Respond(LocalResponse::json_error(
-                StatusCode::UNAUTHORIZED,
+            return Action::Respond(LocalResponse::from_static(
+                401,
                 br#"{"error":"unauthorized"}"#,
             ));
         };
@@ -254,8 +254,8 @@ impl ApiKeyAuthPlugin {
                 &ColdOutcome::Unauthorized,
                 now,
             );
-            Action::Respond(LocalResponse::json_error(
-                StatusCode::UNAUTHORIZED,
+            Action::Respond(LocalResponse::from_static(
+                401,
                 br#"{"error":"unauthorized"}"#,
             ))
         }
@@ -292,9 +292,8 @@ impl ApiKeyAuthPlugin {
 
 #[inline]
 fn apply_injected_slice(req: &mut L7Request<'_>, pairs: &[(HeaderKey, HeaderValue)]) {
-    req.headers.reserve(pairs.len());
     for (key, val) in pairs {
-        req.headers.insert_prehashed(key, val.as_bytes());
+        req.headers.insert(key, val.as_bytes());
     }
 }
 
@@ -330,8 +329,8 @@ impl PreUpstreamPlugin for ApiKeyAuthPlugin {
         if self.fail_open {
             Action::Continue
         } else {
-            Action::Respond(LocalResponse::json_error(
-                StatusCode::BAD_GATEWAY,
+            Action::Respond(LocalResponse::from_static(
+                502,
                 br#"{"error":"upstream_error"}"#,
             ))
         }
@@ -342,14 +341,14 @@ impl PreUpstreamPlugin for ApiKeyAuthPlugin {
 
         let (from_header, fp, tag7, lane_idx) = {
             let Some((raw_key, from_header)) = self.extract_raw_key(req) else {
-                return Some(Action::Respond(LocalResponse::json_error(
-                    StatusCode::UNAUTHORIZED,
+                return Some(Action::Respond(LocalResponse::from_static(
+                    401,
                     br#"{"error":"unauthorized"}"#,
                 )));
             };
             if raw_key.len() > MAX_API_KEY_LEN {
-                return Some(Action::Respond(LocalResponse::json_error(
-                    StatusCode::UNAUTHORIZED,
+                return Some(Action::Respond(LocalResponse::from_static(
+                    401,
                     br#"{"error":"unauthorized"}"#,
                 )));
             }
@@ -359,7 +358,7 @@ impl PreUpstreamPlugin for ApiKeyAuthPlugin {
             (from_header, fp, tag7, lane_idx)
         };
 
-        let now = req.ingress_time_sec();
+        let now = req.state.ingress_time_sec();
         let status = self
             .cache
             .lookup_and_apply_on_lane(lane_idx, fp, tag7, now, |pairs| {
@@ -369,7 +368,7 @@ impl PreUpstreamPlugin for ApiKeyAuthPlugin {
         match status {
             CacheLookupKind::Hit => {
                 if self.hide_credentials && from_header {
-                    req.headers.remove(&self.header_key.name);
+                    req.headers.remove(&self.header_key);
                 }
                 Some(Action::Continue)
             }
@@ -378,12 +377,12 @@ impl PreUpstreamPlugin for ApiKeyAuthPlugin {
                     self.dispatch_stale_revalidation(lane_idx, req, fp, tag7, now);
                 }
                 if self.hide_credentials && from_header {
-                    req.headers.remove(&self.header_key.name);
+                    req.headers.remove(&self.header_key);
                 }
                 Some(Action::Continue)
             }
-            CacheLookupKind::Unauthorized => Some(Action::Respond(LocalResponse::json_error(
-                StatusCode::UNAUTHORIZED,
+            CacheLookupKind::Unauthorized => Some(Action::Respond(LocalResponse::from_static(
+                401,
                 br#"{"error":"unauthorized"}"#,
             ))),
             CacheLookupKind::Miss => {
@@ -408,8 +407,8 @@ impl PreUpstreamPlugin for ApiKeyAuthPlugin {
             let (raw_key, from_header) = match self.extract_raw_key(req) {
                 Some((k, fh)) if k.len() <= MAX_API_KEY_LEN => (k, fh),
                 _ => {
-                    return Action::Respond(LocalResponse::json_error(
-                        StatusCode::UNAUTHORIZED,
+                    return Action::Respond(LocalResponse::from_static(
+                        401,
                         br#"{"error":"unauthorized"}"#,
                     ));
                 }
@@ -421,8 +420,8 @@ impl PreUpstreamPlugin for ApiKeyAuthPlugin {
                 return if self.fail_open {
                     Action::Continue
                 } else {
-                    Action::Respond(LocalResponse::json_error(
-                        StatusCode::BAD_GATEWAY,
+                    Action::Respond(LocalResponse::from_static(
+                        502,
                         br#"{"error":"upstream_error"}"#,
                     ))
                 };
@@ -438,16 +437,16 @@ impl PreUpstreamPlugin for ApiKeyAuthPlugin {
                     self.apply_headers_and_hide(req, from_header, hdrs.as_ref());
                     Action::Continue
                 }
-                ColdOutcome::Unauthorized => Action::Respond(LocalResponse::json_error(
-                    StatusCode::UNAUTHORIZED,
+                ColdOutcome::Unauthorized => Action::Respond(LocalResponse::from_static(
+                    401,
                     br#"{"error":"unauthorized"}"#,
                 )),
                 ColdOutcome::Unavailable => {
                     if self.fail_open {
                         Action::Continue
                     } else {
-                        Action::Respond(LocalResponse::json_error(
-                            StatusCode::BAD_GATEWAY,
+                        Action::Respond(LocalResponse::from_static(
+                            502,
                             br#"{"error":"upstream_error"}"#,
                         ))
                     }
@@ -478,39 +477,40 @@ mod tests {
     use crate::hook::set_current_worker_lane;
     use crate::ingress::api_key_auth::arena::sha256_bytes;
     use crate::ingress::run_pre_upstream_plugins_async;
-    use http::{Method, Uri, Version};
+    use aurora_engine::{HeaderView, HttpMethod, HttpVersion};
+    use aurora_etp::registry::build_instance;
+    use aurora_etp::{EtpEntryConfig, EtpKind, EtpPoolSettings, EtpTransportSecurity};
     use serde_json::json;
     use std::net::SocketAddr;
     use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
-    use aurora_engine::{Body, HeaderView};
-    use aurora_etp::registry::build_instance;
-    use aurora_etp::{EtpEntryConfig, EtpKind, EtpPoolSettings, EtpTransportSecurity};
 
     fn assert_unauthorized(action: Action) {
         match action {
             Action::Respond(resp) => {
-                assert_eq!(resp.status, StatusCode::UNAUTHORIZED);
-                assert_eq!(resp.body.as_slice(), br#"{"error":"unauthorized"}"#);
+                assert_eq!(resp.status, 401);
+                assert_eq!(resp.body.as_ref(), br#"{"error":"unauthorized"}"#);
             }
             other => panic!("Expected Action::Respond(401 unauthorized), got {other:?}"),
         }
     }
 
-    fn make_req(uri_str: &str, headers: &[(&str, &str)], epoch_sec: u64) -> L7Request<'static> {
+    fn make_req<'a>(uri_str: &'a str, headers: &[(&str, &str)], epoch_sec: u64) -> L7Request<'a> {
         let mut ws = HeaderView::empty();
         for &(k, v) in headers {
             ws.insert(k, v.as_bytes());
         }
+        let (path, query) = uri_str.split_once('?').unwrap_or((uri_str, ""));
         let mut req = L7Request::new(
-            Method::GET,
-            uri_str.parse::<Uri>().unwrap(),
-            Version::HTTP_11,
+            HttpMethod::Get,
+            path.as_bytes(),
+            HttpVersion::Http11,
             ws,
-            Body::Empty,
+            &[],
         );
-        req.ingress_time_nanos = epoch_sec * 1_000_000_000;
+        req.query = query.as_bytes();
+        req.state.ingress_time_nanos = epoch_sec * 1_000_000_000;
         req
     }
 
@@ -577,12 +577,8 @@ mod tests {
         ));
         assert_eq!(r2.headers.get("x-tenant-id").unwrap(), b"tenant-a");
 
-        // 3. Query param fallback on 4096-byte key + expiration enforcement
-        let mut r3 = make_req(
-            &format!("/v1/orders?api_key={}", "k".repeat(4096)),
-            &[],
-            1_800_000_400,
-        );
+        let long_uri = format!("/v1/orders?api_key={}", "k".repeat(4096));
+        let mut r3 = make_req(&long_uri, &[], 1_800_000_400);
         assert!(matches!(
             plugin.on_upstream_request(&mut r3, &mut targets),
             Action::Continue

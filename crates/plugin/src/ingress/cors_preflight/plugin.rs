@@ -19,17 +19,22 @@
 use crate::config::PluginConfig;
 use http::header::{
     ACCESS_CONTROL_ALLOW_CREDENTIALS, ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS,
-    ACCESS_CONTROL_ALLOW_ORIGIN, ACCESS_CONTROL_MAX_AGE, ACCESS_CONTROL_REQUEST_HEADERS,
-    ACCESS_CONTROL_REQUEST_METHOD, CONTENT_LENGTH, HeaderName, ORIGIN, VARY,
+    ACCESS_CONTROL_MAX_AGE, CONTENT_LENGTH, HeaderName, VARY,
 };
-use http::{HeaderValue, Method, StatusCode};
-use aurora_engine::{Action, L7Request, LocalResponse};
+use http::HeaderValue;
+use aurora_engine::{Action, HeaderKey, HttpMethod, L7Request, LocalResponse};
 
 use crate::capability::{AccessLevel, Direction, PluginCapability, SupportedProtocols};
 use crate::error::PluginError;
 use crate::ingress::PreRoutePlugin;
 
 use super::origin::OriginPattern;
+
+const ORIGIN_KEY: HeaderKey = HeaderKey::from_static("origin");
+const ACRM_KEY: HeaderKey = HeaderKey::from_static("access-control-request-method");
+const ACRH_KEY: HeaderKey = HeaderKey::from_static("access-control-request-headers");
+const ACAO_KEY: HeaderKey = HeaderKey::from_static("access-control-allow-origin");
+const ACAH_KEY: HeaderKey = HeaderKey::from_static("access-control-allow-headers");
 
 /// Compact bitmask for O(1) single-instruction HTTP method validation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -195,8 +200,7 @@ impl CorsPreflightPlugin {
     #[cold]
     #[inline(never)]
     fn handle_preflight(&self, req: &mut L7Request<'_>) -> Action {
-        // 2. Must contain Origin header (RFC 6454)
-        let Some(origin_val) = req.headers.get(ORIGIN) else {
+        let Some(origin_val) = req.headers.get(&ORIGIN_KEY) else {
             return Action::Continue;
         };
 
@@ -204,8 +208,7 @@ impl CorsPreflightPlugin {
             return Action::Continue;
         };
 
-        // 3. Must contain Access-Control-Request-Method header (W3C CORS preflight marker)
-        let Some(req_method_val) = req.headers.get(ACCESS_CONTROL_REQUEST_METHOD) else {
+        let Some(req_method_val) = req.headers.get(&ACRM_KEY) else {
             return Action::Continue;
         };
 
@@ -213,27 +216,24 @@ impl CorsPreflightPlugin {
             return Action::Continue;
         };
 
-        // 4. Validate requested HTTP method via bitmask ($O(1)$ single-instruction check)
         let req_mask = MethodMask::parse_token(req_method_str);
         if (self.allowed_methods_mask & req_mask) == 0 {
-            return Action::Respond(LocalResponse::json_error(
-                StatusCode::FORBIDDEN,
+            return Action::Respond(LocalResponse::from_static(
+                403,
                 br#"{"error":"forbidden"}"#,
             ));
         }
 
-        // 5. Validate Origin against allowed patterns
         let is_allowed =
             self.allow_all_origins || self.allowed_origins.iter().any(|p| p.matches(origin_str));
 
         if !is_allowed {
-            return Action::Respond(LocalResponse::json_error(
-                StatusCode::FORBIDDEN,
+            return Action::Respond(LocalResponse::from_static(
+                403,
                 br#"{"error":"forbidden"}"#,
             ));
         }
 
-        // 6. Emit bypass directives directly into phase buffer (stack scratch <= 512B; cold Vec only above)
         let mut orig_stack = [0u8; 512];
         let mut orig_heap = Vec::new();
         let orig_need_slice: Option<&[u8]> = if self.allow_credentials || !self.allow_all_origins {
@@ -252,7 +252,7 @@ impl CorsPreflightPlugin {
         let mut req_hdr_heap = Vec::new();
         let req_headers_slice: Option<&[u8]> = if self.allow_all_headers {
             req.headers
-                .get(ACCESS_CONTROL_REQUEST_HEADERS)
+                .get(&ACRH_KEY)
                 .map(|v| {
                     if v.len() <= req_hdr_stack.len() {
                         req_hdr_stack[..v.len()].copy_from_slice(v);
@@ -267,23 +267,21 @@ impl CorsPreflightPlugin {
         };
 
         for (k, v) in &self.base_headers {
-            req.headers.insert_bypass(k, v.as_bytes());
+            req.headers.insert_bypass(k.as_str(), v.as_bytes());
         }
 
         if let Some(orig) = orig_need_slice {
-            req.headers
-                .insert_bypass(ACCESS_CONTROL_ALLOW_ORIGIN, orig);
+            req.headers.insert_bypass(&ACAO_KEY, orig);
         } else {
             req.headers
                 .insert_bypass_static(b"access-control-allow-origin", b"*");
         }
 
         if let Some(rh) = req_headers_slice {
-            req.headers
-                .insert_bypass(ACCESS_CONTROL_ALLOW_HEADERS, rh);
+            req.headers.insert_bypass(&ACAH_KEY, rh);
         }
 
-        Action::Respond(LocalResponse::empty(StatusCode::NO_CONTENT))
+        Action::Respond(LocalResponse::empty(204))
     }
 }
 
@@ -300,8 +298,7 @@ impl PreRoutePlugin for CorsPreflightPlugin {
 
     #[inline]
     fn on_request(&self, req: &mut L7Request<'_>) -> Action {
-        // 1. Fast path: Must be HTTP OPTIONS method
-        if req.method != Method::OPTIONS {
+        if req.method != HttpMethod::Options {
             return Action::Continue;
         }
         self.handle_preflight(req)
@@ -326,18 +323,15 @@ impl PreRoutePlugin for CorsPreflightPlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use http::{Uri, Version};
     use serde_json::json;
-    use aurora_engine::{Body, HeaderView};
+    use aurora_engine::{HeaderView, HttpVersion};
 
-    fn build_request(method: Method, uri: &str, headers: HeaderView<'static>) -> L7Request<'static> {
-        L7Request::new(
-            method,
-            uri.parse::<Uri>().unwrap(),
-            Version::HTTP_11,
-            headers,
-            Body::Empty,
-        )
+    fn build_request(
+        method: HttpMethod,
+        path: &'static [u8],
+        headers: HeaderView<'static>,
+    ) -> L7Request<'static> {
+        L7Request::new(method, path, HttpVersion::Http11, headers, &[])
     }
 
     #[test]
@@ -353,40 +347,42 @@ mod tests {
         );
 
         let mut headers = HeaderView::empty();
-        headers.insert(ORIGIN, b"https://app.velda.io");
-        headers.insert(ACCESS_CONTROL_REQUEST_METHOD, b"POST");
+        headers.insert("origin", b"https://app.velda.io");
+        headers.insert("access-control-request-method", b"POST");
         headers.insert(
-            ACCESS_CONTROL_REQUEST_HEADERS,
+            "access-control-request-headers",
             b"Authorization, Content-Type",
         );
 
-        let mut req = build_request(Method::OPTIONS, "/api/v1/orders", headers);
+        let mut req = build_request(HttpMethod::Options, b"/api/v1/orders", headers);
         let action = plugin.on_request(&mut req);
 
         match action {
             Action::Respond(resp) => {
-                assert_eq!(resp.status, StatusCode::NO_CONTENT);
+                assert_eq!(resp.status, 204);
                 assert_eq!(
-                    req.headers.bypass_get(ACCESS_CONTROL_ALLOW_ORIGIN).unwrap(),
+                    req.headers.bypass_get("access-control-allow-origin").unwrap(),
                     b"https://app.velda.io"
                 );
                 assert_eq!(
-                    req.headers.bypass_get(ACCESS_CONTROL_ALLOW_METHODS).unwrap(),
+                    req.headers
+                        .bypass_get("access-control-allow-methods")
+                        .unwrap(),
                     b"GET, POST, PUT, OPTIONS"
                 );
                 assert_eq!(
                     req.headers
-                        .bypass_get(ACCESS_CONTROL_ALLOW_CREDENTIALS)
+                        .bypass_get("access-control-allow-credentials")
                         .unwrap(),
                     b"true"
                 );
                 assert_eq!(
-                    req.headers.bypass_get(ACCESS_CONTROL_MAX_AGE).unwrap(),
+                    req.headers.bypass_get("access-control-max-age").unwrap(),
                     b"86400"
                 );
-                assert_eq!(req.headers.bypass_get(CONTENT_LENGTH).unwrap(), b"0");
+                assert_eq!(req.headers.bypass_get("content-length").unwrap(), b"0");
                 assert_eq!(
-                    req.headers.bypass_get(VARY).unwrap(),
+                    req.headers.bypass_get("vary").unwrap(),
                     b"Origin, Access-Control-Request-Method, Access-Control-Request-Headers"
                 );
             }
@@ -407,15 +403,15 @@ mod tests {
         );
 
         let mut headers = HeaderView::empty();
-        headers.insert(ORIGIN, b"https://malicious.evil.com");
-        headers.insert(ACCESS_CONTROL_REQUEST_METHOD, b"POST");
+        headers.insert("origin", b"https://malicious.evil.com");
+        headers.insert("access-control-request-method", b"POST");
 
-        let mut req = build_request(Method::OPTIONS, "/api/v1/orders", headers);
+        let mut req = build_request(HttpMethod::Options, b"/api/v1/orders", headers);
         let action = plugin.on_request(&mut req);
         match action {
             Action::Respond(resp) => {
-                assert_eq!(resp.status, StatusCode::FORBIDDEN);
-                assert_eq!(resp.body.as_slice(), br#"{"error":"forbidden"}"#);
+                assert_eq!(resp.status, 403);
+                assert_eq!(resp.body.as_ref(), br#"{"error":"forbidden"}"#);
             }
             other => panic!("Expected Action::Respond(403 Forbidden), got {:?}", other),
         }
@@ -434,16 +430,15 @@ mod tests {
         );
 
         let mut headers = HeaderView::empty();
-        headers.insert(ORIGIN, b"https://app.velda.io");
-        // Requested method DELETE is not in allowed methods (GET, POST, OPTIONS)
-        headers.insert(ACCESS_CONTROL_REQUEST_METHOD, b"DELETE");
+        headers.insert("origin", b"https://app.velda.io");
+        headers.insert("access-control-request-method", b"DELETE");
 
-        let mut req = build_request(Method::OPTIONS, "/api/v1/orders", headers);
+        let mut req = build_request(HttpMethod::Options, b"/api/v1/orders", headers);
         let action = plugin.on_request(&mut req);
         match action {
             Action::Respond(resp) => {
-                assert_eq!(resp.status, StatusCode::FORBIDDEN);
-                assert_eq!(resp.body.as_slice(), br#"{"error":"forbidden"}"#);
+                assert_eq!(resp.status, 403);
+                assert_eq!(resp.body.as_ref(), br#"{"error":"forbidden"}"#);
             }
             other => panic!("Expected Action::Respond(403 Forbidden), got {:?}", other),
         }
@@ -462,22 +457,22 @@ mod tests {
         );
 
         let mut headers = HeaderView::empty();
-        headers.insert(ORIGIN, b"https://external.org");
-        headers.insert(ACCESS_CONTROL_REQUEST_METHOD, b"GET");
+        headers.insert("origin", b"https://external.org");
+        headers.insert("access-control-request-method", b"GET");
 
-        let mut req = build_request(Method::OPTIONS, "/public/data", headers);
+        let mut req = build_request(HttpMethod::Options, b"/public/data", headers);
         let action = plugin.on_request(&mut req);
 
         match action {
             Action::Respond(resp) => {
-                assert_eq!(resp.status, StatusCode::NO_CONTENT);
+                assert_eq!(resp.status, 204);
                 assert_eq!(
-                    req.headers.bypass_get(ACCESS_CONTROL_ALLOW_ORIGIN).unwrap(),
+                    req.headers.bypass_get("access-control-allow-origin").unwrap(),
                     b"*"
                 );
                 assert!(req
                     .headers
-                    .bypass_get(ACCESS_CONTROL_ALLOW_CREDENTIALS)
+                    .bypass_get("access-control-allow-credentials")
                     .is_none());
             }
             _ => panic!("Expected Action::Respond(204 No Content), got {:?}", action),
@@ -496,15 +491,13 @@ mod tests {
             None,
         );
 
-        // OPTIONS request without Origin header (e.g. cURL -X OPTIONS)
         let headers = HeaderView::empty();
-        let mut req = build_request(Method::OPTIONS, "*", headers);
+        let mut req = build_request(HttpMethod::Options, b"*", headers);
         assert!(matches!(plugin.on_request(&mut req), Action::Continue));
 
-        // OPTIONS request with Origin but missing Access-Control-Request-Method
         let mut headers2 = HeaderView::empty();
-        headers2.insert(ORIGIN, b"https://app.velda.io");
-        let mut req2 = build_request(Method::OPTIONS, "/api/v1/orders", headers2);
+        headers2.insert("origin", b"https://app.velda.io");
+        let mut req2 = build_request(HttpMethod::Options, b"/api/v1/orders", headers2);
         assert!(matches!(plugin.on_request(&mut req2), Action::Continue));
     }
 
@@ -521,8 +514,8 @@ mod tests {
         );
 
         let mut headers = HeaderView::empty();
-        headers.insert(ORIGIN, b"https://app.velda.io");
-        let mut req = build_request(Method::GET, "/api/v1/orders", headers);
+        headers.insert("origin", b"https://app.velda.io");
+        let mut req = build_request(HttpMethod::Get, b"/api/v1/orders", headers);
         assert!(matches!(plugin.on_request(&mut req), Action::Continue));
     }
 

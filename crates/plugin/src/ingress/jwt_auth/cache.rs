@@ -919,7 +919,6 @@ mod tests {
     };
     use super::*;
     use crate::hook::set_current_worker_lane;
-    use http::header::HeaderName;
 
     #[test]
     fn test_control_header_and_bucket_cacheline_geometry() {
@@ -1069,7 +1068,7 @@ mod tests {
         let fp_forbid = cache.token_to_u128(tok_forbid);
 
         let headers: Arc<[(HeaderKey, HeaderValue)]> = Arc::from([(
-            HeaderKey::from_name(HeaderName::from_static("x-user-id")),
+            HeaderKey::from_static("x-user-id"),
             HeaderValue::from_static("usr_42"),
         )]);
 
@@ -1102,7 +1101,7 @@ mod tests {
 
         // Re-populate active entries at current time before testing rolling overlap
         let headers2: Arc<[(HeaderKey, HeaderValue)]> = Arc::from([(
-            HeaderKey::from_name(HeaderName::from_static("x-user-id")),
+            HeaderKey::from_static("x-user-id"),
             HeaderValue::from_static("usr_42"),
         )]);
         cache.insert_valid(fp_ok, now + 100, Some(headers2), now, k1_tag, &table1);

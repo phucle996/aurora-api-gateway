@@ -102,7 +102,7 @@ impl LoadedPlugin {
     }
 
     /// Attaches traffic-worker watchdog heartbeats to background management plugins.
-    pub fn attach_worker_heartbeats(&self, heartbeats: Arc<aurora_engine::WorkerHeartbeats>) {
+    pub fn attach_worker_heartbeats(&self, heartbeats: Arc<crate::background::WorkerHeartbeats>) {
         if let Self::Background(p) = self {
             p.attach_worker_heartbeats(heartbeats);
         }

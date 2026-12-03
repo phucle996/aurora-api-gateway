@@ -6,7 +6,6 @@
 
 use crate::config::PluginConfig;
 use aurora_engine::{Action, L7Request, LocalResponse};
-use http::StatusCode;
 
 use crate::capability::{AccessLevel, PluginCapability, SupportedProtocols};
 use crate::error::PluginError;
@@ -86,36 +85,28 @@ impl PreRoutePlugin for ResourceLimitPlugin {
     }
 
     fn on_request(&self, req: &mut L7Request<'_>) -> Action {
-        // 1. Inspect Full URI Length: Authority + Path + Query String
-        // Fully evaluates absolute-form URIs (RFC 9112 §3.2.2) to prevent authority smuggling
-        let uri_len = req
-            .uri
-            .path_and_query()
-            .map_or_else(|| req.uri.path().len(), |pq| pq.as_str().len())
-            + req.uri.authority().map_or(0, |a| a.as_str().len());
+        let query_len = if req.query.is_empty() {
+            0
+        } else {
+            1 + req.query.len()
+        };
+        let uri_len = req.host.len() + req.path.len() + query_len;
 
         if uri_len > self.limits.max_uri_length {
-            return Action::Respond(LocalResponse::json_error(
-                StatusCode::URI_TOO_LONG,
+            return Action::Respond(LocalResponse::from_static(
+                414,
                 br#"{"error":"uri_too_long"}"#,
             ));
         }
 
-        // 2. Inspect Header Count
-        // Prevents header bombing and guarantees bounded execution time in subsequent loop
         let header_count = req.headers.len();
         if header_count > self.limits.max_headers_count {
-            return Action::Respond(LocalResponse::json_error(
-                StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
+            return Action::Respond(LocalResponse::from_static(
+                431,
                 br#"{"error":"header_fields_too_large"}"#,
             ));
         }
 
-        // 3. Branch-Minimized Single-Pass Inspection of Headers:
-        // - Tracks total wire framing bytes (name + ": " + val + "\r\n")
-        // - Defends against Header Name Bombing (name_len > max_single_header_bytes)
-        // - Defends against Multi-Value Header Fragmentation Bypass by aggregating consecutive values of the same key
-        // - Employs branchless CMOV (.max) inside loop, deferring threshold check to a single bitwise OR test
         let mut prev_name: Option<&[u8]> = None;
         let mut current_key_val_bytes = 0usize;
         let mut max_single_header_seen = 0usize;
@@ -125,15 +116,11 @@ impl PreRoutePlugin for ResourceLimitPlugin {
             let name_len = name.len();
             let val_len = val.len();
 
-            // Wire framing estimate: name + ": " (2 bytes) + value + "\r\n" (2 bytes)
             total_header_bytes += name_len + val_len + 4;
-
-            // Header name itself cannot exceed single header threshold (Anti-Name-Bombing)
             max_single_header_seen = max_single_header_seen.max(name_len);
 
             if prev_name.is_some_and(|prev| prev.eq_ignore_ascii_case(name)) {
-                // Fragmented header split across multiple lines: accumulate combined logical value
-                current_key_val_bytes += val_len + 2; // +2 for ", " delimiter in logical join
+                current_key_val_bytes += val_len + 2;
             } else {
                 prev_name = Some(name);
                 current_key_val_bytes = val_len;
@@ -144,8 +131,8 @@ impl PreRoutePlugin for ResourceLimitPlugin {
         if (max_single_header_seen > self.limits.max_single_header_bytes)
             | (total_header_bytes > self.limits.max_header_bytes)
         {
-            return Action::Respond(LocalResponse::json_error(
-                StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
+            return Action::Respond(LocalResponse::from_static(
+                431,
                 br#"{"error":"header_fields_too_large"}"#,
             ));
         }
@@ -167,28 +154,36 @@ impl PreRoutePlugin for ResourceLimitPlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use http::{Method, Uri, Version};
+    use aurora_engine::{HeaderView, HttpMethod, HttpVersion};
     use serde_json::json;
-    use aurora_engine::{Body, HeaderView};
 
     fn build_test_request(
-        path_and_query: &str,
+        raw: &'static str,
         headers: HeaderView<'static>,
     ) -> L7Request<'static> {
-        L7Request::new(
-            Method::GET,
-            path_and_query.parse::<Uri>().unwrap(),
-            Version::HTTP_11,
-            headers,
-            Body::Empty,
-        )
+        let (host, rest) = if let Some(after) = raw.strip_prefix("http://") {
+            match after.find('/') {
+                Some(idx) => (&after.as_bytes()[..idx], &after[idx..]),
+                None => (after.as_bytes(), "/"),
+            }
+        } else {
+            (b"".as_slice(), raw)
+        };
+        let (path, query) = match rest.split_once('?') {
+            Some((p, q)) => (p.as_bytes(), q.as_bytes()),
+            None => (rest.as_bytes(), b"".as_slice()),
+        };
+        let mut req = L7Request::new(HttpMethod::Get, path, HttpVersion::Http11, headers, &[]);
+        req.host = host;
+        req.query = query;
+        req
     }
 
     fn assert_uri_too_long(action: Action) {
         match action {
             Action::Respond(resp) => {
-                assert_eq!(resp.status, StatusCode::URI_TOO_LONG);
-                assert_eq!(resp.body.as_slice(), br#"{"error":"uri_too_long"}"#);
+                assert_eq!(resp.status, 414);
+                assert_eq!(resp.body.as_ref(), br#"{"error":"uri_too_long"}"#);
             }
             other => panic!("Expected Action::Respond(414 uri_too_long), got {other:?}"),
         }
@@ -197,9 +192,9 @@ mod tests {
     fn assert_header_fields_too_large(action: Action) {
         match action {
             Action::Respond(resp) => {
-                assert_eq!(resp.status, StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE);
+                assert_eq!(resp.status, 431);
                 assert_eq!(
-                    resp.body.as_slice(),
+                    resp.body.as_ref(),
                     br#"{"error":"header_fields_too_large"}"#
                 );
             }

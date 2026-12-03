@@ -22,7 +22,7 @@ use std::time::Duration;
 use http::Method;
 use aurora_engine::HeaderKey;
 use aurora_engine::lut::HttpMethod;
-use aurora_engine::{Action, Body, L7Request, LocalResponse};
+use aurora_engine::{Action, L7Request, LocalResponse};
 
 use crate::capability::{AccessLevel, PluginCapability, SupportedProtocols};
 use crate::config::PluginConfig;
@@ -116,7 +116,7 @@ impl HttpCacheLookupPlugin {
     ) -> Self {
         let mut method_mask = 0u16;
         for m in &config.cacheable_methods {
-            let hm = HttpMethod::from_http_method(m);
+            let hm = HttpMethod::from_bytes(m.as_str().as_bytes());
             if hm != HttpMethod::Unknown {
                 method_mask |= 1u16 << (hm as u8);
             }
@@ -208,14 +208,14 @@ impl PreUpstreamPlugin for HttpCacheLookupPlugin {
             return Action::Continue;
         }
 
-        let has_auth = req.headers.contains_prehashed(&KEY_AUTHORIZATION);
+        let has_auth = req.headers.contains_key(&KEY_AUTHORIZATION);
         let bypass_auth =
             has_auth && self.config.bypass_authenticated_requests && !self.auth_in_key;
 
         let key_hash =
             self.storage
                 .route_key_hash(&req.state, &req.headers, &self.compiled_key_headers);
-        let accept_encoding = req.headers.get_prehashed(&KEY_ACCEPT_ENCODING);
+        let accept_encoding = req.headers.get(&KEY_ACCEPT_ENCODING);
 
         match self.storage.lookup_variant(
             key_hash,
@@ -232,15 +232,15 @@ impl PreUpstreamPlugin for HttpCacheLookupPlugin {
                 has_variants,
             } => {
                 if let Some(ct) = content_type {
-                    req.headers.insert_bypass(KEY_CONTENT_TYPE.clone(), ct.as_bytes());
+                    req.headers.insert_bypass(&KEY_CONTENT_TYPE, ct.as_bytes());
                 }
                 req.headers
-                    .insert_bypass_u64(KEY_CONTENT_LENGTH.clone(), payload.len() as u64);
-                req.headers.insert_bypass_u64(KEY_AGE.clone(), age_secs);
+                    .insert_bypass_u64(&KEY_CONTENT_LENGTH, payload.len() as u64);
+                req.headers.insert_bypass_u64(&KEY_AGE, age_secs);
                 req.headers.insert_bypass_static(b"x-cache", b"HIT");
                 if let Some(enc) = encoding {
                     req.headers
-                        .insert_bypass(KEY_CONTENT_ENCODING.clone(), enc.as_bytes());
+                        .insert_bypass(&KEY_CONTENT_ENCODING, enc.as_bytes());
                     req.headers
                         .insert_bypass_static(b"vary", b"Accept-Encoding");
                 } else if has_variants || !self.preferred_encodings.is_empty() {
@@ -248,11 +248,7 @@ impl PreUpstreamPlugin for HttpCacheLookupPlugin {
                         .insert_bypass_static(b"vary", b"Accept-Encoding");
                 }
 
-                Action::Respond(LocalResponse::new(
-                    status,
-                    req.version,
-                    Body::Bytes(payload),
-                ))
+                Action::Respond(LocalResponse::from_vec(status.as_u16(), payload.to_vec()))
             }
             LookupOutcome::AuthBypass | LookupOutcome::Miss => Action::Continue,
         }
@@ -270,28 +266,25 @@ impl PreUpstreamPlugin for HttpCacheLookupPlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aurora_engine::HeaderView;
-    use http::HeaderValue;
-    use crate::http_cache::{CompressedVariants, StoreBytesParams, X_CACHE};
+    use std::borrow::Cow;
+    use aurora_engine::{HeaderView, HttpVersion, L7Response};
+    use bytes::Bytes;
+    use http::{HeaderValue, StatusCode};
+    use crate::http_cache::{CompressedVariants, StoreBytesParams};
     use crate::egress::PostResponsePlugin;
     use crate::egress::http_cache_store::{HttpCacheStoreConfig, HttpCacheStorePlugin};
-    use aurora_engine::L7Response;
-    use bytes::Bytes;
-    use http::{StatusCode, Uri, Version};
 
-    fn make_req(route_id: u16, method: Method, headers: Vec<(&str, &str)>) -> L7Request<'static> {
+    fn make_req(
+        route_id: u16,
+        method: HttpMethod,
+        headers: Vec<(&str, &str)>,
+    ) -> L7Request<'static> {
         let mut ws = HeaderView::empty();
         for (k, v) in headers {
             ws.insert(k, v.as_bytes());
         }
-        let mut req = L7Request::new(
-            method,
-            Uri::from_static("/ignored"),
-            Version::HTTP_11,
-            ws,
-            Body::Empty,
-        );
-        req.state.set_route(route_id);
+        let mut req = L7Request::new(method, b"/ignored", HttpVersion::Http11, ws, &[]);
+        req.state.route_id = route_id;
         req
     }
 
@@ -478,42 +471,43 @@ mod tests {
 
         let mut target_upstream = 0u32;
 
-        // 1. Initial lookup misses -> forwards to upstream.
-        let mut req_a = make_req(10, Method::GET, vec![("x-tenant-id", "acme")]);
+        let mut req_a = make_req(10, HttpMethod::Get, vec![("x-tenant-id", "acme")]);
         assert!(
             lookup
                 .on_upstream_request(&mut req_a, &mut target_upstream)
                 .is_continue()
         );
 
-        // 2. Upstream returns plain-text compressible JSON -> store populates raw + variants.
         let json_body = "{\"items\":[1,2,3,4,5],\"padding\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}";
-        let mut upstream_resp = L7Response::from_bytes(StatusCode::OK, json_body.as_bytes());
+        let mut upstream_resp = L7Response::new(
+            200,
+            HttpVersion::Http11,
+            HeaderView::empty(),
+            Cow::Borrowed(json_body.as_bytes()),
+        );
         upstream_resp
             .headers
-            .insert(http::header::CONTENT_TYPE, b"application/json");
+            .insert("content-type", b"application/json");
         store.on_response(&req_a.state, &req_a.headers, &mut upstream_resp);
-        assert_eq!(upstream_resp.headers.get(&X_CACHE).unwrap(), b"MISS");
+        assert_eq!(upstream_resp.headers.get("x-cache").unwrap(), b"MISS");
 
-        // 3. Client without Accept-Encoding hits raw plain text via Action::Respond.
-        let mut req_plain = make_req(10, Method::GET, vec![("x-tenant-id", "acme")]);
+        let mut req_plain = make_req(10, HttpMethod::Get, vec![("x-tenant-id", "acme")]);
         match lookup.on_upstream_request(&mut req_plain, &mut target_upstream) {
             Action::Respond(resp) => {
-                assert_eq!(resp.status, StatusCode::OK);
-                assert_eq!(req_plain.headers.bypass_get(&X_CACHE).unwrap(), b"HIT");
+                assert_eq!(resp.status, 200);
+                assert_eq!(req_plain.headers.bypass_get("x-cache").unwrap(), b"HIT");
                 assert!(req_plain
                     .headers
-                    .bypass_get(http::header::CONTENT_ENCODING)
+                    .bypass_get("content-encoding")
                     .is_none());
-                assert_eq!(resp.body.as_slice(), json_body.as_bytes());
+                assert_eq!(resp.body.as_ref(), json_body.as_bytes());
             }
             other => panic!("expected Action::Respond on HIT, got {other:?}"),
         }
 
-        // 4. Client accepting br + gzip + zstd selects `gzip` per configured priority order [Gzip, Brotli].
         let mut req_enc = make_req(
             10,
-            Method::GET,
+            HttpMethod::Get,
             vec![
                 ("x-tenant-id", "acme"),
                 ("accept-encoding", "zstd, br, gzip"),
@@ -521,22 +515,22 @@ mod tests {
         );
         match lookup.on_upstream_request(&mut req_enc, &mut target_upstream) {
             Action::Respond(resp) => {
-                assert_eq!(req_enc.headers.bypass_get(&X_CACHE).unwrap(), b"HIT");
+                assert_eq!(req_enc.headers.bypass_get("x-cache").unwrap(), b"HIT");
                 assert_eq!(
                     req_enc
                         .headers
-                        .bypass_get(http::header::CONTENT_ENCODING)
+                        .bypass_get("content-encoding")
                         .unwrap(),
                     b"gzip"
                 );
                 assert_eq!(
-                    req_enc.headers.bypass_get(http::header::VARY).unwrap(),
+                    req_enc.headers.bypass_get("vary").unwrap(),
                     b"Accept-Encoding"
                 );
                 assert_eq!(
                     req_enc
                         .headers
-                        .bypass_get(http::header::CONTENT_LENGTH)
+                        .bypass_get("content-length")
                         .unwrap(),
                     resp.body.len().to_string().as_bytes()
                 );
@@ -544,14 +538,13 @@ mod tests {
             other => panic!("expected Action::Respond on HIT, got {other:?}"),
         }
 
-        // 5. Different tenant (`globex`) or different route (`11`) must miss (isolated cache keys).
-        let mut req_other_tenant = make_req(10, Method::GET, vec![("x-tenant-id", "globex")]);
+        let mut req_other_tenant = make_req(10, HttpMethod::Get, vec![("x-tenant-id", "globex")]);
         assert!(
             lookup
                 .on_upstream_request(&mut req_other_tenant, &mut target_upstream)
                 .is_continue()
         );
-        let mut req_other_route = make_req(11, Method::GET, vec![("x-tenant-id", "acme")]);
+        let mut req_other_route = make_req(11, HttpMethod::Get, vec![("x-tenant-id", "acme")]);
         assert!(
             lookup
                 .on_upstream_request(&mut req_other_route, &mut target_upstream)
@@ -585,9 +578,8 @@ mod tests {
             Arc::clone(&storage),
         );
 
-        let req_no_ae = make_req(5, Method::GET, vec![]);
+        let req_no_ae = make_req(5, HttpMethod::Get, vec![]);
         let hash = storage.route_key_hash(&req_no_ae.state, &req_no_ae.headers, &[]);
-        // Seed slot with zstd only (no raw plain-text variant).
         storage.store_bytes(StoreBytesParams {
             hash,
             status: StatusCode::OK,
@@ -606,8 +598,7 @@ mod tests {
             },
         );
 
-        // Client without Accept-Encoding -> cannot use compressed variant and !has_raw -> MISS!
-        let mut req_miss = make_req(5, Method::GET, vec![]);
+        let mut req_miss = make_req(5, HttpMethod::Get, vec![]);
         let mut upstream = 0u32;
         assert!(
             lookup
@@ -615,35 +606,38 @@ mod tests {
                 .is_continue()
         );
 
-        // Upstream responds with uncompressed plain text -> egress fills raw into the slot.
-        let mut resp = L7Response::from_bytes(StatusCode::OK, b"plain-text-payload".as_slice());
-        resp.headers.insert(http::header::CONTENT_TYPE, b"text/plain");
+        let mut resp = L7Response::new(
+            200,
+            HttpVersion::Http11,
+            HeaderView::empty(),
+            Cow::Borrowed(b"plain-text-payload".as_slice()),
+        );
+        resp.headers.insert("content-type", b"text/plain");
         store.on_response(&req_miss.state, &req_miss.headers, &mut resp);
 
-        // Next client without Accept-Encoding gets HIT with plain text, while zstd stays intact!
-        let mut req_hit_raw = make_req(5, Method::GET, vec![]);
+        let mut req_hit_raw = make_req(5, HttpMethod::Get, vec![]);
         match lookup.on_upstream_request(&mut req_hit_raw, &mut upstream) {
             Action::Respond(hit) => {
                 assert!(req_hit_raw
                     .headers
-                    .bypass_get(http::header::CONTENT_ENCODING)
+                    .bypass_get("content-encoding")
                     .is_none());
-                assert_eq!(hit.body.as_slice(), b"plain-text-payload");
+                assert_eq!(hit.body.as_ref(), b"plain-text-payload");
             }
             other => panic!("expected raw HIT, got {other:?}"),
         }
 
-        let mut req_hit_zstd = make_req(5, Method::GET, vec![("accept-encoding", "zstd")]);
+        let mut req_hit_zstd = make_req(5, HttpMethod::Get, vec![("accept-encoding", "zstd")]);
         match lookup.on_upstream_request(&mut req_hit_zstd, &mut upstream) {
             Action::Respond(hit) => {
                 assert_eq!(
                     req_hit_zstd
                         .headers
-                        .bypass_get(http::header::CONTENT_ENCODING)
+                        .bypass_get("content-encoding")
                         .unwrap(),
                     b"zstd"
                 );
-                assert_eq!(hit.body.as_slice(), b"zstd-bytes");
+                assert_eq!(hit.body.as_ref(), b"zstd-bytes");
             }
             other => panic!("expected zstd HIT, got {other:?}"),
         }

@@ -15,12 +15,70 @@
 
 use std::future::Future;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
-use aurora_engine::{
-    LaneTaskLoad, create_lane_task_load, register_task_weight, select_lightest_lane,
-    try_register_task_weight, unregister_task_weight,
-};
+
+#[repr(C, align(64))]
+#[derive(Debug)]
+pub struct LaneTaskLoad {
+    pub active_weight: AtomicU32,
+    pub active_tasks: AtomicU32,
+}
+
+#[inline]
+pub const fn create_lane_task_load() -> LaneTaskLoad {
+    LaneTaskLoad {
+        active_weight: AtomicU32::new(0),
+        active_tasks: AtomicU32::new(0),
+    }
+}
+
+#[inline(always)]
+fn register_task_weight(load: &LaneTaskLoad, task_weight: u8) {
+    load.active_tasks.fetch_add(1, Ordering::AcqRel);
+    if task_weight > 0 {
+        load.active_weight
+            .fetch_add(task_weight as u32, Ordering::AcqRel);
+    }
+}
+
+#[inline(always)]
+fn try_register_task_weight(load: &LaneTaskLoad, max_tasks: u32, task_weight: u8) -> bool {
+    let reserved = load
+        .active_tasks
+        .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |cur| {
+            (cur < max_tasks).then_some(cur + 1)
+        });
+    if reserved.is_err() {
+        return false;
+    }
+    if task_weight > 0 {
+        load.active_weight
+            .fetch_add(task_weight as u32, Ordering::AcqRel);
+    }
+    true
+}
+
+#[inline(always)]
+fn unregister_task_weight(load: &LaneTaskLoad, task_weight: u8) -> bool {
+    if task_weight > 0 {
+        load.active_weight
+            .fetch_sub(task_weight as u32, Ordering::AcqRel);
+    }
+    load.active_tasks.fetch_sub(1, Ordering::AcqRel) == 1
+}
+
+#[inline]
+fn select_lightest_lane<T>(items: &[T], load_of: impl Fn(&T) -> &LaneTaskLoad) -> Option<&T> {
+    items.iter().min_by_key(|item| {
+        let l = load_of(item);
+        (
+            l.active_weight.load(Ordering::Acquire),
+            l.active_tasks.load(Ordering::Acquire),
+        )
+    })
+}
 
 /// Concrete, unboxed task handed off onto a [`TaskHandle`] (`Shadow` or `Supervisor`).
 pub struct Task<F> {

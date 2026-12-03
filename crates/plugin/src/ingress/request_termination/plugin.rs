@@ -11,10 +11,11 @@
 //!              └─► aurora-gateway cancels targets, injects x-request-id, runs egress_hooks, sends wire response
 //! ```
 
-use bytes::Bytes;
+use std::borrow::Cow;
+
 use http::header::{CONTENT_LENGTH, CONTENT_TYPE, HeaderName, HeaderValue};
-use http::{StatusCode, Version};
-use aurora_engine::{Action, Body, L7Request, LocalResponse};
+use http::StatusCode;
+use aurora_engine::{Action, L7Request, LocalResponse};
 
 use super::config::{RequestTerminationConfig, forbids_content_length};
 use super::validation::{validate_config_fields, validate_request_termination_config};
@@ -23,12 +24,11 @@ use crate::config::PluginConfig;
 use crate::error::PluginError;
 use crate::ingress::PreUpstreamPlugin;
 
-/// Lightweight ingress plugin returning a pre-compiled synthetic [`LocalResponse`] + bypass headers.
 #[repr(C, align(64))]
 #[derive(Debug, Clone)]
 pub struct RequestTerminationPlugin {
     pub status: StatusCode,
-    pub body: Body,
+    pub body: Cow<'static, [u8]>,
     pub headers: Vec<(HeaderName, HeaderValue)>,
     pub id: String,
     pub config: RequestTerminationConfig,
@@ -82,10 +82,10 @@ impl RequestTerminationPlugin {
             compiled_headers.push((CONTENT_LENGTH, cl));
         }
 
-        let body = if has_body {
-            Body::Bytes(Bytes::copy_from_slice(config.body.as_bytes()))
+        let body: Cow<'static, [u8]> = if has_body {
+            Cow::Owned(config.body.as_bytes().to_vec())
         } else {
-            Body::Empty
+            Cow::Borrowed(&[])
         };
 
         Ok(Self {
@@ -127,13 +127,12 @@ impl PreUpstreamPlugin for RequestTerminationPlugin {
     #[inline(always)]
     fn on_upstream_request(&self, req: &mut L7Request<'_>, _targets: &mut u32) -> Action {
         for (k, v) in &self.headers {
-            req.headers.insert_bypass(k, v.as_bytes());
+            req.headers.insert_bypass(k.as_str(), v.as_bytes());
         }
-        Action::Respond(LocalResponse::new(
-            self.status,
-            Version::HTTP_11,
-            self.body.clone(),
-        ))
+        Action::Respond(LocalResponse {
+            status: self.status.as_u16(),
+            body: self.body.clone(),
+        })
     }
 
     #[inline(always)]
@@ -152,16 +151,15 @@ mod tests {
     use std::collections::HashMap;
 
     use super::*;
-    use aurora_engine::HeaderView;
-    use http::{Method, Uri};
+    use aurora_engine::{HeaderView, HttpMethod, HttpVersion};
 
     fn empty_req() -> L7Request<'static> {
         L7Request::new(
-            Method::GET,
-            Uri::from_static("/test"),
-            Version::HTTP_11,
+            HttpMethod::Get,
+            b"/test",
+            HttpVersion::Http11,
             HeaderView::empty(),
-            Body::Empty,
+            &[],
         )
     }
 
@@ -179,7 +177,7 @@ mod tests {
         let mut target = 1;
         match plugin.on_upstream_request(&mut req, &mut target) {
             Action::Respond(resp) => {
-                assert_eq!(resp.status, StatusCode::SERVICE_UNAVAILABLE);
+                assert_eq!(resp.status, 503);
                 assert!(req.headers.bypass_get("x-request-id").is_none());
                 assert_eq!(req.headers.bypass_get("retry-after").unwrap(), b"300");
                 assert_eq!(
@@ -187,7 +185,7 @@ mod tests {
                     b"application/json"
                 );
                 assert_eq!(req.headers.bypass_get("content-length").unwrap(), b"23");
-                assert_eq!(resp.body.as_slice(), br#"{"error":"maintenance"}"#);
+                assert_eq!(resp.body.as_ref(), br#"{"error":"maintenance"}"#);
             }
             _ => panic!("Expected Action::Respond"),
         }
@@ -210,8 +208,8 @@ mod tests {
         let mut target = 1;
         match redirect.on_upstream_request(&mut req, &mut target) {
             Action::Respond(resp) => {
-                assert_eq!(resp.status, StatusCode::MOVED_PERMANENTLY);
-                assert_eq!(resp.body, Body::Empty);
+                assert_eq!(resp.status, 301);
+                assert!(resp.body.is_empty());
                 assert!(req.headers.bypass_get("content-type").is_none());
                 assert_eq!(req.headers.bypass_get("content-length").unwrap(), b"0");
                 assert_eq!(
@@ -237,7 +235,7 @@ mod tests {
             )
             .unwrap();
             assert_eq!(ok.status.as_u16(), status);
-            assert_eq!(ok.body, Body::Empty);
+            assert!(ok.body.is_empty());
             assert!(ok.reply_header("content-length").is_none());
             assert!(ok.reply_header("content-type").is_none());
 

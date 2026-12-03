@@ -118,7 +118,7 @@ pub(crate) fn compile_runtime_headers(
         let Ok(val) = HeaderValue::from_str(&v) else {
             continue;
         };
-        pairs.push((HeaderKey::from_name(name), val));
+        pairs.push((HeaderKey::from_bytes(name.as_str().as_bytes()), val));
     }
 
     if pairs.is_empty() {

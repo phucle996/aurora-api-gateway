@@ -77,7 +77,7 @@ pub fn resolve_account_keys(
     let mut chained_acc = SWAR_K2;
 
     for (idx, name) in account_headers.iter().enumerate() {
-        if let Some(val) = req.headers.get(name) {
+        if let Some(val) = req.headers.get(name.as_str()) {
             let trimmed = val.trim_ascii();
             if !trimmed.is_empty() {
                 chained_acc = swar_mix_bytes(chained_acc, idx as u8, trimmed);
@@ -114,7 +114,7 @@ pub fn resolve_tier<'a>(
     tiers: &'a [CompiledTier],
     default_tier: &'a CompiledTier,
 ) -> &'a CompiledTier {
-    let Some(val) = req.headers.get(tier_header) else {
+    let Some(val) = req.headers.get(tier_header.as_str()) else {
         return default_tier;
     };
     let trimmed = val.trim_ascii();

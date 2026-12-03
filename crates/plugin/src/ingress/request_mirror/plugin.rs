@@ -120,10 +120,9 @@ impl RequestMirrorPlugin {
         Self::new(&config.id, cfg, dense_id)
     }
 
-    /// Evaluates whether the request should be mirrored using pre-generated SplitMix64 `request_id` entropy.
     #[inline(always)]
     pub fn should_mirror(&self, req: &L7Request) -> bool {
-        if self.threshold_u64 == 0 || self.ignore_mask.matches(&req.method) {
+        if self.threshold_u64 == 0 || self.ignore_mask.matches(req.method) {
             return false;
         }
         if self.threshold_u64 == u64::MAX {
@@ -173,18 +172,17 @@ impl PreUpstreamPlugin for RequestMirrorPlugin {
 mod tests {
     use super::*;
     use crate::ingress::targets::{target_init, target_mirror, target_primary};
-    use http::{Method, Uri, Version};
-    use aurora_engine::{Body, HeaderView};
+    use aurora_engine::{HeaderView, HttpMethod, HttpVersion};
 
-    fn make_req(method: Method, request_id: u128) -> L7Request<'static> {
+    fn make_req(method: HttpMethod, request_id: u128) -> L7Request<'static> {
         let mut h = HeaderView::empty();
         h.insert("host", b"api.prod.internal");
         let mut req = L7Request::new(
             method,
-            Uri::from_static("/api/v1/orders"),
-            Version::HTTP_11,
+            b"/api/v1/orders",
+            HttpVersion::Http11,
             h,
-            Body::Bytes(bytes::Bytes::from_static(br#"{"item":"cpu"}"#)),
+            br#"{"item":"cpu"}"#,
         );
         req.state.request_id = request_id;
         req
@@ -203,7 +201,7 @@ mod tests {
             PluginCapability::header_only(AccessLevel::Read)
         );
 
-        let mut req = make_req(Method::POST, 0x1111_2222_3333_4444);
+        let mut req = make_req(HttpMethod::Post, 0x1111_2222_3333_4444);
         let mut targets = target_init(1);
         let action = plugin.on_upstream_request(&mut req, &mut targets);
 
@@ -222,13 +220,13 @@ mod tests {
         };
         let plugin = RequestMirrorPlugin::new("mirror", cfg, 2).unwrap();
 
-        let mut req_del = make_req(Method::DELETE, 99);
+        let mut req_del = make_req(HttpMethod::Delete, 99);
         let mut t_del = target_init(0);
         plugin.on_upstream_request(&mut req_del, &mut t_del);
         assert_eq!(target_primary(t_del), Some(0));
         assert_eq!(target_mirror(t_del), None);
 
-        let mut req_post = make_req(Method::POST, 99);
+        let mut req_post = make_req(HttpMethod::Post, 99);
         let mut t_post = target_init(0);
         plugin.on_upstream_request(&mut req_post, &mut t_post);
         assert_eq!(target_mirror(t_post), Some(2));
@@ -245,7 +243,6 @@ mod tests {
 
         let mut mirrored = 0usize;
         let total = 20_000usize;
-        // Deterministic SplitMix64 sequence matching core request_id entropy properties
         let mut state: u64 = 0x1234_5678_9ABC_DEF0;
         for i in 0..total {
             state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
@@ -254,7 +251,7 @@ mod tests {
             let entropy = z ^ (z >> 31);
             let req_id = ((i as u128) << 64) | (entropy as u128).max(1);
 
-            let mut req = make_req(Method::GET, req_id);
+            let mut req = make_req(HttpMethod::Get, req_id);
             let mut targets = target_init(0);
             plugin.on_upstream_request(&mut req, &mut targets);
             if target_mirror(targets) == Some(3) {

@@ -31,16 +31,14 @@
 //!         Action::Continue / Action::Reject
 //! ```
 
-use http::header::HeaderName;
-use http::StatusCode;
-use aurora_engine::{Action, L7Request, LocalResponse};
+use aurora_engine::{Action, HeaderKey, L7Request, LocalResponse};
 
 use super::config::{ClientIpSource, IpFilterMode, extract_embedded_ipv4};
 use super::engine::IpFilterEngine;
 pub use aurora_engine::lut::ip::parse_ipv4_bytes;
 
-pub const X_FORWARDED_FOR: HeaderName = HeaderName::from_static("x-forwarded-for");
-pub const X_REAL_IP: HeaderName = HeaderName::from_static("x-real-ip");
+pub const X_FORWARDED_FOR: HeaderKey = HeaderKey::from_static("x-forwarded-for");
+pub const X_REAL_IP: HeaderKey = HeaderKey::from_static("x-real-ip");
 
 /// Maximum number of `X-Forwarded-For` hops permitted before rejecting as a hop-flood attack.
 pub const MAX_XFF_HOPS: usize = 16;
@@ -310,13 +308,13 @@ pub fn evaluate_stream(
 
     match status {
         StreamStatus::Continue => Action::Continue,
-        StreamStatus::Reject => Action::Respond(LocalResponse::json_error(
-            StatusCode::FORBIDDEN,
+        StreamStatus::Reject => Action::Respond(LocalResponse::from_static(
+            403,
             br#"{"error":"ip_blocked"}"#,
         )),
         StreamStatus::HeaderMissing => match mode {
-            IpFilterMode::AllowList => Action::Respond(LocalResponse::json_error(
-                StatusCode::FORBIDDEN,
+            IpFilterMode::AllowList => Action::Respond(LocalResponse::from_static(
+                403,
                 br#"{"error":"ip_blocked"}"#,
             )),
             IpFilterMode::DenyList => Action::Continue,

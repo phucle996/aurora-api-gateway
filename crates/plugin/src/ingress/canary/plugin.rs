@@ -109,7 +109,7 @@ impl CanaryPlugin {
 
 #[inline]
 fn rule_matches(req: &L7Request<'_>, rule: &HeaderRule) -> bool {
-    for val in req.headers.get_all(&rule.header) {
+    for val in req.headers.get_all(rule.header.as_str()) {
         if val.trim_ascii().eq_ignore_ascii_case(&rule.value) {
             return true;
         }
@@ -150,8 +150,7 @@ impl PreUpstreamPlugin for CanaryPlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use http::{Method, Uri, Version};
-    use aurora_engine::{Body, HeaderView};
+    use aurora_engine::{HeaderView, HttpMethod, HttpVersion};
 
     #[test]
     fn test_canary_header_rules_and_missing_header_baseline() {
@@ -186,11 +185,11 @@ mod tests {
                 h.insert(k, v.as_bytes());
             }
             L7Request::new(
-                Method::GET,
-                Uri::from_static("/v1/pay"),
-                Version::HTTP_11,
+                HttpMethod::Get,
+                b"/v1/pay",
+                HttpVersion::Http11,
                 h,
-                Body::Empty,
+                &[],
             )
         };
 
@@ -276,11 +275,11 @@ mod tests {
             h.insert("x-tenant-id", b"tenant-prod");
             h.set_u64("x-user-id", uid);
             let mut req = L7Request::new(
-                Method::GET,
-                Uri::from_static("/"),
-                Version::HTTP_11,
+                HttpMethod::Get,
+                b"/",
+                HttpVersion::Http11,
                 h,
-                Body::Empty,
+                &[],
             );
             let mut t_low = target_init(0);
             plugin_low.on_upstream_request(&mut req, &mut t_low);
@@ -395,15 +394,15 @@ mod tests {
         assert_eq!(plugin.canary_upstream_id, 2);
 
         let mut req = L7Request::new(
-            Method::GET,
-            Uri::from_static("/orders"),
-            Version::HTTP_11,
+            HttpMethod::Get,
+            b"/orders",
+            HttpVersion::Http11,
             {
                 let mut h = HeaderView::empty();
                 h.insert("x-canary", b"true");
                 h
             },
-            Body::Empty,
+            &[],
         );
         let mut target = target_init(0);
         plugin.on_upstream_request(&mut req, &mut target);

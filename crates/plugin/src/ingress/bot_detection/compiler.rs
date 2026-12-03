@@ -612,6 +612,6 @@ fn register_header_bit(
     }
     let idx = header_names.len();
     header_names.push(lower);
-    header_keys.push(HeaderKey::from_name(hname));
+    header_keys.push(HeaderKey::from_bytes(hname.as_str().as_bytes()));
     Ok(1u64 << idx)
 }

@@ -7,8 +7,10 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use aurora_engine::lut::decimal::fast_write_u64_slice;
-use aurora_engine::tls::ServerTlsConfig;
 use aurora_observability::MetricsStore;
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::server::WebPkiClientVerifier;
 use base64::prelude::*;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
@@ -231,17 +233,8 @@ impl PrometheusExporter {
                 None
             };
 
-            let server_tls = ServerTlsConfig {
-                sni: vec!["*".to_string()],
-                versions: vec!["tls1.2".into(), "tls1.3".into()],
-                alpn: vec!["http/1.1".into()],
-                cert_pem,
-                key_pem,
-                client_ca_pem,
-            };
-
-            let rustls_config = ServerTlsConfig::build(&[server_tls])
-                .map_err(|e| PluginError::Tls(e.to_string()))?;
+            let rustls_config =
+                build_prometheus_tls_config(&cert_pem, &key_pem, client_ca_pem.as_deref())?;
             Some(TlsAcceptor::from(rustls_config))
         } else {
             None
@@ -512,6 +505,51 @@ impl PrometheusExporter {
 
         Ok(())
     }
+}
+
+fn build_prometheus_tls_config(
+    cert_pem: &str,
+    key_pem: &str,
+    client_ca_pem: Option<&str>,
+) -> Result<Arc<rustls::ServerConfig>, PluginError> {
+    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(cert_pem.as_bytes())
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| PluginError::Tls(format!("Failed to parse certificate PEM: {e}")))?;
+    if certs.is_empty() {
+        return Err(PluginError::Tls("Certificate PEM contains no certificates".into()));
+    }
+    let key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes())
+        .map_err(|e| PluginError::Tls(format!("Failed to parse private key PEM: {e}")))?;
+
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let builder = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| PluginError::Tls(format!("Invalid TLS protocol versions: {e}")))?;
+
+    let builder = if let Some(ca_pem) = client_ca_pem {
+        let mut roots = rustls::RootCertStore::empty();
+        let ca_certs: Vec<CertificateDer<'static>> =
+            CertificateDer::pem_slice_iter(ca_pem.as_bytes())
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| PluginError::Tls(format!("Failed to parse CA PEM: {e}")))?;
+        for cert in ca_certs {
+            roots
+                .add(cert)
+                .map_err(|e| PluginError::Tls(format!("Failed to add CA cert: {e}")))?;
+        }
+        let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider)
+            .build()
+            .map_err(|e| PluginError::Tls(format!("Failed to build mTLS verifier: {e}")))?;
+        builder.with_client_cert_verifier(verifier)
+    } else {
+        builder.with_no_client_auth()
+    };
+
+    let mut cfg = builder
+        .with_single_cert(certs, key)
+        .map_err(|e| PluginError::Tls(format!("Invalid server cert/key: {e}")))?;
+    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(Arc::new(cfg))
 }
 
 #[inline]

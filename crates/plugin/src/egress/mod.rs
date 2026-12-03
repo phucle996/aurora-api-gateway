@@ -147,17 +147,25 @@ pub fn instantiate(
 
 #[cfg(test)]
 mod tests {
+    use std::borrow::Cow;
+
+    use aurora_engine::{HeaderView, HttpVersion};
+
     use super::*;
-    use http::StatusCode;
 
     #[test]
     fn test_post_response_security_headers_injection() {
         let plugin = Arc::new(SecurityHeadersPlugin::new("sec-1"));
         let chain: Vec<Arc<dyn PostResponsePlugin>> = vec![plugin];
 
-        let mut resp = L7Response::from_bytes(StatusCode::OK, "{\"status\":\"ok\"}");
+        let mut resp = L7Response::new(
+            200,
+            HttpVersion::Http11,
+            HeaderView::empty(),
+            Cow::Borrowed(b"{\"status\":\"ok\"}".as_slice()),
+        );
         let req_state = aurora_engine::RequestState::default();
-        let req_headers = aurora_engine::HeaderView::empty();
+        let req_headers = HeaderView::empty();
 
         run_post_response_plugins(&chain, &req_state, &req_headers, &mut resp);
 
@@ -179,9 +187,9 @@ mod tests {
             Arc::new(CorsResponsePlugin::new("cors-1", "https://app.example.com", true).unwrap());
         let chain: Vec<Arc<dyn PostResponsePlugin>> = vec![plugin];
 
-        let mut resp = L7Response::empty(StatusCode::NO_CONTENT);
+        let mut resp = L7Response::empty(204);
         let req_state = aurora_engine::RequestState::default();
-        let mut req_headers = aurora_engine::HeaderView::empty();
+        let mut req_headers = HeaderView::empty();
         req_headers.insert("origin", b"https://app.example.com");
 
         run_post_response_plugins(&chain, &req_state, &req_headers, &mut resp);

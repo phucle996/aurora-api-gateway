@@ -20,7 +20,6 @@
 use std::sync::{Arc, OnceLock};
 
 use http::header::HeaderValue;
-use http::StatusCode;
 use aurora_engine::{Action, HeaderKey, L7Request, LocalResponse};
 use aurora_etp::EtpInstance;
 
@@ -125,9 +124,9 @@ impl PreUpstreamPlugin for RateLimitPlugin {
                 req.headers
                     .insert_bypass_static(b"x-ratelimit-remaining", b"0");
                 req.headers
-                    .insert_bypass(HDR_LIMIT.name, self.limit_header_val.as_bytes());
-                return Action::Respond(LocalResponse::json_error(
-                    StatusCode::TOO_MANY_REQUESTS,
+                    .insert_bypass(&HDR_LIMIT, self.limit_header_val.as_bytes());
+                return Action::Respond(LocalResponse::from_static(
+                    429,
                     br#"{"error":"rate_limited"}"#,
                 ));
             }
@@ -135,20 +134,20 @@ impl PreUpstreamPlugin for RateLimitPlugin {
         }
 
         let digests = self.extractor.extract(req);
-        let now_ms = self.arena.now_ms_from_ingress(req.ingress_time_nanos);
+        let now_ms = self.arena.now_ms_from_ingress(req.state.ingress_time_nanos);
         let mut min_remaining = self.config.burst_capacity;
 
         for item in digests.as_slice() {
             let dec = self.arena.evaluate_key(item.hash, item.tier, now_ms);
             if !dec.allowed {
                 req.headers
-                    .insert_bypass_u64(HDR_RETRY_AFTER.name, dec.retry_after_secs.max(1));
+                    .insert_bypass_u64(&HDR_RETRY_AFTER, dec.retry_after_secs.max(1));
                 req.headers
                     .insert_bypass_static(b"x-ratelimit-remaining", b"0");
                 req.headers
-                    .insert_bypass(HDR_LIMIT.name, self.limit_header_val.as_bytes());
-                return Action::Respond(LocalResponse::json_error(
-                    StatusCode::TOO_MANY_REQUESTS,
+                    .insert_bypass(&HDR_LIMIT, self.limit_header_val.as_bytes());
+                return Action::Respond(LocalResponse::from_static(
+                    429,
                     br#"{"error":"rate_limited"}"#,
                 ));
             }
@@ -158,7 +157,7 @@ impl PreUpstreamPlugin for RateLimitPlugin {
         }
 
         req.headers
-            .insert_prehashed(&HDR_LIMIT, self.limit_header_val.as_bytes());
+            .insert(&HDR_LIMIT, self.limit_header_val.as_bytes());
         req.headers.set_u64(&HDR_REMAINING, min_remaining);
         Action::Continue
     }
@@ -223,10 +222,9 @@ impl PreUpstreamPlugin for RateLimitPlugin {
 
 #[cfg(test)]
 mod tests {
-    use http::{Method, Uri, Version};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
-    use aurora_engine::{Body, HeaderView};
+    use aurora_engine::{HeaderView, HttpMethod, HttpVersion};
     use aurora_etp::registry::build_instance;
     use aurora_etp::{EtpEntryConfig, EtpKind, EtpPoolSettings};
 
@@ -236,25 +234,19 @@ mod tests {
     fn assert_rate_limited(action: Action) {
         match action {
             Action::Respond(resp) => {
-                assert_eq!(resp.status, StatusCode::TOO_MANY_REQUESTS);
-                assert_eq!(resp.body.as_slice(), br#"{"error":"rate_limited"}"#);
+                assert_eq!(resp.status, 429);
+                assert_eq!(resp.body.as_ref(), br#"{"error":"rate_limited"}"#);
             }
             other => panic!("Expected Action::Respond(429 rate_limited), got {other:?}"),
         }
     }
 
-    fn make_req(headers: &[(&str, &str)], path: &str) -> L7Request<'static> {
+    fn make_req(headers: &[(&str, &str)], path: &'static [u8]) -> L7Request<'static> {
         let mut ws = HeaderView::empty();
         for &(k, v) in headers {
             ws.insert(k, v.as_bytes());
         }
-        L7Request::new(
-            Method::GET,
-            path.parse::<Uri>().unwrap(),
-            Version::HTTP_11,
-            ws,
-            Body::Empty,
-        )
+        L7Request::new(HttpMethod::Get, path, HttpVersion::Http11, ws, &[])
     }
 
     #[test]
@@ -300,10 +292,9 @@ mod tests {
         };
         let plugin = RateLimitPlugin::with_config("rate_limit", cfg);
 
-        // Tenant "acme" uses 3 rotating IPs -> all 3 succeed against tier0 tenant quota (=3)
         for i in 1..=3 {
             let ip = format!("10.0.0.{i}");
-            let mut req = make_req(&[("x-tenant-id", "acme"), ("x-forwarded-for", &ip)], "/api");
+            let mut req = make_req(&[("x-tenant-id", "acme"), ("x-forwarded-for", &ip)], b"/api");
             let mut upstream = 0;
             assert!(matches!(
                 plugin.on_upstream_request(&mut req, &mut upstream),
@@ -311,18 +302,16 @@ mod tests {
             ));
         }
 
-        // 4th request from brand new IP 10.0.0.99 still belongs to tenant "acme" -> BLOCKED!
         let mut flood_req = make_req(
             &[("x-tenant-id", "acme"), ("x-forwarded-for", "10.0.0.99")],
-            "/api",
+            b"/api",
         );
         let mut upstream = 0;
         assert_rate_limited(plugin.on_upstream_request(&mut flood_req, &mut upstream));
 
-        // Different tenant "beta" is completely isolated and unaffected!
         let mut beta_req = make_req(
             &[("x-tenant-id", "beta"), ("x-forwarded-for", "10.0.0.99")],
-            "/api",
+            b"/api",
         );
         assert!(matches!(
             plugin.on_upstream_request(&mut beta_req, &mut upstream),
@@ -336,7 +325,7 @@ mod tests {
             algorithm: RateLimitAlgorithm::TokenBucket,
             rate_per_second: 10,
             burst_capacity: 10,
-            overdraft_percent: 20, // grace = +2 => blocks at > 12
+            overdraft_percent: 20,
             key_strategy: KeyStrategy::ClientIp,
             ..RateLimitConfig::default()
         };
@@ -344,14 +333,14 @@ mod tests {
         let mut upstream = 0;
 
         for _ in 0..12 {
-            let mut req = make_req(&[("x-forwarded-for", "203.0.113.5")], "/");
+            let mut req = make_req(&[("x-forwarded-for", "203.0.113.5")], b"/");
             assert!(matches!(
                 plugin.on_upstream_request(&mut req, &mut upstream),
                 Action::Continue
             ));
         }
 
-        let mut blocked = make_req(&[("x-forwarded-for", "203.0.113.5")], "/");
+        let mut blocked = make_req(&[("x-forwarded-for", "203.0.113.5")], b"/");
         assert_rate_limited(plugin.on_upstream_request(&mut blocked, &mut upstream));
     }
 
@@ -433,22 +422,20 @@ mod tests {
             .spawn_task(&crate::task::current_task_handle(), rx)
             .unwrap();
 
-        // First local request passes (used=1 <= 10)
-        let mut req1 = make_req(&[("x-forwarded-for", "198.51.100.7")], "/");
+        let mut req1 = make_req(&[("x-forwarded-for", "198.51.100.7")], b"/");
         let mut upstream = 0;
         assert!(matches!(
             plugin.on_upstream_request(&mut req1, &mut upstream),
             Action::Continue
         ));
 
-        // Wait for Shadow sync tick -> Redis reports cluster total = 50 -> blocks subsequent requests
         let mut blocked = false;
         for _ in 0..10 {
             tokio::time::sleep(std::time::Duration::from_millis(30)).await;
-            let mut probe = make_req(&[("x-forwarded-for", "198.51.100.7")], "/");
+            let mut probe = make_req(&[("x-forwarded-for", "198.51.100.7")], b"/");
             if let Action::Respond(resp) = plugin.on_upstream_request(&mut probe, &mut upstream) {
-                assert_eq!(resp.status, StatusCode::TOO_MANY_REQUESTS);
-                assert_eq!(resp.body.as_slice(), br#"{"error":"rate_limited"}"#);
+                assert_eq!(resp.status, 429);
+                assert_eq!(resp.body.as_ref(), br#"{"error":"rate_limited"}"#);
                 blocked = true;
                 break;
             }
@@ -479,27 +466,24 @@ mod tests {
         let t0_ns = 1_750_000_000_000_000_000u64;
 
         for _ in 0..2 {
-            let mut req = make_req(&[("x-tenant-id", "t1"), ("x-api-key", "k1")], "/");
-            req.ingress_time_nanos = t0_ns;
+            let mut req = make_req(&[("x-tenant-id", "t1"), ("x-api-key", "k1")], b"/");
+            req.state.ingress_time_nanos = t0_ns;
             assert!(matches!(
                 plugin.on_upstream_request(&mut req, &mut upstream),
                 Action::Continue
             ));
         }
 
-        // Same ingress epoch exhausted -> 429
-        let mut blocked = make_req(&[("x-tenant-id", "t1"), ("x-api-key", "k1")], "/");
-        blocked.ingress_time_nanos = t0_ns;
+        let mut blocked = make_req(&[("x-tenant-id", "t1"), ("x-api-key", "k1")], b"/");
+        blocked.state.ingress_time_nanos = t0_ns;
         assert_rate_limited(plugin.on_upstream_request(&mut blocked, &mut upstream));
 
-        // Backward skewed ingress timestamp (-5s) must NOT reset bucket backwards
-        let mut skewed = make_req(&[("x-tenant-id", "t1"), ("x-api-key", "k1")], "/");
-        skewed.ingress_time_nanos = t0_ns - 5_000_000_000;
+        let mut skewed = make_req(&[("x-tenant-id", "t1"), ("x-api-key", "k1")], b"/");
+        skewed.state.ingress_time_nanos = t0_ns - 5_000_000_000;
         assert_rate_limited(plugin.on_upstream_request(&mut skewed, &mut upstream));
 
-        // Advancing ingress_time_nanos by +1s rolls into fresh epoch cleanly without sleeping
-        let mut next_epoch = make_req(&[("x-tenant-id", "t1"), ("x-api-key", "k1")], "/");
-        next_epoch.ingress_time_nanos = t0_ns + 1_000_000_000;
+        let mut next_epoch = make_req(&[("x-tenant-id", "t1"), ("x-api-key", "k1")], b"/");
+        next_epoch.state.ingress_time_nanos = t0_ns + 1_000_000_000;
         assert!(matches!(
             plugin.on_upstream_request(&mut next_epoch, &mut upstream),
             Action::Continue

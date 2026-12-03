@@ -658,7 +658,7 @@ pub fn compile_inject_headers(
         let val = HeaderValue::from_str(v).map_err(|e| {
             PluginError::Config(format!("Invalid inject_header value for '{k}': {e}"))
         })?;
-        pairs.push((HeaderKey::from_name(name), val));
+        pairs.push((HeaderKey::from_bytes(name.as_str().as_bytes()), val));
     }
 
     Ok(Arc::from(pairs.into_boxed_slice()))

@@ -19,11 +19,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use http::{StatusCode, Version};
+use aurora_engine::{Action, HeaderKey, HttpVersion, L7Request, LocalResponse};
 use super::traits::*;
-use aurora_engine::lut::HttpMethod;
 use super::user_agent::{UaFamily, UaOs, classify_user_agent};
-use aurora_engine::{Action, L7Request, LocalResponse};
 
 use crate::capability::{AccessLevel, PluginCapability, SupportedProtocols};
 use crate::config::PluginConfig;
@@ -41,6 +39,8 @@ use crate::ingress::bot_detection::config::{
     BotDetectionConfig, BotDetectionMode, parse_strict_bot_detection_config,
 };
 use crate::ingress::bot_detection::validation::validate_thresholds_and_escalation;
+
+const USER_AGENT_KEY: HeaderKey = HeaderKey::from_static("user-agent");
 
 /// Deep Layer 7 bot detection plugin combining boot-fused SoA anomaly scoring (0..=100)
 /// with lock-free L1 448-bit (64B) + L2 exact `(client_ip, ja4)` progressive delay escalation.
@@ -124,10 +124,10 @@ impl BotDetectionPlugin {
         }
 
         let http_slot = match req.version {
-            Version::HTTP_11 => 1u32,
-            Version::HTTP_2 => 2,
-            Version::HTTP_3 => 3,
-            _ => 0,
+            HttpVersion::Http11 => 1u32,
+            HttpVersion::Http2 => 2,
+            HttpVersion::Http3 => 3,
+            HttpVersion::Unknown => 0,
         };
         let tls_ver_slot = ((tls & TLS_VER_MASK) as u32).min(3);
         let tls_alpn_slot = (((tls & TLS_ALPN_MASK) >> TLS_ALPN_SHIFT) as u32).min(4);
@@ -136,7 +136,7 @@ impl BotDetectionPlugin {
         let pseudo_slot = pseudo_code_to_slot((wire & WIRE_PSEUDO_ORDER_MASK) as u8);
         let init_win_slot = (((wire & WIRE_INIT_WIN_MASK) >> WIRE_INIT_WIN_SHIFT) as u32).min(8);
         let conn_win_slot = (((wire & WIRE_CONN_WIN_MASK) >> WIRE_CONN_WIN_SHIFT) as u32).min(5);
-        let method_slot = HttpMethod::from_http_method(&req.method) as u32;
+        let method_slot = req.method as u32;
 
         let group_bit = (1u64 << (GRP_HTTP_VER_SHIFT + http_slot))
             | (1u64 << (GRP_TLS_VER_SHIFT + tls_ver_slot))
@@ -151,7 +151,7 @@ impl BotDetectionPlugin {
         let (ua_bit, ua_major) = if self.rules.needs_ua {
             let (fam, _os, major) = req
                 .headers
-                .get(http::header::USER_AGENT)
+                .get(&USER_AGENT_KEY)
                 .map(classify_user_agent)
                 .unwrap_or((UaFamily::None, UaOs::Unknown, 0));
             (1u64 << (fam as u32), major)
@@ -161,7 +161,7 @@ impl BotDetectionPlugin {
 
         let mut hdr_bits = 0u64;
         for (idx, hk) in self.rules.header_keys.iter().enumerate() {
-            if req.headers.get(&hk.name).is_some() {
+            if req.headers.get(hk).is_some() {
                 hdr_bits |= 1u64 << idx;
             }
         }
@@ -228,8 +228,8 @@ impl BotDetectionPlugin {
         if let Some(block) = self.block_score
             && score >= block
         {
-            return Action::Respond(LocalResponse::json_error(
-                StatusCode::FORBIDDEN,
+            return Action::Respond(LocalResponse::from_static(
+                403,
                 br#"{"error":"bot_blocked"}"#,
             ));
         }
@@ -250,8 +250,8 @@ impl BotDetectionPlugin {
             if let Some(sb) = self.strike_block_threshold
                 && strike >= sb
             {
-                return Action::Respond(LocalResponse::json_error(
-                    StatusCode::FORBIDDEN,
+                return Action::Respond(LocalResponse::from_static(
+                    403,
                     br#"{"error":"bot_blocked"}"#,
                 ));
             }
@@ -319,9 +319,8 @@ impl PreUpstreamPlugin for BotDetectionPlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use http::Method;
+    use aurora_engine::{HeaderView, HttpMethod};
     use serde_json::json;
-    use aurora_engine::{Body, HeaderView};
 
     fn strict_rule_json(
         id: &str,
@@ -366,19 +365,13 @@ mod tests {
     fn make_real_chrome_req(ip: u128, ja4: u64) -> L7Request<'static> {
         let mut hdrs = HeaderView::empty();
         hdrs.insert(
-            http::header::USER_AGENT,
+            "user-agent",
             b"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
         );
         hdrs.insert("sec-fetch-site", b"same-origin");
         hdrs.insert("sec-fetch-mode", b"cors");
-        hdrs.insert(http::header::ACCEPT_LANGUAGE, b"en-US,en;q=0.9");
-        let mut req = L7Request::new(
-            Method::POST,
-            http::Uri::from_static("/login"),
-            Version::HTTP_2,
-            hdrs,
-            Body::Empty,
-        );
+        hdrs.insert("accept-language", b"en-US,en;q=0.9");
+        let mut req = L7Request::new(HttpMethod::Post, b"/login", HttpVersion::Http2, hdrs, &[]);
         req.state.client_ip = ip;
         req.state.is_tls = true;
         req.state.ja4 = ja4;
@@ -396,16 +389,10 @@ mod tests {
     fn make_spoofed_chrome_bot_req(ip: u128, ja4: u64) -> L7Request<'static> {
         let mut hdrs = HeaderView::empty();
         hdrs.insert(
-            http::header::USER_AGENT,
+            "user-agent",
             b"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
         );
-        let mut req = L7Request::new(
-            Method::POST,
-            http::Uri::from_static("/login"),
-            Version::HTTP_2,
-            hdrs,
-            Body::Empty,
-        );
+        let mut req = L7Request::new(HttpMethod::Post, b"/login", HttpVersion::Http2, hdrs, &[]);
         req.state.client_ip = ip;
         req.state.is_tls = true;
         req.state.ja4 = ja4;
@@ -537,8 +524,8 @@ mod tests {
         ));
         match plugin.evaluate_at_tick(&bot_req, 1009) {
             Action::Respond(resp) => {
-                assert_eq!(resp.status, StatusCode::FORBIDDEN);
-                assert_eq!(resp.body.as_slice(), br#"{"error":"bot_blocked"}"#);
+                assert_eq!(resp.status, 403);
+                assert_eq!(resp.body.as_ref(), br#"{"error":"bot_blocked"}"#);
             }
             other => panic!("Expected Action::Respond(403 bot_blocked), got {other:?}"),
         }

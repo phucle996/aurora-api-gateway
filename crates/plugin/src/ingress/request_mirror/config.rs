@@ -7,7 +7,7 @@
 //!     └─► compute_threshold_u64() ─────► u64 threshold for SplitMix64 `request_id::entropy < th`
 //! ```
 
-use http::Method;
+use aurora_engine::HttpMethod;
 use serde::{Deserialize, Serialize};
 
 /// Declarative configuration for [`super::RequestMirrorPlugin`].
@@ -93,35 +93,26 @@ impl MethodMask {
     }
 
     #[inline(always)]
-    pub(crate) fn matches(&self, method: &Method) -> bool {
+    pub(crate) fn matches(&self, method: HttpMethod) -> bool {
         if self.bits == 0 && self.custom.is_empty() {
             return false;
         }
-        let bit = if *method == Method::GET {
-            BIT_GET
-        } else if *method == Method::POST {
-            BIT_POST
-        } else if *method == Method::PUT {
-            BIT_PUT
-        } else if *method == Method::DELETE {
-            BIT_DELETE
-        } else if *method == Method::PATCH {
-            BIT_PATCH
-        } else if *method == Method::HEAD {
-            BIT_HEAD
-        } else if *method == Method::OPTIONS {
-            BIT_OPTIONS
-        } else if *method == Method::CONNECT {
-            BIT_CONNECT
-        } else if *method == Method::TRACE {
-            BIT_TRACE
-        } else {
-            0
+        let bit = match method {
+            HttpMethod::Get => BIT_GET,
+            HttpMethod::Post => BIT_POST,
+            HttpMethod::Put => BIT_PUT,
+            HttpMethod::Delete => BIT_DELETE,
+            HttpMethod::Patch => BIT_PATCH,
+            HttpMethod::Head => BIT_HEAD,
+            HttpMethod::Options => BIT_OPTIONS,
+            HttpMethod::Connect => BIT_CONNECT,
+            HttpMethod::Trace => BIT_TRACE,
+            HttpMethod::Unknown => 0,
         };
         if bit != 0 {
             return (self.bits & bit) != 0;
         }
-        let m_bytes = method.as_str().as_bytes();
+        let m_bytes = method.as_bytes();
         self.custom
             .iter()
             .any(|c| c.as_bytes().eq_ignore_ascii_case(m_bytes))

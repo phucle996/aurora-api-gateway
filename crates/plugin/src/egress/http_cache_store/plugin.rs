@@ -128,7 +128,7 @@ impl HttpCacheStorePlugin {
     ) -> Self {
         let mut method_mask = 0u16;
         for m in &config.cacheable_methods {
-            let hm = HttpMethod::from_http_method(m);
+            let hm = HttpMethod::from_bytes(m.as_str().as_bytes());
             if hm != HttpMethod::Unknown {
                 method_mask |= 1u16 << (hm as u8);
             }
@@ -251,36 +251,32 @@ impl PostResponsePlugin for HttpCacheStorePlugin {
         req_headers: &aurora_engine::HeaderView<'_>,
         resp: &mut L7Response<'_>,
     ) {
-        // 1. Skip responses already served from cache.
-        if resp
-            .headers
-            .get_prehashed(&KEY_X_CACHE)
-            .is_some_and(|v| v == b"HIT")
-        {
+        if resp.headers.get(&KEY_X_CACHE).is_some_and(|v| v == b"HIT") {
             return;
         }
 
-        // 2. Method eligibility check via RequestState.
         if (self.method_mask & (1u16 << (req_state.method as u8))) == 0 {
             return;
         }
 
-        // 3. Status eligibility check.
-        if !self.config.cacheable_status.contains(&resp.status) {
-            resp.headers.insert_prehashed(&KEY_X_CACHE, b"BYPASS");
+        let Ok(status_code) = StatusCode::from_u16(resp.status) else {
+            resp.headers.set_static(b"x-cache", b"BYPASS");
+            return;
+        };
+        if !self.config.cacheable_status.contains(&status_code) {
+            resp.headers.set_static(b"x-cache", b"BYPASS");
             return;
         }
 
-        // 4. Upstream Cache-Control directives check (`no-cache`, `no-store`, `private`, `max-age`).
         let mut computed_ttl = Duration::from_secs(self.config.default_ttl_secs.max(1));
         let mut is_public = false;
 
         if self.config.respect_cache_control
-            && let Some(cc) = resp.headers.get_prehashed(&KEY_CACHE_CONTROL)
+            && let Some(cc) = resp.headers.get(&KEY_CACHE_CONTROL)
         {
             let parsed = parse_cache_control_fast(cc);
             if parsed.is_no_cache_or_no_store() || (parsed.flags & CC_FLAG_PRIVATE) != 0 {
-                resp.headers.insert_prehashed(&KEY_X_CACHE, b"BYPASS");
+                resp.headers.set_static(b"x-cache", b"BYPASS");
                 return;
             }
 
@@ -290,51 +286,47 @@ impl PostResponsePlugin for HttpCacheStorePlugin {
 
             if let Some(ttl_secs) = parsed.effective_ttl_secs() {
                 if ttl_secs == 0 {
-                    resp.headers.insert_prehashed(&KEY_X_CACHE, b"BYPASS");
+                    resp.headers.set_static(b"x-cache", b"BYPASS");
                     return;
                 }
                 computed_ttl = Duration::from_secs(ttl_secs as u64);
             }
         }
 
-        // 5. RFC 9111 §3.5 Authentication check.
-        let has_auth = req_headers.contains_prehashed(&KEY_AUTHORIZATION);
+        let has_auth = req_headers.contains_key(&KEY_AUTHORIZATION);
         if has_auth && self.config.bypass_authenticated_requests && !self.auth_in_key && !is_public
         {
-            resp.headers.insert_prehashed(&KEY_X_CACHE, b"BYPASS");
+            resp.headers.set_static(b"x-cache", b"BYPASS");
             return;
         }
 
-        // 6. Payload bounds check (fits inside a single 2 MiB contiguous slab).
         if resp.body.is_empty() {
             return;
         }
         let body_len = resp.body.len();
         if body_len > self.config.max_payload_bytes || body_len > SLAB_SIZE {
-            resp.headers.insert_prehashed(&KEY_X_CACHE, b"BYPASS");
+            resp.headers.set_static(b"x-cache", b"BYPASS");
             return;
         }
 
-        // 7. Compute canonical slot key shared with `http_cache_lookup`.
         let hash = self
             .storage
             .route_key_hash(req_state, req_headers, &self.compiled_key_headers);
 
         let content_type = resp
             .headers
-            .get_prehashed(&KEY_CONTENT_TYPE)
+            .get(&KEY_CONTENT_TYPE)
             .and_then(|v| HeaderValue::from_bytes(v).ok());
         let encoding = resp
             .headers
-            .get_prehashed(&KEY_CONTENT_ENCODING)
+            .get(&KEY_CONTENT_ENCODING)
             .and_then(|v| std::str::from_utf8(v).ok())
             .map(str::trim);
 
-        // 8. Stream payload directly into contiguous 2 MiB slab pool (zero intermediate Vec).
-        let payload_slice = resp.body.as_slice();
+        let payload_slice = resp.body.as_ref();
         self.storage.store_bytes(StoreBytesParams {
             hash,
-            status: resp.status,
+            status: status_code,
             content_type: content_type.clone(),
             ttl: computed_ttl,
             encoding,
@@ -342,16 +334,12 @@ impl PostResponsePlugin for HttpCacheStorePlugin {
             is_public,
         });
 
-        // 9. Optional variant pre-compression when stored response is uncompressed canonical payload.
         if encoding.is_none() && body_len >= 256 && is_compressible_mime(content_type.as_ref()) {
             if self.config.async_precompression
                 && let Ok(handle) = tokio::runtime::Handle::try_current()
             {
                 let storage = Arc::clone(&self.storage);
-                let body_owned = match &resp.body {
-                    aurora_engine::Body::Bytes(b) => b.clone(),
-                    _ => bytes::Bytes::copy_from_slice(payload_slice),
-                };
+                let body_owned = payload_slice.to_vec();
                 handle.spawn_blocking(move || {
                     let variants = precompress_variants(body_owned.as_ref());
                     storage.merge_variants(hash, variants);
@@ -362,9 +350,8 @@ impl PostResponsePlugin for HttpCacheStorePlugin {
             }
         }
 
-        // 10. Inject response diagnostic headers.
-        resp.headers.insert_prehashed(&KEY_X_CACHE, b"MISS");
-        resp.headers.insert("age", b"0");
+        resp.headers.set_static(b"x-cache", b"MISS");
+        resp.headers.set_static(b"age", b"0");
     }
 
     fn capability(&self) -> PluginCapability {
@@ -378,9 +365,12 @@ impl PostResponsePlugin for HttpCacheStorePlugin {
 
 #[cfg(test)]
 mod tests {
+    use std::borrow::Cow;
+
+    use aurora_engine::{HeaderView, HttpVersion, RequestState};
+
     use super::*;
     use crate::http_cache::X_CACHE;
-    use aurora_engine::{HeaderView, RequestState};
 
     #[test]
     fn test_upstream_no_cache_and_non_cacheable_method_bypass() {
@@ -399,27 +389,36 @@ mod tests {
             Arc::clone(&storage),
         );
 
-        let mut req_state = RequestState::new(1).with_method(HttpMethod::Get);
-        req_state.set_route(42);
+        let mut req_state = RequestState::new(1);
+        req_state.method = HttpMethod::Get;
+        req_state.route_id = 42;
         let req_headers = HeaderView::empty();
 
-        // Upstream Cache-Control: no-cache -> must BYPASS and NOT store.
-        let mut resp_no_cache =
-            L7Response::from_bytes(StatusCode::OK, b"secret-dynamic".as_slice());
-        resp_no_cache
-            .headers
-            .insert(http::header::CACHE_CONTROL, b"no-cache");
+        let mut resp_no_cache = L7Response::new(
+            200,
+            HttpVersion::Http11,
+            HeaderView::empty(),
+            Cow::Borrowed(b"secret-dynamic".as_slice()),
+        );
+        resp_no_cache.headers.insert("cache-control", b"no-cache");
         plugin.on_response(&req_state, &req_headers, &mut resp_no_cache);
-        assert_eq!(resp_no_cache.headers.get(&X_CACHE).unwrap(), b"BYPASS");
+        assert_eq!(
+            resp_no_cache.headers.get(X_CACHE.as_str()).unwrap(),
+            b"BYPASS"
+        );
 
         let hash = storage.route_key_hash(&req_state, &req_headers, &[]);
         assert!(storage.get(hash).is_none());
 
-        // Non-cacheable method (POST) -> skipped cleanly without storing.
-        req_state.set_method(HttpMethod::Post);
-        let mut resp_post = L7Response::from_bytes(StatusCode::OK, b"created".as_slice());
+        req_state.method = HttpMethod::Post;
+        let mut resp_post = L7Response::new(
+            200,
+            HttpVersion::Http11,
+            HeaderView::empty(),
+            Cow::Borrowed(b"created".as_slice()),
+        );
         plugin.on_response(&req_state, &req_headers, &mut resp_post);
-        assert!(resp_post.headers.get(&X_CACHE).is_none());
+        assert!(resp_post.headers.get(X_CACHE.as_str()).is_none());
         let post_hash = storage.route_key_hash(&req_state, &req_headers, &[]);
         assert!(storage.get(post_hash).is_none());
     }

@@ -356,11 +356,11 @@ impl PreUpstreamPlugin for FaultInjectionPlugin {
         } else {
             (None, None)
         };
-        if req.headers.contains_prehashed(&KEY_FAULT_DELAY_MS) {
-            req.headers.remove("x-fault-delay-ms");
+        if req.headers.contains_key(&KEY_FAULT_DELAY_MS) {
+            req.headers.remove(&KEY_FAULT_DELAY_MS);
         }
-        if req.headers.contains_prehashed(&KEY_FAULT_ABORT_STATUS) {
-            req.headers.remove("x-fault-abort-status");
+        if req.headers.contains_key(&KEY_FAULT_ABORT_STATUS) {
+            req.headers.remove(&KEY_FAULT_ABORT_STATUS);
         }
 
         // Step 2: Single-instruction pass-through if inactive.
@@ -406,18 +406,20 @@ impl PreUpstreamPlugin for FaultInjectionPlugin {
                 req.headers.insert_bypass_static(b"x-velda-fault", b"abort");
                 Action::delay(
                     dur,
-                    Action::Respond(LocalResponse::from_bytes(
-                        status,
-                        format!("{{\"error\":\"fault_injected\",\"status\":{}}}", status.as_u16()),
+                    Action::Respond(LocalResponse::from_vec(
+                        status.as_u16(),
+                        format!("{{\"error\":\"fault_injected\",\"status\":{}}}", status.as_u16())
+                            .into_bytes(),
                     )),
                 )
             }
             (Some(dur), None) => Action::delay(dur, Action::Continue),
             (None, Some(status)) => {
                 req.headers.insert_bypass_static(b"x-velda-fault", b"abort");
-                Action::Respond(LocalResponse::from_bytes(
-                    status,
-                    format!("{{\"error\":\"fault_injected\",\"status\":{}}}", status.as_u16()),
+                Action::Respond(LocalResponse::from_vec(
+                    status.as_u16(),
+                    format!("{{\"error\":\"fault_injected\",\"status\":{}}}", status.as_u16())
+                        .into_bytes(),
                 ))
             }
             (None, None) => Action::Continue,
@@ -438,8 +440,7 @@ impl PreUpstreamPlugin for FaultInjectionPlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use http::{Method, Uri, Version};
-    use aurora_engine::{Body, HeaderView};
+    use aurora_engine::{HeaderView, HttpMethod, HttpVersion};
 
     #[test]
     fn test_abort_config_validation() {
@@ -486,13 +487,13 @@ mod tests {
         let scoped = FaultInjectionPlugin::new("fault-scoped", condition, None, Some(abort));
 
         let mut headers = HeaderView::empty();
-        headers.insert(HeaderName::from_static("x-forwarded-for"), b"203.0.113.1");
+        headers.insert("x-forwarded-for", b"203.0.113.1");
         let mut req_outside = L7Request::new(
-            Method::GET,
-            Uri::from_static("/api/users"),
-            Version::HTTP_11,
+            HttpMethod::Get,
+            b"/api/users",
+            HttpVersion::Http11,
             headers,
-            Body::Empty,
+            &[],
         );
         let mut target = 1;
         assert!(matches!(
@@ -501,13 +502,12 @@ mod tests {
         ));
         assert!(req_outside.headers.bypass_get("x-velda-fault").is_none());
 
-        // Matching request receives bypass header + Action::Respond(504)
         let mut req = L7Request::new(
-            Method::POST,
-            Uri::from_static("/pkg.Svc/Call"),
-            Version::HTTP_2,
+            HttpMethod::Post,
+            b"/pkg.Svc/Call",
+            HttpVersion::Http2,
             HeaderView::empty(),
-            Body::Empty,
+            &[],
         );
         let both = FaultInjectionPlugin::new(
             "fault-both",
@@ -520,9 +520,9 @@ mod tests {
                 assert_eq!(duration, Duration::from_millis(300));
                 match *and_then {
                     Action::Respond(resp) => {
-                        assert_eq!(resp.status, StatusCode::GATEWAY_TIMEOUT);
+                        assert_eq!(resp.status, 504);
                         assert_eq!(
-                            resp.body.as_slice(),
+                            resp.body.as_ref(),
                             br#"{"error":"fault_injected","status":504}"#
                         );
                     }
@@ -563,18 +563,15 @@ mod tests {
         );
 
         let mut headers = HeaderView::empty();
-        headers.insert(HeaderName::from_static("x-chaos-test"), b"enabled");
-        headers.insert(HeaderName::from_static("x-fault-delay-ms"), b"400");
-        headers.insert(
-            HeaderName::from_static("x-fault-abort-status"),
-            b"429",
-        );
+        headers.insert("x-chaos-test", b"enabled");
+        headers.insert("x-fault-delay-ms", b"400");
+        headers.insert("x-fault-abort-status", b"429");
         let mut req = L7Request::new(
-            Method::GET,
-            Uri::from_static("/api/users"),
-            Version::HTTP_11,
+            HttpMethod::Get,
+            b"/api/users",
+            HttpVersion::Http11,
             headers,
-            Body::Empty,
+            &[],
         );
         let mut target = 1;
         match plugin.on_upstream_request(&mut req, &mut target) {
@@ -582,9 +579,9 @@ mod tests {
                 assert_eq!(duration, Duration::from_millis(400));
                 match *and_then {
                     Action::Respond(resp) => {
-                        assert_eq!(resp.status, StatusCode::TOO_MANY_REQUESTS);
+                        assert_eq!(resp.status, 429);
                         assert_eq!(
-                            resp.body.as_slice(),
+                            resp.body.as_ref(),
                             br#"{"error":"fault_injected","status":429}"#
                         );
                     }

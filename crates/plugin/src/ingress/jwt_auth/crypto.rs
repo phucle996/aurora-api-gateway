@@ -645,7 +645,6 @@ pub fn verify_jwt(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use http::header::HeaderName;
     use ring::rand::SystemRandom;
     use ring::signature::{Ed25519KeyPair, KeyPair};
 
@@ -678,15 +677,15 @@ mod tests {
         let claims_to_headers = vec![
             (
                 ClaimPath::compile("sub"),
-                HeaderKey::from_name(HeaderName::from_static("x-user-id")),
+                HeaderKey::from_static("x-user-id"),
             ),
             (
                 ClaimPath::compile("roles"),
-                HeaderKey::from_name(HeaderName::from_static("x-user-roles")),
+                HeaderKey::from_static("x-user-roles"),
             ),
             (
                 ClaimPath::compile("profile.tenant_id"),
-                HeaderKey::from_name(HeaderName::from_static("x-tenant-id")),
+                HeaderKey::from_static("x-tenant-id"),
             ),
         ];
 

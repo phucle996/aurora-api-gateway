@@ -34,7 +34,6 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use http::header::{HeaderName, HeaderValue};
-use http::StatusCode;
 use aurora_engine::{Action, HeaderKey, L7Request, LocalResponse};
 use aurora_etp::EtpInstance;
 
@@ -48,9 +47,9 @@ use crate::error::PluginError;
 use crate::ingress::PreUpstreamPlugin;
 
 const KEY_COOKIE: HeaderKey = HeaderKey::from_static("cookie");
-const WWW_AUTH_MISSING: HeaderValue = HeaderValue::from_static("Bearer realm=\"velda-edge\"");
-const WWW_AUTH_INVALID: HeaderValue = HeaderValue::from_static("Bearer error=\"invalid_token\"");
-const WWW_AUTH_SCOPE: HeaderValue = HeaderValue::from_static("Bearer error=\"insufficient_scope\"");
+const WWW_AUTH_MISSING: &[u8] = b"Bearer realm=\"velda-edge\"";
+const WWW_AUTH_INVALID: &[u8] = b"Bearer error=\"invalid_token\"";
+const WWW_AUTH_SCOPE: &[u8] = b"Bearer error=\"insufficient_scope\"";
 
 /// Ingress OAuth 2.0 / OIDC / Vault Token Introspection Plugin backed by `aurora-etp`.
 #[repr(C, align(64))]
@@ -86,7 +85,7 @@ impl Oauth2IntrospectionPlugin {
                     "Invalid token_header '{h}' for plugin '{id_str}': {e}"
                 ))
             })?;
-            token_headers.push(HeaderKey::from_name(hname));
+            token_headers.push(HeaderKey::from_bytes(hname.as_str().as_bytes()));
         }
 
         let mut claims_to_headers = Vec::with_capacity(config.claims_to_headers.len());
@@ -99,7 +98,7 @@ impl Oauth2IntrospectionPlugin {
             })?;
             claims_to_headers.push((
                 mapping.claim.clone().into_boxed_str(),
-                HeaderKey::from_name(hname),
+                HeaderKey::from_bytes(hname.as_str().as_bytes()),
             ));
         }
 
@@ -182,9 +181,9 @@ impl Oauth2IntrospectionPlugin {
     #[inline(never)]
     fn reject_missing_token(req: &mut L7Request<'_>) -> Action {
         req.headers
-            .insert_bypass(http::header::WWW_AUTHENTICATE, WWW_AUTH_MISSING.as_bytes());
-        Action::Respond(LocalResponse::json_error(
-            StatusCode::UNAUTHORIZED,
+            .insert_bypass_static(b"www-authenticate", WWW_AUTH_MISSING);
+        Action::Respond(LocalResponse::from_static(
+            401,
             br#"{"error":"unauthorized"}"#,
         ))
     }
@@ -193,9 +192,9 @@ impl Oauth2IntrospectionPlugin {
     #[inline(never)]
     fn reject_invalid_token(req: &mut L7Request<'_>) -> Action {
         req.headers
-            .insert_bypass(http::header::WWW_AUTHENTICATE, WWW_AUTH_INVALID.as_bytes());
-        Action::Respond(LocalResponse::json_error(
-            StatusCode::UNAUTHORIZED,
+            .insert_bypass_static(b"www-authenticate", WWW_AUTH_INVALID);
+        Action::Respond(LocalResponse::from_static(
+            401,
             br#"{"error":"unauthorized"}"#,
         ))
     }
@@ -204,9 +203,9 @@ impl Oauth2IntrospectionPlugin {
     #[inline(never)]
     fn reject_insufficient_scope(req: &mut L7Request<'_>) -> Action {
         req.headers
-            .insert_bypass(http::header::WWW_AUTHENTICATE, WWW_AUTH_SCOPE.as_bytes());
-        Action::Respond(LocalResponse::json_error(
-            StatusCode::FORBIDDEN,
+            .insert_bypass_static(b"www-authenticate", WWW_AUTH_SCOPE);
+        Action::Respond(LocalResponse::from_static(
+            403,
             br#"{"error":"forbidden"}"#,
         ))
     }
@@ -218,7 +217,7 @@ impl Oauth2IntrospectionPlugin {
         req: &'r L7Request<'_>,
     ) -> Option<(&'r str, Option<&'s HeaderKey>)> {
         for key in &self.token_headers {
-            for val in req.headers.get_all_prehashed(key) {
+            for val in req.headers.get_all(key) {
                 let Ok(s) = std::str::from_utf8(val) else {
                     continue;
                 };
@@ -243,7 +242,7 @@ impl Oauth2IntrospectionPlugin {
         }
 
         if !self.token_cookies.is_empty() {
-            for val in req.headers.get_all_prehashed(&KEY_COOKIE) {
+            for val in req.headers.get_all(&KEY_COOKIE) {
                 let Ok(cookie_str) = std::str::from_utf8(val) else {
                     continue;
                 };
@@ -263,7 +262,8 @@ impl Oauth2IntrospectionPlugin {
         }
 
         if !self.token_query_params.is_empty()
-            && let Some(query_str) = req.uri.query()
+            && !req.query.is_empty()
+            && let Ok(query_str) = std::str::from_utf8(req.query)
         {
             for target_param in &self.token_query_params {
                 for pair in query_str.split('&') {
@@ -292,12 +292,11 @@ impl Oauth2IntrospectionPlugin {
         if self.hide_credentials
             && let Some(key) = matched_header
         {
-            req.headers.remove(&key.name);
+            req.headers.remove(key);
         }
         if let Some(pairs) = headers {
-            req.headers.reserve(pairs.len());
             for (key, val) in pairs.iter() {
-                req.headers.insert_prehashed(key, val.as_bytes());
+                req.headers.insert(key, val.as_bytes());
             }
         }
         Action::Continue
@@ -365,12 +364,11 @@ impl PreUpstreamPlugin for Oauth2IntrospectionPlugin {
         if let Some(action) = self.try_on_upstream_request(req, targets) {
             return action;
         }
-        // Blocking network I/O is forbidden on sync calls; respect configured fallback semantics.
         if self.fail_open {
             Action::Continue
         } else {
-            Action::Respond(LocalResponse::json_error(
-                StatusCode::BAD_GATEWAY,
+            Action::Respond(LocalResponse::from_static(
+                502,
                 br#"{"error":"upstream_error"}"#,
             ))
         }
@@ -393,11 +391,10 @@ impl PreUpstreamPlugin for Oauth2IntrospectionPlugin {
             (self.cache.token_to_u128(token), matched_header)
         };
 
-        let now = req.ingress_time_sec();
+        let now = req.state.ingress_time_sec();
         let status = self.cache.lookup_and_apply(fp, now, |pairs| {
-            req.headers.reserve(pairs.len());
             for (key, val) in pairs {
-                req.headers.insert_prehashed(key, val.as_bytes());
+                req.headers.insert(key, val.as_bytes());
             }
         });
 
@@ -406,7 +403,7 @@ impl PreUpstreamPlugin for Oauth2IntrospectionPlugin {
                 if self.hide_credentials
                     && let Some(key) = matched_header
                 {
-                    req.headers.remove(&key.name);
+                    req.headers.remove(key);
                 }
                 Some(Action::Continue)
             }
@@ -419,7 +416,7 @@ impl PreUpstreamPlugin for Oauth2IntrospectionPlugin {
                 if self.hide_credentials
                     && let Some(key) = matched_header
                 {
-                    req.headers.remove(&key.name);
+                    req.headers.remove(key);
                 }
                 Some(Action::Continue)
             }
@@ -439,7 +436,6 @@ impl PreUpstreamPlugin for Oauth2IntrospectionPlugin {
                 return action;
             }
 
-            // Defer owned `String` allocation strictly to uncached/miss requests requiring async IdP I/O.
             let Some((token, matched_header)) = self.extract_token(req) else {
                 return Self::reject_missing_token(req);
             };
@@ -453,8 +449,8 @@ impl PreUpstreamPlugin for Oauth2IntrospectionPlugin {
                 return if self.fail_open {
                     Action::Continue
                 } else {
-                    Action::Respond(LocalResponse::json_error(
-                        StatusCode::BAD_GATEWAY,
+                    Action::Respond(LocalResponse::from_static(
+                        502,
                         br#"{"error":"upstream_error"}"#,
                     ))
                 };
@@ -483,8 +479,8 @@ impl PreUpstreamPlugin for Oauth2IntrospectionPlugin {
                     if self.fail_open {
                         Action::Continue
                     } else {
-                        Action::Respond(LocalResponse::json_error(
-                            StatusCode::BAD_GATEWAY,
+                        Action::Respond(LocalResponse::from_static(
+                            502,
                             br#"{"error":"upstream_error"}"#,
                         ))
                     }
@@ -514,20 +510,25 @@ mod tests {
     use super::*;
     use crate::hook::set_current_worker_lane;
     use crate::ingress::run_pre_upstream_plugins_async;
-    use http::{Method, Uri, Version};
+    use aurora_engine::{HeaderView, HttpMethod, HttpVersion};
+    use aurora_etp::registry::build_instance;
+    use aurora_etp::{EtpEntryConfig, EtpKind, EtpPoolSettings, EtpTlsConfig, EtpTransportSecurity};
     use std::net::SocketAddr;
     use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
-    use aurora_engine::{Body, HeaderView};
-    use aurora_etp::registry::build_instance;
-    use aurora_etp::{EtpEntryConfig, EtpKind, EtpPoolSettings, EtpTlsConfig, EtpTransportSecurity};
 
-    fn assert_json_error(action: Action, expected_status: StatusCode, expected_body: &[u8]) {
+    fn make_get_req(path: &'static [u8], headers: HeaderView<'static>) -> L7Request<'static> {
+        let mut req = L7Request::new(HttpMethod::Get, path, HttpVersion::Http11, headers, &[]);
+        req.state.ingress_time_nanos = aurora_engine::clock::now_unix_nanos();
+        req
+    }
+
+    fn assert_json_error(action: Action, expected_status: u16, expected_body: &[u8]) {
         match action {
             Action::Respond(resp) => {
                 assert_eq!(resp.status, expected_status);
-                assert_eq!(resp.body.as_slice(), expected_body);
+                assert_eq!(resp.body.as_ref(), expected_body);
             }
             other => panic!(
                 "Expected Action::Respond({expected_status}), got {other:?}"
@@ -678,17 +679,10 @@ mod tests {
         );
         let chain: Vec<Arc<dyn PreUpstreamPlugin>> = vec![plugin];
 
-        // 1. Cold miss -> yields via `.await`, decodes chunked body
         let mut h1 = HeaderView::empty();
-        h1.insert(http::header::AUTHORIZATION, b"Bearer tok_chunked_1");
+        h1.insert("authorization", b"Bearer tok_chunked_1");
         h1.insert("x-client-note", b"preserve-if-claim-absent");
-        let mut req1 = L7Request::new(
-            Method::GET,
-            Uri::from_static("/orders"),
-            Version::HTTP_11,
-            h1,
-            Body::Empty,
-        );
+        let mut req1 = make_get_req(b"/orders", h1);
         let mut up1 = 1;
         let act1 = run_pre_upstream_plugins_async(&chain, &mut req1, &mut up1).await;
         assert!(matches!(act1, Action::Continue));
@@ -700,16 +694,9 @@ mod tests {
         );
         assert!(req1.headers.get("authorization").is_none());
 
-        // 2. Warm hit -> 0 extra IdP calls, served strictly synchronously via try_on_upstream_request!
         let mut h2 = HeaderView::empty();
-        h2.insert(http::header::AUTHORIZATION, b"Bearer tok_chunked_1");
-        let mut req2 = L7Request::new(
-            Method::GET,
-            Uri::from_static("/orders"),
-            Version::HTTP_11,
-            h2,
-            Body::Empty,
-        );
+        h2.insert("authorization", b"Bearer tok_chunked_1");
+        let mut req2 = make_get_req(b"/orders", h2);
         let mut up2 = 1;
         let sync_hit = chain[0].try_on_upstream_request(&mut req2, &mut up2);
         assert!(matches!(sync_hit, Some(Action::Continue)));
@@ -773,14 +760,8 @@ mod tests {
             .unwrap();
 
         let mut h = HeaderView::empty();
-        h.insert(http::header::AUTHORIZATION, b"Bearer tok_https");
-        let mut req = L7Request::new(
-            Method::GET,
-            Uri::from_static("/v1"),
-            Version::HTTP_11,
-            h,
-            Body::Empty,
-        );
+        h.insert("authorization", b"Bearer tok_https");
+        let mut req = make_get_req(b"/v1", h);
         let mut up = 1;
         let act = plugin.on_upstream_request_async(&mut req, &mut up).await;
         assert!(matches!(act, Action::Continue));
@@ -823,14 +804,8 @@ mod tests {
             let p = Arc::clone(&plugin);
             futs.push(tokio::spawn(async move {
                 let mut h = HeaderView::empty();
-                h.insert(http::header::AUTHORIZATION, b"Bearer shared_cold_token");
-                let mut req = L7Request::new(
-                    Method::GET,
-                    Uri::from_static("/items"),
-                    Version::HTTP_11,
-                    h,
-                    Body::Empty,
-                );
+                h.insert("authorization", b"Bearer shared_cold_token");
+                let mut req = make_get_req(b"/items", h);
                 let mut up = 1;
                 let act = p.on_upstream_request_async(&mut req, &mut up).await;
                 assert!(matches!(act, Action::Continue));
@@ -886,14 +861,8 @@ mod tests {
 
         let make_req = || {
             let mut h = HeaderView::empty();
-            h.insert(http::header::AUTHORIZATION, b"Bearer revoke_me");
-            L7Request::new(
-                Method::GET,
-                Uri::from_static("/transfer"),
-                Version::HTTP_11,
-                h,
-                Body::Empty,
-            )
+            h.insert("authorization", b"Bearer revoke_me");
+            make_get_req(b"/transfer", h)
         };
 
         let mut up = 1;
@@ -907,14 +876,14 @@ mod tests {
             plugin
                 .on_upstream_request_async(&mut make_req(), &mut up)
                 .await,
-            StatusCode::UNAUTHORIZED,
+            401,
             br#"{"error":"unauthorized"}"#,
         );
         assert_json_error(
             plugin
                 .try_on_upstream_request(&mut make_req(), &mut up)
                 .unwrap(),
-            StatusCode::UNAUTHORIZED,
+            401,
             br#"{"error":"unauthorized"}"#,
         );
         assert_eq!(calls.load(AtomicOrdering::SeqCst), 2);
@@ -951,21 +920,15 @@ mod tests {
 
         let make_req = || {
             let mut h = HeaderView::empty();
-            h.insert(http::header::AUTHORIZATION, b"Bearer low_scope_tok");
-            L7Request::new(
-                Method::GET,
-                Uri::from_static("/orders"),
-                Version::HTTP_11,
-                h,
-                Body::Empty,
-            )
+            h.insert("authorization", b"Bearer low_scope_tok");
+            make_get_req(b"/orders", h)
         };
 
         let mut up = 1;
         let mut req1 = make_req();
         assert_json_error(
             plugin.on_upstream_request_async(&mut req1, &mut up).await,
-            StatusCode::FORBIDDEN,
+            403,
             br#"{"error":"forbidden"}"#,
         );
         assert_eq!(
@@ -976,7 +939,7 @@ mod tests {
             plugin
                 .try_on_upstream_request(&mut make_req(), &mut up)
                 .unwrap(),
-            StatusCode::FORBIDDEN,
+            403,
             br#"{"error":"forbidden"}"#,
         );
         assert_eq!(calls.load(AtomicOrdering::SeqCst), 1);
@@ -997,7 +960,7 @@ mod tests {
             fail_closed
                 .on_upstream_request_async(&mut make_req(), &mut up)
                 .await,
-            StatusCode::BAD_GATEWAY,
+            502,
             br#"{"error":"upstream_error"}"#,
         );
 
@@ -1050,14 +1013,8 @@ mod tests {
 
         let mut up = 1;
         let mut h_ok = HeaderView::empty();
-        h_ok.insert(http::header::AUTHORIZATION, b"Bearer tok_valid_a0");
-        let mut req_ok = L7Request::new(
-            Method::GET,
-            Uri::from_static("/api"),
-            Version::HTTP_11,
-            h_ok,
-            Body::Empty,
-        );
+        h_ok.insert("authorization", b"Bearer tok_valid_a0");
+        let mut req_ok = make_get_req(b"/api", h_ok);
         assert!(matches!(
             auth0_plugin
                 .on_upstream_request_async(&mut req_ok, &mut up)
@@ -1067,19 +1024,13 @@ mod tests {
         assert_eq!(req_ok.headers.get("x-user-id").unwrap(), b"auth0|123");
 
         let mut h_bad = HeaderView::empty();
-        h_bad.insert(http::header::AUTHORIZATION, b"Bearer tok_expired_a0");
-        let mut req_bad = L7Request::new(
-            Method::GET,
-            Uri::from_static("/api"),
-            Version::HTTP_11,
-            h_bad,
-            Body::Empty,
-        );
+        h_bad.insert("authorization", b"Bearer tok_expired_a0");
+        let mut req_bad = make_get_req(b"/api", h_bad);
         assert_json_error(
             auth0_plugin
                 .on_upstream_request_async(&mut req_bad, &mut up)
                 .await,
-            StatusCode::UNAUTHORIZED,
+            401,
             br#"{"error":"unauthorized"}"#,
         );
 
@@ -1123,14 +1074,8 @@ mod tests {
         .unwrap();
 
         let mut h_v = HeaderView::empty();
-        h_v.insert(http::header::AUTHORIZATION, b"Bearer vlt_good_tok");
-        let mut req_v = L7Request::new(
-            Method::GET,
-            Uri::from_static("/secrets"),
-            Version::HTTP_11,
-            h_v,
-            Body::Empty,
-        );
+        h_v.insert("authorization", b"Bearer vlt_good_tok");
+        let mut req_v = make_get_req(b"/secrets", h_v);
         assert!(matches!(
             vault_plugin
                 .on_upstream_request_async(&mut req_v, &mut up)

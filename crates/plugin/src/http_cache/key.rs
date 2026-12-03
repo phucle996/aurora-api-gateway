@@ -37,7 +37,7 @@ pub fn compile_key_headers(header_names: &[String]) -> Result<Box<[CompiledKeyHe
         let lower = trimmed.to_ascii_lowercase();
         let hdr_name = HeaderName::from_bytes(lower.as_bytes())
             .map_err(|e| format!("invalid header name '{raw}': {e}"))?;
-        let key = HeaderKey::from_name(hdr_name);
+        let key = HeaderKey::from_bytes(hdr_name.as_str().as_bytes());
         compiled.push(CompiledKeyHeader {
             canonical_name: lower.into_boxed_str(),
             key,
@@ -66,7 +66,7 @@ pub fn hash_route_request(
         hasher.write(hdr.canonical_name.as_bytes());
         hasher.write_u8(b'=');
         if let Some(val) = headers
-            .get_prehashed(&hdr.key)
+            .get(&hdr.key)
             .and_then(|v| std::str::from_utf8(v).ok())
         {
             hasher.write_u8(1);

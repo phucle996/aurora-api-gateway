@@ -35,7 +35,7 @@ use std::sync::{Arc, OnceLock};
 use http::header::HeaderName;
 use tokio::sync::Notify;
 use aurora_engine::clock::coarse_sec;
-use aurora_engine::{HeaderView, L7Response};
+use aurora_engine::{HeaderKey, HeaderView, L7Response};
 use aurora_etp::EtpInstance;
 
 use crate::capability::{AccessLevel, PluginCapability, SupportedProtocols};
@@ -52,11 +52,10 @@ use crate::egress::openai_token_quota::providers::{
 use crate::egress::openai_token_quota::scanner::scan_token_usage;
 use crate::egress::openai_token_quota::validation::validate_openai_token_quota_config;
 
-static HDR_PROMPT: HeaderName = HeaderName::from_static("x-ai-prompt-tokens");
-static HDR_COMPLETION: HeaderName = HeaderName::from_static("x-ai-completion-tokens");
-static HDR_TOTAL: HeaderName = HeaderName::from_static("x-ai-total-tokens");
-static HDR_CACHED: HeaderName = HeaderName::from_static("x-ai-cached-tokens");
-static HDR_STATUS: HeaderName = HeaderName::from_static("x-ai-metering-status");
+const HDR_PROMPT: HeaderKey = HeaderKey::from_static("x-ai-prompt-tokens");
+const HDR_COMPLETION: HeaderKey = HeaderKey::from_static("x-ai-completion-tokens");
+const HDR_TOTAL: HeaderKey = HeaderKey::from_static("x-ai-total-tokens");
+const HDR_CACHED: HeaderKey = HeaderKey::from_static("x-ai-cached-tokens");
 
 /// Zero-allocation, shared-arena OpenAI token quota plugin (`local` & `distributed`).
 pub struct OpenAiTokenQuotaPlugin {
@@ -117,16 +116,6 @@ impl OpenAiTokenQuotaPlugin {
             counted_requests_total: Arc::new(AtomicU64::new(0)),
             counted_tokens_total: Arc::new(AtomicU64::new(0)),
         })
-    }
-
-    #[inline(always)]
-    fn write_u64_header(
-        headers: &mut HeaderView<'_>,
-        name: &HeaderName,
-        val: u64,
-        _buf: &mut itoa::Buffer,
-    ) {
-        headers.set_u64(name, val);
     }
 }
 
@@ -219,13 +208,12 @@ impl PostResponsePlugin for OpenAiTokenQuotaPlugin {
         req_headers: &HeaderView<'_>,
         resp: &mut L7Response<'_>,
     ) {
-        let Some(usage) = scan_token_usage(resp.body.as_slice()) else {
-            resp.headers.insert(&HDR_STATUS, b"no_usage_found");
+        let Some(usage) = scan_token_usage(resp.body.as_ref()) else {
+            resp.headers
+                .set_static(b"x-ai-metering-status", b"no_usage_found");
             return;
         };
 
-        // Combine all present configured headers hierarchically as `seg1.seg2...`
-        // in CPU registers + bounded 62B stack buffer (zero heap allocation).
         let mut hasher = Fnv1aHasher::new();
         let mut key_buf = [0u8; MAX_CONSUMER_KEY_LEN];
         let mut key_len = 0usize;
@@ -233,7 +221,7 @@ impl PostResponsePlugin for OpenAiTokenQuotaPlugin {
 
         for h in &self.consumer_id_headers {
             if let Some(val) = req_headers
-                .get(h)
+                .get(h.as_str())
                 .and_then(|v| std::str::from_utf8(v).ok())
             {
                 let trimmed = val.trim();
@@ -247,8 +235,6 @@ impl PostResponsePlugin for OpenAiTokenQuotaPlugin {
                     }
                     let bytes = trimmed.as_bytes();
                     hasher.write_bytes(bytes);
-                    // INVARIANT: Use checked `.get_mut(..)` / `.get(..)` + `saturating_sub`
-                    // instead of `[..]` so LLVM emits zero `slice_index_fail` stubs on Frontline.
                     let copy_len = bytes
                         .len()
                         .min(MAX_CONSUMER_KEY_LEN.saturating_sub(key_len));
@@ -284,47 +270,30 @@ impl PostResponsePlugin for OpenAiTokenQuotaPlugin {
             self.refill_notify.notify_one();
         }
 
-        // Always emit the 4 standard client token headers (branchless on 0).
-        let mut itoa_buf = itoa::Buffer::new();
-        Self::write_u64_header(
-            &mut resp.headers,
-            &HDR_PROMPT,
-            usage.prompt_tokens,
-            &mut itoa_buf,
-        );
-        Self::write_u64_header(
-            &mut resp.headers,
-            &HDR_COMPLETION,
-            usage.completion_tokens,
-            &mut itoa_buf,
-        );
-        Self::write_u64_header(
-            &mut resp.headers,
-            &HDR_TOTAL,
-            usage.total_tokens,
-            &mut itoa_buf,
-        );
-        Self::write_u64_header(
-            &mut resp.headers,
-            &HDR_CACHED,
-            usage.cached_prompt_tokens,
-            &mut itoa_buf,
-        );
+        resp.headers.set_u64(&HDR_PROMPT, usage.prompt_tokens);
+        resp.headers
+            .set_u64(&HDR_COMPLETION, usage.completion_tokens);
+        resp.headers.set_u64(&HDR_TOTAL, usage.total_tokens);
+        resp.headers
+            .set_u64(&HDR_CACHED, usage.cached_prompt_tokens);
 
-        let status: &[u8] = if outcome.exhausted {
+        let status: &'static [u8] = if outcome.exhausted {
             b"quota_exhausted"
         } else {
             b"success"
         };
-        resp.headers.insert(&HDR_STATUS, status);
+        resp.headers.set_static(b"x-ai-metering-status", status);
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use http::StatusCode;
+    use std::borrow::Cow;
+
+    use aurora_engine::HttpVersion;
     use serde_json::json;
+
+    use super::*;
 
     #[test]
     fn test_openai_token_quota_emits_4_token_headers_without_cost() {
@@ -341,7 +310,12 @@ mod tests {
         req_ws.insert("x-tenant-id", b"tenant-a");
 
         let body = br#"{"id":"1","model":"deepseek-chat","usage":{"prompt_tokens":1540,"completion_tokens":320,"total_tokens":1860}}"#;
-        let mut resp = L7Response::from_bytes(StatusCode::OK, body.as_slice());
+        let mut resp = L7Response::new(
+            200,
+            HttpVersion::Http11,
+            HeaderView::empty(),
+            Cow::Borrowed(body.as_slice()),
+        );
         let req_state = aurora_engine::RequestState::default();
         plugin.on_response(&req_state, &req_ws, &mut resp);
 
@@ -375,8 +349,18 @@ mod tests {
         let body1 = br#"{"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}"#;
         let body2 = br#"{"usage":{"prompt_tokens":20,"completion_tokens":10,"total_tokens":30,"prompt_tokens_details":{"cached_tokens":4}}}"#;
 
-        let mut resp1 = L7Response::from_bytes(StatusCode::OK, body1.as_slice());
-        let mut resp2 = L7Response::from_bytes(StatusCode::OK, body2.as_slice());
+        let mut resp1 = L7Response::new(
+            200,
+            HttpVersion::Http11,
+            HeaderView::empty(),
+            Cow::Borrowed(body1.as_slice()),
+        );
+        let mut resp2 = L7Response::new(
+            200,
+            HttpVersion::Http11,
+            HeaderView::empty(),
+            Cow::Borrowed(body2.as_slice()),
+        );
         let req_state = aurora_engine::RequestState::default();
         plugin.on_response(&req_state, &req_ws, &mut resp1);
         plugin.on_response(&req_state, &req_ws, &mut resp2);

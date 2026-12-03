@@ -14,10 +14,8 @@ use std::fmt::Write as _;
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
-use bytes::Bytes;
-use http::header::{CONTENT_LENGTH, RETRY_AFTER};
-use http::{HeaderName, HeaderValue, StatusCode};
-use aurora_engine::{Action, L7Request, LocalResponse};
+use http::HeaderValue;
+use aurora_engine::{Action, HeaderKey, L7Request, LocalResponse};
 use aurora_etp::EtpInstance;
 
 use super::algorithm::{CompiledDecision, ShardedMeteringState};
@@ -31,12 +29,14 @@ use crate::config::PluginConfig;
 use crate::error::PluginError;
 use crate::ingress::PreUpstreamPlugin;
 
-static X_METERING_TIER: HeaderName = HeaderName::from_static("x-metering-tier");
-static X_METERING_REMAINING: HeaderName = HeaderName::from_static("x-metering-remaining");
-static X_METERING_WINDOW: HeaderName = HeaderName::from_static("x-metering-window");
-static X_METERING_BALANCE: HeaderName = HeaderName::from_static("x-metering-balance");
-static X_METERING_EXHAUSTED_WINDOW: HeaderName =
-    HeaderName::from_static("x-metering-exhausted-window");
+const X_METERING_TIER: HeaderKey = HeaderKey::from_static("x-metering-tier");
+const X_METERING_REMAINING: HeaderKey = HeaderKey::from_static("x-metering-remaining");
+const X_METERING_WINDOW: HeaderKey = HeaderKey::from_static("x-metering-window");
+const X_METERING_BALANCE: HeaderKey = HeaderKey::from_static("x-metering-balance");
+const X_METERING_EXHAUSTED_WINDOW: HeaderKey =
+    HeaderKey::from_static("x-metering-exhausted-window");
+const CONTENT_LENGTH_KEY: HeaderKey = HeaderKey::from_static("content-length");
+const RETRY_AFTER_KEY: HeaderKey = HeaderKey::from_static("retry-after");
 
 /// Ingress multi-tenant API metering and billing enforcement engine.
 pub struct ApiMeteringPlugin {
@@ -186,7 +186,7 @@ impl PreUpstreamPlugin for ApiMeteringPlugin {
             default_tier,
         );
 
-        let mut now_sec = req.headers.ingress_time_sec();
+        let mut now_sec = req.state.ingress_time_sec();
         if now_sec == 0 {
             now_sec = aurora_engine::clock::coarse_sec();
         }
@@ -247,11 +247,8 @@ fn handle_missing_account(req: &mut L7Request<'_>) -> Action {
     req.headers
         .insert_bypass_static(b"content-type", b"application/json; charset=utf-8");
     req.headers
-        .insert_bypass_u64(CONTENT_LENGTH, BODY.len() as u64);
-    Action::Respond(LocalResponse::from_bytes(
-        StatusCode::BAD_REQUEST,
-        Bytes::from_static(BODY),
-    ))
+        .insert_bypass_u64(&CONTENT_LENGTH_KEY, BODY.len() as u64);
+    Action::Respond(LocalResponse::from_static(400, BODY))
 }
 
 #[cold]
@@ -320,13 +317,13 @@ fn handle_exhausted(
             push_json_escaped(&mut json_payload, window_str);
             let _ = write!(json_payload, r#"","reset_seconds":{}}}"#, reset_seconds);
 
-            let body_bytes = Bytes::from(json_payload);
+            let body_bytes = json_payload.into_bytes();
             let len = body_bytes.len();
 
             req.headers
                 .insert_bypass_static(b"content-type", b"application/json; charset=utf-8");
             req.headers
-                .insert_bypass_u64(CONTENT_LENGTH, len as u64);
+                .insert_bypass_u64(&CONTENT_LENGTH_KEY, len as u64);
             if let Some(ref tv) = tier.tier_header_val {
                 req.headers.insert_bypass(&X_METERING_TIER, tv.as_bytes());
             }
@@ -345,17 +342,14 @@ fn handle_exhausted(
                 }
             }
             if reset_seconds > 0 {
-                req.headers.insert_bypass_u64(RETRY_AFTER, reset_seconds);
+                req.headers.insert_bypass_u64(&RETRY_AFTER_KEY, reset_seconds);
             }
 
-            Action::Respond(LocalResponse::from_bytes(
-                StatusCode::PAYMENT_REQUIRED,
-                body_bytes,
-            ))
+            Action::Respond(LocalResponse::from_vec(402, body_bytes))
         }
         ExhaustedAction::Reject429 => {
             if reset_seconds > 0 {
-                req.headers.insert_bypass_u64(RETRY_AFTER, reset_seconds);
+                req.headers.insert_bypass_u64(&RETRY_AFTER_KEY, reset_seconds);
             }
             if let Some(ref tv) = tier.tier_header_val {
                 req.headers.insert_bypass(&X_METERING_TIER, tv.as_bytes());
@@ -363,8 +357,8 @@ fn handle_exhausted(
             req.headers
                 .insert_bypass_static(b"x-metering-exhausted", b"true");
 
-            Action::Respond(LocalResponse::json_error(
-                StatusCode::TOO_MANY_REQUESTS,
+            Action::Respond(LocalResponse::from_static(
+                429,
                 br#"{"error":"rate_limited"}"#,
             ))
         }

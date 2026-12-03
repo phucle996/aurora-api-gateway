@@ -430,7 +430,7 @@ impl IntrospectionCache {
     /// Constructs a hardware-sized Per-Core Two-Tier cache bounded by L3 LLC (`<= 4 MiB`)
     /// and Cold DRAM (`<= 2% RAM`, max `256 MiB`).
     pub fn new(cache_ttl_secs: u64, negative_ttl_secs: u64) -> Self {
-        let cores = aurora_engine::worker::get_allowed_cores().len().max(1);
+        let cores = aurora_engine::sys::allowed_core_count();
         let mem = aurora_engine::sys::memory_limit_bytes();
         Self::hardware_sized(cores, mem, cache_ttl_secs, negative_ttl_secs)
     }

@@ -148,10 +148,10 @@ impl PostResponsePlugin for SecurityHeadersPlugin {
             match header {
                 CompiledHeader::InlineRegister { name, len, raw } => {
                     let slice = raw.get(..*len as usize).unwrap_or(&[]);
-                    resp.headers.set_inline_ascii(name.clone(), slice);
+                    resp.headers.insert(name.as_str(), slice);
                 }
                 CompiledHeader::StandardPointer { name, value } => {
-                    resp.headers.insert(name.clone(), value.as_bytes());
+                    resp.headers.insert(name.as_str(), value.as_bytes());
                 }
             }
         }

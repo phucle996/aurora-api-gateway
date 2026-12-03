@@ -54,13 +54,13 @@ impl HeaderMutationPlugin {
         let remove_keys: Vec<HeaderKey> = config
             .remove
             .iter()
-            .map(|name| HeaderKey::from_name(name.clone()))
+            .map(|name| HeaderKey::from_bytes(name.as_str().as_bytes()))
             .collect();
 
         let sets: Vec<(HeaderKey, HeaderValue)> = config
             .set
             .iter()
-            .map(|(name, val)| (HeaderKey::from_name(name.clone()), val.clone()))
+            .map(|(name, val)| (HeaderKey::from_bytes(name.as_str().as_bytes()), val.clone()))
             .collect();
 
         let appends = config.append.clone();
@@ -156,26 +156,23 @@ impl PreUpstreamPlugin for HeaderMutationPlugin {
             return Action::Continue;
         }
 
-        // Step 1: Delete configured headers present in the incoming view
         if (mask & OP_REMOVE) != 0 {
             for key in &self.remove_keys {
-                if req.headers.contains_prehashed(key) {
-                    req.headers.remove(&key.name);
+                if req.headers.contains_key(key) {
+                    req.headers.remove(key);
                 }
             }
         }
 
-        // Step 2: Set / overwrite static header values
         if (mask & OP_SET) != 0 {
             for (key, val) in &self.sets {
-                req.headers.insert_prehashed(key, val.as_bytes());
+                req.headers.insert(key, val.as_bytes());
             }
         }
 
-        // Step 3: Append static header values
         if (mask & OP_APPEND) != 0 {
             for (name, val) in &self.appends {
-                req.headers.append(name, val.as_bytes());
+                req.headers.append(name.as_str(), val.as_bytes());
             }
         }
 
@@ -198,8 +195,7 @@ impl PreUpstreamPlugin for HeaderMutationPlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use http::{Method, Uri, Version};
-    use aurora_engine::{Body, HeaderView};
+    use aurora_engine::{HeaderView, HttpMethod, HttpVersion};
 
     #[test]
     fn test_does_not_touch_unconfigured_headers() {
@@ -213,29 +209,23 @@ mod tests {
         );
 
         let mut headers = HeaderView::empty();
-        headers.insert(http::header::CONNECTION, b"keep-alive, x-custom-hop");
-        headers.insert(http::header::TE, b"trailers");
-        headers.insert(http::header::UPGRADE, b"websocket");
+        headers.insert("connection", b"keep-alive, x-custom-hop");
+        headers.insert("te", b"trailers");
+        headers.insert("upgrade", b"websocket");
         headers.insert("x-only-remove-this", b"bye");
 
-        let mut req = L7Request::new(
-            Method::GET,
-            Uri::from_static("/"),
-            Version::HTTP_11,
-            headers,
-            Body::Empty,
-        );
+        let mut req = L7Request::new(HttpMethod::Get, b"/", HttpVersion::Http11, headers, &[]);
         let mut target = 1;
         let action = plugin.on_upstream_request(&mut req, &mut target);
 
         assert!(matches!(action, Action::Continue));
         assert!(!req.headers.contains_key("x-only-remove-this"));
         assert_eq!(
-            req.headers.get(http::header::CONNECTION).unwrap(),
+            req.headers.get("connection").unwrap(),
             b"keep-alive, x-custom-hop"
         );
-        assert_eq!(req.headers.get(http::header::TE).unwrap(), b"trailers");
-        assert_eq!(req.headers.get(http::header::UPGRADE).unwrap(), b"websocket");
+        assert_eq!(req.headers.get("te").unwrap(), b"trailers");
+        assert_eq!(req.headers.get("upgrade").unwrap(), b"websocket");
     }
 
     #[test]
@@ -265,21 +255,18 @@ mod tests {
         headers.insert_bypass("x-keep-bypass", b"keep-me");
 
         let mut req = L7Request::new(
-            Method::GET,
-            Uri::from_static("/v1/items"),
-            Version::HTTP_11,
+            HttpMethod::Get,
+            b"/v1/items",
+            HttpVersion::Http11,
             headers,
-            Body::Empty,
+            &[],
         );
         let mut target = 1;
         plugin.on_upstream_request(&mut req, &mut target);
 
         assert!(!req.headers.contains_key("x-request-id"));
         assert!(!req.headers.contains_key("x-forwarded-for"));
-        assert_eq!(
-            req.headers.get(http::header::HOST).unwrap(),
-            b"overwritten.internal"
-        );
+        assert_eq!(req.headers.get("host").unwrap(), b"overwritten.internal");
         assert_eq!(req.headers.get("x-trace").unwrap(), b"hop-1");
         assert_eq!(req.headers.bypass_get("x-keep-bypass").unwrap(), b"keep-me");
     }
@@ -307,13 +294,7 @@ mod tests {
         headers.append("x-custom-gateway", b"old-2");
         headers.append("x-hop", b"edge-1");
 
-        let mut req = L7Request::new(
-            Method::GET,
-            Uri::from_static("/test"),
-            Version::HTTP_11,
-            headers,
-            Body::Empty,
-        );
+        let mut req = L7Request::new(HttpMethod::Get, b"/test", HttpVersion::Http11, headers, &[]);
 
         let mut target = 1;
         let action = plugin.on_upstream_request(&mut req, &mut target);

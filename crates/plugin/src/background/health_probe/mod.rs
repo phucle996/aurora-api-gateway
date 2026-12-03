@@ -4,7 +4,7 @@ pub mod plugin;
 pub mod response;
 pub mod state;
 
-pub use plugin::{HealthProbeConfig, HealthProbePlugin};
+pub use plugin::{HealthProbeConfig, HealthProbePlugin, WorkerHeartbeats};
 pub use state::HealthState;
 
 pub mod validation;

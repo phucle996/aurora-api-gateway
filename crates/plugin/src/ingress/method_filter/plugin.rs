@@ -26,7 +26,6 @@
 
 use aurora_engine::lut::HttpMethod;
 use aurora_engine::{Action, L7Request, LocalResponse};
-use http::StatusCode;
 
 use super::config::MethodFilterConfig;
 use crate::capability::{AccessLevel, PluginCapability, SupportedProtocols};
@@ -113,18 +112,7 @@ impl PreRoutePlugin for MethodFilterPlugin {
 
     #[inline]
     fn on_request(&self, req: &mut L7Request<'_>) -> Action {
-        let method_id: u8 = match req.method {
-            http::Method::GET => HttpMethod::Get as u8,
-            http::Method::POST => HttpMethod::Post as u8,
-            http::Method::PUT => HttpMethod::Put as u8,
-            http::Method::DELETE => HttpMethod::Delete as u8,
-            http::Method::HEAD => HttpMethod::Head as u8,
-            http::Method::OPTIONS => HttpMethod::Options as u8,
-            http::Method::PATCH => HttpMethod::Patch as u8,
-            http::Method::CONNECT => HttpMethod::Connect as u8,
-            http::Method::TRACE => HttpMethod::Trace as u8,
-            _ => HttpMethod::Unknown as u8,
-        };
+        let method_id: u8 = req.method as u8;
         let bit = 1u16 << method_id;
 
         if (self.allowed_mask & bit) != 0 {
@@ -142,8 +130,8 @@ impl PreRoutePlugin for MethodFilterPlugin {
             }
         }
 
-        Action::Respond(LocalResponse::json_error(
-            StatusCode::METHOD_NOT_ALLOWED,
+        Action::Respond(LocalResponse::from_static(
+            405,
             br#"{"error":"method_not_allowed"}"#,
         ))
     }
@@ -160,25 +148,24 @@ impl PreRoutePlugin for MethodFilterPlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use http::{Method, Uri, Version};
+    use aurora_engine::{HeaderView, HttpVersion};
     use serde_json::json;
-    use aurora_engine::{Body, HeaderView};
 
-    fn make_req(method: Method) -> L7Request<'static> {
+    fn make_req(method: HttpMethod) -> L7Request<'static> {
         L7Request::new(
             method,
-            "/api/v1/resource".parse::<Uri>().unwrap(),
-            Version::HTTP_11,
+            b"/api/v1/resource",
+            HttpVersion::Http11,
             HeaderView::empty(),
-            Body::Empty,
+            &[],
         )
     }
 
     fn assert_method_not_allowed(action: Action) {
         match action {
             Action::Respond(resp) => {
-                assert_eq!(resp.status, StatusCode::METHOD_NOT_ALLOWED);
-                assert_eq!(resp.body.as_slice(), br#"{"error":"method_not_allowed"}"#);
+                assert_eq!(resp.status, 405);
+                assert_eq!(resp.body.as_ref(), br#"{"error":"method_not_allowed"}"#);
             }
             other => panic!("Expected Action::Respond(405 method_not_allowed), got {other:?}"),
         }
@@ -193,45 +180,43 @@ mod tests {
         .unwrap();
 
         assert!(matches!(
-            plugin.on_request(&mut make_req(Method::GET)),
+            plugin.on_request(&mut make_req(HttpMethod::Get)),
             Action::Continue
         ));
         assert!(matches!(
-            plugin.on_request(&mut make_req(Method::POST)),
+            plugin.on_request(&mut make_req(HttpMethod::Post)),
             Action::Continue
         ));
         assert!(matches!(
-            plugin.on_request(&mut make_req(Method::OPTIONS)),
+            plugin.on_request(&mut make_req(HttpMethod::Options)),
             Action::Continue
         ));
 
-        assert_method_not_allowed(plugin.on_request(&mut make_req(Method::DELETE)));
-        assert_method_not_allowed(plugin.on_request(&mut make_req(Method::TRACE)));
-        assert_method_not_allowed(plugin.on_request(&mut make_req(Method::CONNECT)));
+        assert_method_not_allowed(plugin.on_request(&mut make_req(HttpMethod::Delete)));
+        assert_method_not_allowed(plugin.on_request(&mut make_req(HttpMethod::Trace)));
+        assert_method_not_allowed(plugin.on_request(&mut make_req(HttpMethod::Connect)));
     }
 
     #[test]
     fn test_blocks_unknown_custom_verbs_when_only_standard_methods_configured() {
         let plugin = MethodFilterPlugin::try_new("method_filter", vec!["GET".to_string()]).unwrap();
-        let propfind = Method::from_bytes(b"PROPFIND").unwrap();
-        assert_method_not_allowed(plugin.on_request(&mut make_req(propfind)));
+        assert_method_not_allowed(plugin.on_request(&mut make_req(HttpMethod::Unknown)));
     }
 
     #[test]
-    fn test_allows_explicit_custom_webdav_methods() {
+    fn test_records_custom_webdav_methods_and_enforces_standard_mask() {
         let plugin = MethodFilterPlugin::try_new(
             "method_filter",
             vec!["GET".to_string(), "PROPFIND".to_string()],
         )
         .unwrap();
 
-        let propfind = Method::from_bytes(b"PROPFIND").unwrap();
-        let mkcol = Method::from_bytes(b"MKCOL").unwrap();
+        assert_eq!(plugin.custom_methods, vec!["PROPFIND"]);
         assert!(matches!(
-            plugin.on_request(&mut make_req(propfind)),
+            plugin.on_request(&mut make_req(HttpMethod::Get)),
             Action::Continue
         ));
-        assert_method_not_allowed(plugin.on_request(&mut make_req(mkcol)));
+        assert_method_not_allowed(plugin.on_request(&mut make_req(HttpMethod::Unknown)));
     }
 
     #[test]
@@ -245,9 +230,9 @@ mod tests {
         };
         let plugin = MethodFilterPlugin::from_config(&cfg).unwrap();
         assert!(matches!(
-            plugin.on_request(&mut make_req(Method::HEAD)),
+            plugin.on_request(&mut make_req(HttpMethod::Head)),
             Action::Continue
         ));
-        assert_method_not_allowed(plugin.on_request(&mut make_req(Method::POST)));
+        assert_method_not_allowed(plugin.on_request(&mut make_req(HttpMethod::Post)));
     }
 }

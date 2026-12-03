@@ -208,14 +208,13 @@ impl PreRoutePlugin for IpFilterPlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use http::{Method, StatusCode, Uri, Version};
-    use aurora_engine::{Body, HeaderView};
+    use aurora_engine::{HeaderView, HttpMethod, HttpVersion};
 
     fn assert_ip_blocked(action: Action) {
         match action {
             Action::Respond(resp) => {
-                assert_eq!(resp.status, StatusCode::FORBIDDEN);
-                assert_eq!(resp.body.as_slice(), br#"{"error":"ip_blocked"}"#);
+                assert_eq!(resp.status, 403);
+                assert_eq!(resp.body.as_ref(), br#"{"error":"ip_blocked"}"#);
             }
             other => panic!("Expected Action::Respond(403 ip_blocked), got {other:?}"),
         }
@@ -223,11 +222,11 @@ mod tests {
 
     fn make_request_with_ip(ip: &str) -> L7Request<'static> {
         let mut req = L7Request::new(
-            Method::GET,
-            Uri::from_static("/api/data"),
-            Version::HTTP_11,
+            HttpMethod::Get,
+            b"/api/data",
+            HttpVersion::Http11,
             HeaderView::empty(),
-            Body::Empty,
+            &[],
         );
         req.headers.insert("x-forwarded-for", ip.as_bytes());
         req
@@ -428,25 +427,23 @@ mod tests {
             },
         );
 
-        // Duplicate X-Real-IP headers (HTTP Header Smuggling) must be rejected
         let mut req_dup = L7Request::new(
-            Method::GET,
-            Uri::from_static("/api/data"),
-            Version::HTTP_11,
+            HttpMethod::Get,
+            b"/api/data",
+            HttpVersion::Http11,
             HeaderView::empty(),
-            Body::Empty,
+            &[],
         );
         req_dup.headers.append("x-real-ip", b"10.0.0.1");
         req_dup.headers.append("x-real-ip", b"203.0.113.5");
         assert_ip_blocked(plugin_real_ip.on_request(&mut req_dup));
 
-        // Comma-separated list inside single-value X-Real-IP must be rejected
         let mut req_comma = L7Request::new(
-            Method::GET,
-            Uri::from_static("/api/data"),
-            Version::HTTP_11,
+            HttpMethod::Get,
+            b"/api/data",
+            HttpVersion::Http11,
             HeaderView::empty(),
-            Body::Empty,
+            &[],
         );
         req_comma
             .headers

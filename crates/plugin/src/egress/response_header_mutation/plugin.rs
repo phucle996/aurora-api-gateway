@@ -16,8 +16,8 @@
 //! - **In-Place Mutation**: Modifies [`L7Response`] headers directly on the worker hot path.
 
 use crate::config::PluginConfig;
-use http::header::{HeaderName, HeaderValue};
-use aurora_engine::{HeaderView, L7Response};
+use http::header::HeaderValue;
+use aurora_engine::{HeaderKey, HeaderView, L7Response};
 
 use super::config::{
     OP_DYNAMIC_ADD, OP_DYNAMIC_ANY, OP_DYNAMIC_SET, OP_DYNAMIC_SET_IF_MISSING, OP_REMOVE,
@@ -43,12 +43,12 @@ pub struct ResponseHeaderMutationPlugin {
     pub remove_fingerprints: [u8; 32],
     /// Active number of removal fingerprints (0..=32).
     pub remove_fingerprint_len: usize,
-    static_sets: Vec<(HeaderName, HeaderValue)>,
-    dynamic_sets: Vec<(HeaderName, ResponseDynamicVar)>,
-    static_adds: Vec<(HeaderName, HeaderValue)>,
-    dynamic_adds: Vec<(HeaderName, ResponseDynamicVar)>,
-    static_set_if_missing: Vec<(HeaderName, HeaderValue)>,
-    dynamic_set_if_missing: Vec<(HeaderName, ResponseDynamicVar)>,
+    static_sets: Vec<(HeaderKey, HeaderValue)>,
+    dynamic_sets: Vec<(HeaderKey, ResponseDynamicVar)>,
+    static_adds: Vec<(HeaderKey, HeaderValue)>,
+    dynamic_adds: Vec<(HeaderKey, ResponseDynamicVar)>,
+    static_set_if_missing: Vec<(HeaderKey, HeaderValue)>,
+    dynamic_set_if_missing: Vec<(HeaderKey, ResponseDynamicVar)>,
 }
 
 impl ResponseHeaderMutationPlugin {
@@ -76,11 +76,10 @@ impl ResponseHeaderMutationPlugin {
         let mut static_sets = Vec::new();
         let mut dynamic_sets = Vec::new();
         for (name, spec) in &config.set {
+            let key = HeaderKey::from_bytes(name.as_str().as_bytes());
             match spec {
-                ResponseHeaderValueSpec::Static(val) => {
-                    static_sets.push((name.clone(), val.clone()))
-                }
-                ResponseHeaderValueSpec::Variable(var) => dynamic_sets.push((name.clone(), *var)),
+                ResponseHeaderValueSpec::Static(val) => static_sets.push((key, val.clone())),
+                ResponseHeaderValueSpec::Variable(var) => dynamic_sets.push((key, *var)),
             }
         }
         if !static_sets.is_empty() {
@@ -93,11 +92,10 @@ impl ResponseHeaderMutationPlugin {
         let mut static_adds = Vec::new();
         let mut dynamic_adds = Vec::new();
         for (name, spec) in &config.add {
+            let key = HeaderKey::from_bytes(name.as_str().as_bytes());
             match spec {
-                ResponseHeaderValueSpec::Static(val) => {
-                    static_adds.push((name.clone(), val.clone()))
-                }
-                ResponseHeaderValueSpec::Variable(var) => dynamic_adds.push((name.clone(), *var)),
+                ResponseHeaderValueSpec::Static(val) => static_adds.push((key, val.clone())),
+                ResponseHeaderValueSpec::Variable(var) => dynamic_adds.push((key, *var)),
             }
         }
         if !static_adds.is_empty() {
@@ -110,13 +108,12 @@ impl ResponseHeaderMutationPlugin {
         let mut static_set_if_missing = Vec::new();
         let mut dynamic_set_if_missing = Vec::new();
         for (name, spec) in &config.set_if_missing {
+            let key = HeaderKey::from_bytes(name.as_str().as_bytes());
             match spec {
                 ResponseHeaderValueSpec::Static(val) => {
-                    static_set_if_missing.push((name.clone(), val.clone()))
+                    static_set_if_missing.push((key, val.clone()))
                 }
-                ResponseHeaderValueSpec::Variable(var) => {
-                    dynamic_set_if_missing.push((name.clone(), *var))
-                }
+                ResponseHeaderValueSpec::Variable(var) => dynamic_set_if_missing.push((key, *var)),
             }
         }
         if !static_set_if_missing.is_empty() {
@@ -161,15 +158,12 @@ impl PostResponsePlugin for ResponseHeaderMutationPlugin {
 
     fn on_response(
         &self,
-        _req_state: &aurora_engine::RequestState,
+        req_state: &aurora_engine::RequestState,
         req_headers: &HeaderView<'_>,
         resp: &mut L7Response<'_>,
     ) {
-        // Step 1: Remove explicitly requested headers
         if (self.op_mask & OP_REMOVE) != 0 && !resp.headers.is_empty() {
-            // When response contains very few headers while configured removals are 5..=32,
-            // probe keys via SIMD fingerprint vector to skip full linear removal scans.
-            if resp.headers.len_hint() <= 4
+            if resp.headers.len() <= 4
                 && self.remove_fingerprint_len > 4
                 && self.config.remove.len() <= 32
             {
@@ -187,31 +181,28 @@ impl PostResponsePlugin for ResponseHeaderMutationPlugin {
                 }
                 if any_match {
                     for name in &self.config.remove {
-                        resp.headers.remove(name);
+                        resp.headers.remove(name.as_str());
                     }
                 }
             } else {
                 for name in &self.config.remove {
-                    resp.headers.remove(name);
+                    resp.headers.remove(name.as_str());
                 }
             }
         }
 
-        // Step 2: Set or overwrite static headers
         if (self.op_mask & OP_STATIC_SET) != 0 {
             for (name, val) in &self.static_sets {
                 resp.headers.insert(name, val.as_bytes());
             }
         }
 
-        // Step 3: Append static multi-value headers
         if (self.op_mask & OP_STATIC_ADD) != 0 {
             for (name, val) in &self.static_adds {
                 resp.headers.append(name, val.as_bytes());
             }
         }
 
-        // Step 4: Set-if-missing static headers
         if (self.op_mask & OP_STATIC_SET_IF_MISSING) != 0 {
             for (name, val) in &self.static_set_if_missing {
                 if !resp.headers.contains_key(name) {
@@ -220,7 +211,6 @@ impl PostResponsePlugin for ResponseHeaderMutationPlugin {
             }
         }
 
-        // Step 5: Dynamic variables rendered into phase directive arena
         if (self.op_mask & OP_DYNAMIC_ANY) != 0 {
             if (self.op_mask & OP_DYNAMIC_SET) != 0 {
                 for (name, var) in &self.dynamic_sets {
@@ -231,10 +221,10 @@ impl PostResponsePlugin for ResponseHeaderMutationPlugin {
                             }
                         }
                         ResponseDynamicVar::Status => {
-                            resp.headers.set_u64(name, resp.status.as_u16() as u64);
+                            resp.headers.set_u64(name, resp.status as u64);
                         }
                         ResponseDynamicVar::TimestampEpoch => {
-                            resp.headers.set_u64(name, req_headers.ingress_time_sec());
+                            resp.headers.set_u64(name, req_state.ingress_time_sec());
                         }
                     }
                 }
@@ -249,10 +239,10 @@ impl PostResponsePlugin for ResponseHeaderMutationPlugin {
                             }
                         }
                         ResponseDynamicVar::Status => {
-                            resp.headers.append_u64(name, resp.status.as_u16() as u64);
+                            resp.headers.append_u64(name, resp.status as u64);
                         }
                         ResponseDynamicVar::TimestampEpoch => {
-                            resp.headers.append_u64(name, req_headers.ingress_time_sec());
+                            resp.headers.append_u64(name, req_state.ingress_time_sec());
                         }
                     }
                 }
@@ -269,10 +259,10 @@ impl PostResponsePlugin for ResponseHeaderMutationPlugin {
                                 }
                             }
                             ResponseDynamicVar::Status => {
-                                resp.headers.set_u64(name, resp.status.as_u16() as u64);
+                                resp.headers.set_u64(name, resp.status as u64);
                             }
                             ResponseDynamicVar::TimestampEpoch => {
-                                resp.headers.set_u64(name, req_headers.ingress_time_sec());
+                                resp.headers.set_u64(name, req_state.ingress_time_sec());
                             }
                         }
                     }

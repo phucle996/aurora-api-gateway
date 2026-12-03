@@ -69,7 +69,7 @@ impl SignedHeadersSpec {
             let mut prefix = lower.into_bytes();
             prefix.push(b':');
             let prefix_boxed = prefix.into_boxed_slice();
-            let key = HeaderKey::from_name(hname.clone());
+            let key = HeaderKey::from_bytes(hname.as_str().as_bytes());
 
             h1_headers.push((key.clone(), prefix_boxed.clone()));
 
@@ -179,7 +179,7 @@ fn feed_prehashed_header(
     prefix: &[u8],
 ) {
     ctx.update(prefix);
-    let mut vals = headers.get_all_prehashed(key);
+    let mut vals = headers.get_all(key);
     if let Some(first) = vals.next() {
         ctx.update(first.trim_ascii());
         for extra in vals {
@@ -223,7 +223,7 @@ pub fn sign_canonical_request(
         }
         if spec.h2_has_host {
             ctx.update(b"host:");
-            if let Some(val) = req.headers.get_prehashed(&KEY_HOST) {
+            if let Some(val) = req.headers.get(&KEY_HOST) {
                 ctx.update(val.trim_ascii());
             } else if let Some(auth) = req.authority {
                 ctx.update(auth.trim_ascii());

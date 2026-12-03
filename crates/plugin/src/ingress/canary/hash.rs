@@ -53,7 +53,7 @@ pub const fn hash_to_permille(hash: u64) -> u32 {
 /// Reads trimmed non-empty header value bytes directly from `HeaderView`.
 #[inline]
 fn extract_header_bytes<'a>(req: &'a L7Request<'_>, hdr: &HeaderName) -> Option<&'a [u8]> {
-    for val in req.headers.get_all(hdr) {
+    for val in req.headers.get_all(hdr.as_str()) {
         let trimmed = val.trim_ascii();
         if !trimmed.is_empty() {
             return Some(trimmed);

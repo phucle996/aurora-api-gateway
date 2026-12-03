@@ -15,9 +15,8 @@
 //!         └─ Scan all COOKIE headers == header_name (constant-time)  ──► No -> 403 Forbidden
 //! ```
 
-use http::header::{COOKIE, HOST, ORIGIN, REFERER};
-use http::{HeaderName, Method, StatusCode};
-use aurora_engine::{Action, L7Request, LocalResponse};
+use aurora_engine::{Action, HeaderKey, HttpMethod, L7Request, LocalResponse};
+use http::HeaderName;
 
 use super::validation::{CsrfConfig, validate_csrf_config};
 use crate::capability::{AccessLevel, PluginCapability, SupportedProtocols};
@@ -27,7 +26,11 @@ use crate::ingress::OriginPattern;
 use crate::ingress::PreUpstreamPlugin;
 use crate::ingress::hmac_auth::canonical::constant_time_eq;
 
-static SEC_FETCH_SITE: HeaderName = HeaderName::from_static("sec-fetch-site");
+const SEC_FETCH_SITE: HeaderKey = HeaderKey::from_static("sec-fetch-site");
+const ORIGIN_KEY: HeaderKey = HeaderKey::from_static("origin");
+const REFERER_KEY: HeaderKey = HeaderKey::from_static("referer");
+const COOKIE_KEY: HeaderKey = HeaderKey::from_static("cookie");
+const HOST_KEY: HeaderKey = HeaderKey::from_static("host");
 
 /// Compact bitmask for single-instruction safe HTTP method filtering.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,18 +49,18 @@ impl MethodMask {
     pub const EXTENSION: u16 = 1 << 9;
 
     #[inline(always)]
-    pub fn from_method(m: &Method) -> u16 {
-        match *m {
-            Method::GET => Self::GET,
-            Method::POST => Self::POST,
-            Method::PUT => Self::PUT,
-            Method::DELETE => Self::DELETE,
-            Method::HEAD => Self::HEAD,
-            Method::OPTIONS => Self::OPTIONS,
-            Method::PATCH => Self::PATCH,
-            Method::TRACE => Self::TRACE,
-            Method::CONNECT => Self::CONNECT,
-            _ => Self::EXTENSION,
+    pub const fn from_method(m: HttpMethod) -> u16 {
+        match m {
+            HttpMethod::Get => Self::GET,
+            HttpMethod::Post => Self::POST,
+            HttpMethod::Put => Self::PUT,
+            HttpMethod::Delete => Self::DELETE,
+            HttpMethod::Head => Self::HEAD,
+            HttpMethod::Options => Self::OPTIONS,
+            HttpMethod::Patch => Self::PATCH,
+            HttpMethod::Trace => Self::TRACE,
+            HttpMethod::Connect => Self::CONNECT,
+            HttpMethod::Unknown => Self::EXTENSION,
         }
     }
 
@@ -215,14 +218,14 @@ impl CsrfPlugin {
     #[cold]
     #[inline(never)]
     fn verify_legacy_origin_fallback(&self, req: &L7Request<'_>) -> bool {
-        if let Some(orig_val) = req.headers.get(ORIGIN) {
+        if let Some(orig_val) = req.headers.get(&ORIGIN_KEY) {
             let Some(orig) = std::str::from_utf8(orig_val).ok().map(str::trim) else {
                 return false;
             };
             return Self::matches_request_host(req, orig) || self.matches_trusted(orig);
         }
 
-        if let Some(ref_val) = req.headers.get(REFERER) {
+        if let Some(ref_val) = req.headers.get(&REFERER_KEY) {
             let Some(orig) = std::str::from_utf8(ref_val)
                 .ok()
                 .and_then(|s| extract_referer_origin(s.trim()))
@@ -232,9 +235,7 @@ impl CsrfPlugin {
             return Self::matches_request_host(req, orig) || self.matches_trusted(orig);
         }
 
-        // Missing Sec-Fetch-Site, Origin, AND Referer:
-        // reject if browser cookies are present; permit pure stateless/Bearer API callers.
-        req.headers.get(COOKIE).is_none()
+        req.headers.get(&COOKIE_KEY).is_none()
     }
 
     #[inline(never)]
@@ -249,9 +250,13 @@ impl CsrfPlugin {
 
         let req_host = req
             .headers
-            .get(HOST)
+            .get(&HOST_KEY)
             .and_then(|h| std::str::from_utf8(h).ok())
-            .or_else(|| req.uri.authority().map(|a| a.as_str()));
+            .or_else(|| {
+                (!req.host.is_empty())
+                    .then(|| std::str::from_utf8(req.host).ok())
+                    .flatten()
+            });
 
         req_host.is_some_and(|host| !host.is_empty() && host_part.eq_ignore_ascii_case(host))
     }
@@ -261,14 +266,14 @@ impl CsrfPlugin {
     fn verify_double_submit(ds: &CompiledDoubleSubmit, req: &L7Request<'_>) -> bool {
         let Some(hdr_tok) = req
             .headers
-            .get(&ds.header_name)
+            .get(ds.header_name.as_str())
             .map(|v| v.trim_ascii())
             .filter(|b| !b.is_empty())
         else {
             return false;
         };
 
-        for cookie_hdr in req.headers.get_all(COOKIE) {
+        for cookie_hdr in req.headers.get_all(&COOKIE_KEY) {
             if let Some(cookie_tok) = extract_cookie_value(cookie_hdr, &ds.cookie_prefix)
                 && !cookie_tok.is_empty()
                 && constant_time_eq(cookie_tok, hdr_tok)
@@ -292,16 +297,14 @@ impl PreUpstreamPlugin for CsrfPlugin {
     }
 
     fn on_upstream_request(&self, req: &mut L7Request<'_>, _targets: &mut u32) -> Action {
-        // Gate 1: Safe idempotent methods bypass in 1 bitmask instruction
-        if (self.safe_methods_mask & MethodMask::from_method(&req.method)) != 0 {
+        if (self.safe_methods_mask & MethodMask::from_method(req.method)) != 0 {
             return Action::Continue;
         }
 
-        // Gate 2 & 3: Modern Cross-Origin Protection (Sec-Fetch-Site fast path; cold legacy fallback)
         if let Some(site_val) = req.headers.get(&SEC_FETCH_SITE) {
             let Ok(site) = std::str::from_utf8(site_val) else {
-                return Action::Respond(LocalResponse::json_error(
-                    StatusCode::FORBIDDEN,
+                return Action::Respond(LocalResponse::from_static(
+                    403,
                     br#"{"error":"forbidden"}"#,
                 ));
             };
@@ -313,30 +316,29 @@ impl PreUpstreamPlugin for CsrfPlugin {
                 true
             } else {
                 req.headers
-                    .get(ORIGIN)
+                    .get(&ORIGIN_KEY)
                     .and_then(|o| std::str::from_utf8(o).ok())
                     .is_some_and(|orig| self.matches_trusted(orig.trim()))
             };
 
             if !allowed_fetch {
-                return Action::Respond(LocalResponse::json_error(
-                    StatusCode::FORBIDDEN,
+                return Action::Respond(LocalResponse::from_static(
+                    403,
                     br#"{"error":"forbidden"}"#,
                 ));
             }
         } else if self.config.enforce_origin && !self.verify_legacy_origin_fallback(req) {
-            return Action::Respond(LocalResponse::json_error(
-                StatusCode::FORBIDDEN,
+            return Action::Respond(LocalResponse::from_static(
+                403,
                 br#"{"error":"forbidden"}"#,
             ));
         }
 
-        // Gate 4: Optional Legacy Double-Submit Cookie Check (out-of-line for clean modern L1i)
         if let Some(ds) = &self.double_submit
             && !Self::verify_double_submit(ds, req)
         {
-            return Action::Respond(LocalResponse::json_error(
-                StatusCode::FORBIDDEN,
+            return Action::Respond(LocalResponse::from_static(
+                403,
                 br#"{"error":"forbidden"}"#,
             ));
         }
@@ -358,17 +360,29 @@ impl PreUpstreamPlugin for CsrfPlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use http::{Uri, Version};
-    use aurora_engine::{Body, HeaderView};
+    use aurora_engine::{HeaderView, HttpVersion};
 
-    fn build_req(method: Method, uri: &str, headers: HeaderView<'static>) -> L7Request<'static> {
-        L7Request::new(
-            method,
-            uri.parse::<Uri>().unwrap(),
-            Version::HTTP_11,
-            headers,
-            Body::Empty,
-        )
+    fn build_req<'a>(
+        method: HttpMethod,
+        uri: &'a str,
+        headers: HeaderView<'a>,
+    ) -> L7Request<'a> {
+        let (host, rest) = if let Some(after) = uri
+            .strip_prefix("https://")
+            .or_else(|| uri.strip_prefix("http://"))
+        {
+            match after.find('/') {
+                Some(idx) => (&after[..idx], &after[idx..]),
+                None => (after, "/"),
+            }
+        } else {
+            ("", uri)
+        };
+        let (path, query) = rest.split_once('?').unwrap_or((rest, ""));
+        let mut req = L7Request::new(method, path.as_bytes(), HttpVersion::Http11, headers, &[]);
+        req.host = host.as_bytes();
+        req.query = query.as_bytes();
+        req
     }
 
     fn modern_cfg(allow_same_site: bool) -> CsrfConfig {
@@ -384,8 +398,8 @@ mod tests {
     fn assert_forbidden(action: Action) {
         match action {
             Action::Respond(resp) => {
-                assert_eq!(resp.status, StatusCode::FORBIDDEN);
-                assert_eq!(resp.body.as_slice(), br#"{"error":"forbidden"}"#);
+                assert_eq!(resp.status, 403);
+                assert_eq!(resp.body.as_ref(), br#"{"error":"forbidden"}"#);
             }
             other => panic!("Expected Action::Respond(403 forbidden), got {other:?}"),
         }
@@ -396,8 +410,7 @@ mod tests {
         let plugin = CsrfPlugin::new("csrf_modern", modern_cfg(false)).unwrap();
         let mut target = 0;
 
-        // Safe methods bypass
-        for m in [Method::GET, Method::HEAD, Method::OPTIONS] {
+        for m in [HttpMethod::Get, HttpMethod::Head, HttpMethod::Options] {
             let mut r = build_req(m, "/api/data", HeaderView::empty());
             assert!(matches!(
                 plugin.on_upstream_request(&mut r, &mut target),
@@ -405,45 +418,41 @@ mod tests {
             ));
         }
 
-        // same-origin and none pass with zero cookie or token needed
         for site in ["same-origin", "none"] {
             let mut h = HeaderView::empty();
             h.insert("sec-fetch-site", site.as_bytes());
-            h.insert(COOKIE, b"sid=secret");
-            let mut r = build_req(Method::POST, "/api/pay", h);
+            h.insert("cookie", b"sid=secret");
+            let mut r = build_req(HttpMethod::Post, "/api/pay", h);
             assert!(matches!(
                 plugin.on_upstream_request(&mut r, &mut target),
                 Action::Continue
             ));
         }
 
-        // cross-site and untrusted same-site blocked
         for (site, orig) in [
             ("cross-site", "https://evil.com"),
             ("same-site", "https://blog.example.com"),
         ] {
             let mut h = HeaderView::empty();
             h.insert("sec-fetch-site", site.as_bytes());
-            h.insert(ORIGIN, orig.as_bytes());
-            let mut r = build_req(Method::POST, "/api/pay", h);
+            h.insert("origin", orig.as_bytes());
+            let mut r = build_req(HttpMethod::Post, "/api/pay", h);
             assert_forbidden(plugin.on_upstream_request(&mut r, &mut target));
         }
 
-        // Trusted partner cross-site passes
         let mut h_partner = HeaderView::empty();
         h_partner.insert("sec-fetch-site", b"cross-site");
-        h_partner.insert(ORIGIN, b"https://partner.example.com");
-        let mut r_partner = build_req(Method::POST, "/api/webhook", h_partner);
+        h_partner.insert("origin", b"https://partner.example.com");
+        let mut r_partner = build_req(HttpMethod::Post, "/api/webhook", h_partner);
         assert!(matches!(
             plugin.on_upstream_request(&mut r_partner, &mut target),
             Action::Continue
         ));
 
-        // allow_same_site = true permits same-site
         let permissive = CsrfPlugin::new("csrf_same_site", modern_cfg(true)).unwrap();
         let mut h_sub = HeaderView::empty();
         h_sub.insert("sec-fetch-site", b"same-site");
-        let mut r_sub = build_req(Method::POST, "/api/sub", h_sub);
+        let mut r_sub = build_req(HttpMethod::Post, "/api/sub", h_sub);
         assert!(matches!(
             permissive.on_upstream_request(&mut r_sub, &mut target),
             Action::Continue
@@ -455,51 +464,46 @@ mod tests {
         let plugin = CsrfPlugin::new("csrf_fallback", modern_cfg(false)).unwrap();
         let mut target = 0;
 
-        // Legacy browser without Sec-Fetch-Site: Origin matches H1 Host
         let mut h_ok = HeaderView::empty();
-        h_ok.insert(HOST, b"app.example.com");
-        h_ok.insert(ORIGIN, b"https://app.example.com");
-        let mut r_ok = build_req(Method::POST, "/submit", h_ok);
+        h_ok.insert("host", b"app.example.com");
+        h_ok.insert("origin", b"https://app.example.com");
+        let mut r_ok = build_req(HttpMethod::Post, "/submit", h_ok);
         assert!(matches!(
             plugin.on_upstream_request(&mut r_ok, &mut target),
             Action::Continue
         ));
 
-        // HTTP/2 authority in Uri without Host header
         let mut h_h2 = HeaderView::empty();
-        h_h2.insert(ORIGIN, b"https://app.example.com");
-        let mut r_h2 = build_req(Method::POST, "https://app.example.com/submit", h_h2);
+        h_h2.insert("origin", b"https://app.example.com");
+        let mut r_h2 = build_req(HttpMethod::Post, "https://app.example.com/submit", h_h2);
         assert!(matches!(
             plugin.on_upstream_request(&mut r_h2, &mut target),
             Action::Continue
         ));
 
-        // Referer with query/fragment and Host match passes; userinfo @ spoof rejected
         let mut h_ref = HeaderView::empty();
-        h_ref.insert(HOST, b"app.example.com");
-        h_ref.insert(REFERER, b"https://app.example.com/form?step=2#top");
-        let mut r_ref = build_req(Method::POST, "/submit", h_ref);
+        h_ref.insert("host", b"app.example.com");
+        h_ref.insert("referer", b"https://app.example.com/form?step=2#top");
+        let mut r_ref = build_req(HttpMethod::Post, "/submit", h_ref);
         assert!(matches!(
             plugin.on_upstream_request(&mut r_ref, &mut target),
             Action::Continue
         ));
 
         let mut h_spoof = HeaderView::empty();
-        h_spoof.insert(HOST, b"app.example.com");
-        h_spoof.insert(REFERER, b"https://evil.com@app.example.com/");
-        let mut r_spoof = build_req(Method::POST, "/submit", h_spoof);
+        h_spoof.insert("host", b"app.example.com");
+        h_spoof.insert("referer", b"https://evil.com@app.example.com/");
+        let mut r_spoof = build_req(HttpMethod::Post, "/submit", h_spoof);
         assert_forbidden(plugin.on_upstream_request(&mut r_spoof, &mut target));
 
-        // Missing all provenance + Cookie present -> rejected
         let mut h_cookie_only = HeaderView::empty();
-        h_cookie_only.insert(COOKIE, b"sid=xyz");
-        let mut r_cookie_only = build_req(Method::POST, "/submit", h_cookie_only);
+        h_cookie_only.insert("cookie", b"sid=xyz");
+        let mut r_cookie_only = build_req(HttpMethod::Post, "/submit", h_cookie_only);
         assert_forbidden(plugin.on_upstream_request(&mut r_cookie_only, &mut target));
 
-        // Non-browser Bearer API client (no cookies, no fetch metadata, no origin) -> allowed
         let mut h_cli = HeaderView::empty();
         h_cli.insert("authorization", b"Bearer abc");
-        let mut r_cli = build_req(Method::POST, "/api/cli", h_cli);
+        let mut r_cli = build_req(HttpMethod::Post, "/api/cli", h_cli);
         assert!(matches!(
             plugin.on_upstream_request(&mut r_cli, &mut target),
             Action::Continue
@@ -525,24 +529,22 @@ mod tests {
         .unwrap();
         let mut target = 0;
 
-        // Multi-Cookie header (RFC 9113 HTTP/2 splitting cookie headers across lines)
         let mut h = HeaderView::empty();
         h.insert("sec-fetch-site", b"same-origin");
-        h.append(COOKIE, b"session=user_01");
-        h.append(COOKIE, b"XSRF-TOKEN=valid_tok_123");
+        h.append("cookie", b"session=user_01");
+        h.append("cookie", b"XSRF-TOKEN=valid_tok_123");
         h.insert("X-XSRF-TOKEN", b"valid_tok_123");
-        let mut r_ok = build_req(Method::POST, "/legacy/action", h);
+        let mut r_ok = build_req(HttpMethod::Post, "/legacy/action", h);
         assert!(matches!(
             plugin.on_upstream_request(&mut r_ok, &mut target),
             Action::Continue
         ));
 
-        // Empty or mismatched header rejected
         let mut h_bad = HeaderView::empty();
         h_bad.insert("sec-fetch-site", b"same-origin");
-        h_bad.insert(COOKIE, b"XSRF-TOKEN=valid_tok_123");
+        h_bad.insert("cookie", b"XSRF-TOKEN=valid_tok_123");
         h_bad.insert("X-XSRF-TOKEN", b"wrong_tok");
-        let mut r_bad = build_req(Method::POST, "/legacy/action", h_bad);
+        let mut r_bad = build_req(HttpMethod::Post, "/legacy/action", h_bad);
         assert_forbidden(plugin.on_upstream_request(&mut r_bad, &mut target));
     }
 }

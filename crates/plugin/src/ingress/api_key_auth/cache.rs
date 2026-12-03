@@ -490,7 +490,7 @@ impl ApiKeyCache {
         slots_per_core: usize,
         enable_stale_revalidation: bool,
     ) -> Self {
-        let cores = aurora_engine::worker::get_allowed_cores().len().max(1);
+        let cores = aurora_engine::sys::allowed_core_count();
         let mem = aurora_engine::sys::memory_limit_bytes();
         Self::hardware_sized(
             cores,

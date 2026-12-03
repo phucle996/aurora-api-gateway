@@ -478,7 +478,7 @@ impl RateLimitArena {
         let shards = std::array::from_fn(|_| Mutex::new(ShardSlab::new(per_shard)));
 
         let hw_cores = aurora_engine::sys::available_cores();
-        let affine_cores = aurora_engine::worker::get_allowed_cores().len().max(1);
+        let affine_cores = aurora_engine::sys::allowed_core_count().max(1);
         let num_lanes = hw_cores.min(affine_cores).max(1).next_power_of_two();
         let lanes = (0..num_lanes)
             .map(|_| CoreLane::new())

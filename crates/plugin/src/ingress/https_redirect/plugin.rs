@@ -15,9 +15,7 @@
 //! └─────────────────────────────────────────────────────────────────────────────────────────┘
 //! ```
 
-use http::header::{CONTENT_LENGTH, HOST, LOCATION};
-use http::{HeaderName, StatusCode};
-use aurora_engine::{Action, Body, L7Request, LocalResponse};
+use aurora_engine::{Action, HeaderKey, L7Request, LocalResponse};
 
 use crate::capability::{AccessLevel, PluginCapability, SupportedProtocols};
 use crate::config::PluginConfig;
@@ -25,21 +23,21 @@ use crate::error::PluginError;
 use crate::ingress::PreRoutePlugin;
 use crate::ingress::https_redirect::validation::validate_https_redirect_config;
 
-const X_FORWARDED_PROTO: HeaderName = HeaderName::from_static("x-forwarded-proto");
+const X_FORWARDED_PROTO: HeaderKey = HeaderKey::from_static("x-forwarded-proto");
+const HOST_KEY: HeaderKey = HeaderKey::from_static("host");
+const LOCATION_KEY: HeaderKey = HeaderKey::from_static("location");
+const CONTENT_LENGTH_KEY: HeaderKey = HeaderKey::from_static("content-length");
 
-/// Stack buffer capacity for zero-heap-allocation `Location` header assembly.
 const STACK_LOCATION_CAP: usize = 2048;
 
-/// Ingress plugin enforcing HTTPS upgrades at the edge boundary via 301/308 redirects.
 #[derive(Debug, Clone)]
 pub struct HttpsRedirectPlugin {
     id: String,
-    status: StatusCode,
+    status: u16,
     port_suffix: Option<String>,
 }
 
 impl HttpsRedirectPlugin {
-    /// Creates a new `HttpsRedirectPlugin` with explicit status code and target HTTPS port.
     pub fn new(
         id: impl Into<String>,
         status_code: u16,
@@ -47,8 +45,7 @@ impl HttpsRedirectPlugin {
     ) -> Result<Self, PluginError> {
         let id = id.into();
         let status = match status_code {
-            301 => StatusCode::MOVED_PERMANENTLY,
-            308 => StatusCode::PERMANENT_REDIRECT,
+            301 | 308 => status_code,
             other => {
                 return Err(PluginError::Config(format!(
                     "Plugin '{id}' (https_redirect) unsupported status_code {other}: expected 301 or 308"
@@ -115,50 +112,80 @@ fn has_unsafe_header_bytes(s: &str) -> bool {
 }
 
 impl HttpsRedirectPlugin {
-    /// Out-of-line redirect builder so the HTTPS fast path stays register-only with zero stack frame.
     #[cold]
     #[inline(never)]
     fn build_redirect_response(&self, req: &mut L7Request<'_>) -> Action {
-        let raw_host = match req.uri.authority() {
-            Some(auth) => auth.as_str(),
-            None => match req
+        let raw_host = if !req.host.is_empty() {
+            match std::str::from_utf8(req.host) {
+                Ok(h) => h,
+                Err(_) => {
+                    return Action::Respond(LocalResponse::from_static(
+                        400,
+                        br#"{"error":"bad_request"}"#,
+                    ));
+                }
+            }
+        } else {
+            match req
                 .headers
-                .get(&HOST)
+                .get(&HOST_KEY)
                 .and_then(|v| std::str::from_utf8(v).ok())
             {
                 Some(h) => h,
                 None => {
-                    return Action::Respond(LocalResponse::json_error(
-                        StatusCode::BAD_REQUEST,
+                    return Action::Respond(LocalResponse::from_static(
+                        400,
                         br#"{"error":"bad_request"}"#,
                     ));
                 }
-            },
+            }
         };
 
         let Some(hostname) = strip_port(raw_host) else {
-            return Action::Respond(LocalResponse::json_error(
-                StatusCode::BAD_REQUEST,
+            return Action::Respond(LocalResponse::from_static(
+                400,
                 br#"{"error":"bad_request"}"#,
             ));
         };
         if has_unsafe_header_bytes(hostname) {
-            return Action::Respond(LocalResponse::json_error(
-                StatusCode::BAD_REQUEST,
+            return Action::Respond(LocalResponse::from_static(
+                400,
                 br#"{"error":"bad_request"}"#,
             ));
         }
 
-        let pq = req.uri.path_and_query().map(|p| p.as_str()).unwrap_or("/");
-        if has_unsafe_header_bytes(pq) {
-            return Action::Respond(LocalResponse::json_error(
-                StatusCode::BAD_REQUEST,
+        let path = if req.path.is_empty() {
+            "/"
+        } else {
+            match std::str::from_utf8(req.path) {
+                Ok(p) => p,
+                Err(_) => {
+                    return Action::Respond(LocalResponse::from_static(
+                        400,
+                        br#"{"error":"bad_request"}"#,
+                    ));
+                }
+            }
+        };
+        let query = match std::str::from_utf8(req.query) {
+            Ok(q) => q,
+            Err(_) => {
+                return Action::Respond(LocalResponse::from_static(
+                    400,
+                    br#"{"error":"bad_request"}"#,
+                ));
+            }
+        };
+        if has_unsafe_header_bytes(path) || has_unsafe_header_bytes(query) {
+            return Action::Respond(LocalResponse::from_static(
+                400,
                 br#"{"error":"bad_request"}"#,
             ));
         }
 
         let port_str = self.port_suffix.as_deref().unwrap_or("");
-        let total_len = 8 + hostname.len() + port_str.len() + pq.len();
+        let query_extra = if query.is_empty() { 0 } else { 1 + query.len() };
+        let total_len = 8 + hostname.len() + port_str.len() + path.len() + query_extra;
 
         if total_len <= STACK_LOCATION_CAP {
             let mut buf = [0u8; STACK_LOCATION_CAP];
@@ -171,22 +198,32 @@ impl HttpsRedirectPlugin {
                 buf[pos..pos + port_str.len()].copy_from_slice(port_str.as_bytes());
                 pos += port_str.len();
             }
-            buf[pos..pos + pq.len()].copy_from_slice(pq.as_bytes());
-            pos += pq.len();
+            buf[pos..pos + path.len()].copy_from_slice(path.as_bytes());
+            pos += path.len();
+            if !query.is_empty() {
+                buf[pos] = b'?';
+                pos += 1;
+                buf[pos..pos + query.len()].copy_from_slice(query.as_bytes());
+                pos += query.len();
+            }
 
-            req.headers.insert_bypass(LOCATION, &buf[..pos]);
+            req.headers.insert_bypass(&LOCATION_KEY, &buf[..pos]);
         } else {
             let mut loc = String::with_capacity(total_len);
             loc.push_str("https://");
             loc.push_str(hostname);
             loc.push_str(port_str);
-            loc.push_str(pq);
-            req.headers.insert_bypass(LOCATION, loc.as_bytes());
+            loc.push_str(path);
+            if !query.is_empty() {
+                loc.push('?');
+                loc.push_str(query);
+            }
+            req.headers.insert_bypass(&LOCATION_KEY, loc.as_bytes());
         }
 
-        req.headers.insert_bypass(CONTENT_LENGTH, b"0");
+        req.headers.insert_bypass(&CONTENT_LENGTH_KEY, b"0");
 
-        Action::Respond(LocalResponse::new(self.status, req.version, Body::Empty))
+        Action::Respond(LocalResponse::empty(self.status))
     }
 }
 
@@ -203,14 +240,11 @@ impl PreRoutePlugin for HttpsRedirectPlugin {
 
     #[inline]
     fn on_request(&self, req: &mut L7Request<'_>) -> Action {
-        // Fast path: already HTTPS -> zero stack frame, immediate Continue.
-        if let Some(proto) = req.headers.get(&X_FORWARDED_PROTO)
-            && proto.eq_ignore_ascii_case(b"https")
-        {
+        if req.state.is_tls {
             return Action::Continue;
         }
-        if let Some(scheme) = req.uri.scheme_str()
-            && scheme.eq_ignore_ascii_case("https")
+        if let Some(proto) = req.headers.get(&X_FORWARDED_PROTO)
+            && proto.eq_ignore_ascii_case(b"https")
         {
             return Action::Continue;
         }
@@ -232,69 +266,75 @@ impl PreRoutePlugin for HttpsRedirectPlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aurora_engine::HeaderView;
-    use http::{Method, Uri, Version};
+    use aurora_engine::{HeaderView, HttpMethod, HttpVersion};
     use serde_json::json;
 
     fn make_req(
-        uri: &'static str,
+        path: &'static [u8],
+        query: &'static [u8],
         host: Option<&'static str>,
         proto: Option<&'static str>,
+        is_tls: bool,
     ) -> L7Request<'static> {
         let mut headers = HeaderView::empty();
         if let Some(h) = host {
-            headers.insert(HOST, h.as_bytes());
+            headers.insert("host", h.as_bytes());
         }
         if let Some(p) = proto {
-            headers.insert(X_FORWARDED_PROTO, p.as_bytes());
+            headers.insert("x-forwarded-proto", p.as_bytes());
         }
-        L7Request::new(
-            Method::GET,
-            Uri::from_static(uri),
-            Version::HTTP_11,
-            headers,
-            Body::Empty,
-        )
+        let mut req = L7Request::new(HttpMethod::Get, path, HttpVersion::Http11, headers, &[]);
+        req.query = query;
+        req.state.is_tls = is_tls;
+        req
     }
 
     #[test]
     fn test_https_redirect_passes_when_already_https() {
         let plugin = HttpsRedirectPlugin::new("https-redir", 308, 443).unwrap();
 
-        let mut req_hdr = make_req("/login?next=/home", Some("example.com"), Some("https"));
+        let mut req_hdr = make_req(
+            b"/login",
+            b"next=/home",
+            Some("example.com"),
+            Some("https"),
+            false,
+        );
         assert!(matches!(plugin.on_request(&mut req_hdr), Action::Continue));
 
-        let mut req_uri = make_req("https://example.com/api", None, None);
-        assert!(matches!(plugin.on_request(&mut req_uri), Action::Continue));
+        let mut req_tls = make_req(b"/api", b"", Some("example.com"), None, true);
+        assert!(matches!(plugin.on_request(&mut req_tls), Action::Continue));
     }
 
     #[test]
     fn test_https_redirect_upgrades_http_to_https_308_and_301() {
         let plugin_308 = HttpsRedirectPlugin::new("redir-308", 308, 443).unwrap();
         let mut req = make_req(
-            "/v1/users?active=true",
+            b"/v1/users",
+            b"active=true",
             Some("api.example.com:80"),
             Some("http"),
+            false,
         );
         match plugin_308.on_request(&mut req) {
             Action::Respond(resp) => {
-                assert_eq!(resp.status, StatusCode::PERMANENT_REDIRECT);
+                assert_eq!(resp.status, 308);
                 assert_eq!(
-                    req.headers.bypass_get(LOCATION).unwrap(),
+                    req.headers.bypass_get("location").unwrap(),
                     b"https://api.example.com/v1/users?active=true"
                 );
-                assert_eq!(req.headers.bypass_get(CONTENT_LENGTH).unwrap(), b"0");
+                assert_eq!(req.headers.bypass_get("content-length").unwrap(), b"0");
             }
             other => panic!("Expected Action::Respond, got {other:?}"),
         }
 
         let plugin_301 = HttpsRedirectPlugin::new("redir-301", 301, 8443).unwrap();
-        let mut req_v6 = make_req("/status", Some("[2001:db8::1]:8080"), Some("http"));
+        let mut req_v6 = make_req(b"/status", b"", Some("[2001:db8::1]:8080"), Some("http"), false);
         match plugin_301.on_request(&mut req_v6) {
             Action::Respond(resp) => {
-                assert_eq!(resp.status, StatusCode::MOVED_PERMANENTLY);
+                assert_eq!(resp.status, 301);
                 assert_eq!(
-                    req_v6.headers.bypass_get(LOCATION).unwrap(),
+                    req_v6.headers.bypass_get("location").unwrap(),
                     b"https://[2001:db8::1]:8443/status"
                 );
             }
@@ -305,11 +345,11 @@ mod tests {
     #[test]
     fn test_https_redirect_rejects_missing_host_and_invalid_config() {
         let plugin = HttpsRedirectPlugin::new("redir", 308, 443).unwrap();
-        let mut req = make_req("/health", None, Some("http"));
+        let mut req = make_req(b"/health", b"", None, Some("http"), false);
         match plugin.on_request(&mut req) {
             Action::Respond(resp) => {
-                assert_eq!(resp.status, StatusCode::BAD_REQUEST);
-                assert_eq!(resp.body.as_slice(), br#"{"error":"bad_request"}"#);
+                assert_eq!(resp.status, 400);
+                assert_eq!(resp.body.as_ref(), br#"{"error":"bad_request"}"#);
             }
             other => panic!("Expected Action::Respond(400 Bad Request), got {other:?}"),
         }

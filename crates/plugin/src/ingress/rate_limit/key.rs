@@ -112,7 +112,7 @@ impl CompiledKeyExtractor {
                 out.len = 1;
             }
             KeyStrategy::Route => {
-                let path = req.uri.path().as_bytes();
+                let path = req.path;
                 out.items[0] = ExtractedKey {
                     hash: swar_keyed_hash(self.salt, 0, b"rt", path),
                     tier: 0,
@@ -219,7 +219,7 @@ impl CompiledKeyExtractor {
 fn lookup_source<'a>(req: &'a L7Request<'_>, src: &KeySourceKind) -> Option<&'a str> {
     match src {
         KeySourceKind::ClientIp => Some(resolve_client_ip(req)),
-        KeySourceKind::Route => Some(req.uri.path()),
+        KeySourceKind::Route => std::str::from_utf8(req.path).ok(),
         KeySourceKind::Header(name) => req
             .headers
             .get(name.as_str())
@@ -296,23 +296,16 @@ fn mix128(a: u64, b: u64) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use http::{Method, Uri, Version};
-    use aurora_engine::{Body, HeaderView, L7Request};
+    use aurora_engine::{HeaderView, HttpMethod, HttpVersion, L7Request};
 
     use super::*;
 
-    fn req_with_headers(headers: &[(&str, &str)], path: &str) -> L7Request<'static> {
+    fn req_with_headers(headers: &[(&str, &str)], path: &'static [u8]) -> L7Request<'static> {
         let mut ws = HeaderView::empty();
         for &(k, v) in headers {
             ws.insert(k, v.as_bytes());
         }
-        L7Request::new(
-            Method::GET,
-            path.parse::<Uri>().unwrap(),
-            Version::HTTP_11,
-            ws,
-            Body::Empty,
-        )
+        L7Request::new(HttpMethod::Get, path, HttpVersion::Http11, ws, &[])
     }
 
     #[test]
@@ -327,7 +320,7 @@ mod tests {
                 ("x-api-key", "k1"),
                 ("x-forwarded-for", "1.1.1.1"),
             ],
-            "/v1/items",
+            b"/v1/items",
         );
         let r2 = req_with_headers(
             &[
@@ -335,16 +328,14 @@ mod tests {
                 ("x-api-key", "k2"),
                 ("x-forwarded-for", "2.2.2.2"),
             ],
-            "/v1/items",
+            b"/v1/items",
         );
 
         let d1 = ext.extract(&r1);
         let d2 = ext.extract(&r2);
         assert_eq!(d1.len, 3);
         assert_eq!(d2.len, 3);
-        // Same tenant -> Tier 0 digest matches even when API key and IP rotate!
         assert_eq!(d1.items[0].hash, d2.items[0].hash);
-        // Different API key -> Tier 1 and Tier 2 differ!
         assert_ne!(d1.items[1].hash, d2.items[1].hash);
         assert_ne!(d1.items[2].hash, d2.items[2].hash);
     }
@@ -355,8 +346,8 @@ mod tests {
             KeyStrategy::Composite,
             &["x-tenant-id".into(), "x-api-key".into()],
         );
-        let r1 = req_with_headers(&[("x-tenant-id", "a"), ("x-api-key", "b")], "/");
-        let r2 = req_with_headers(&[("x-tenant-id", "a"), ("x-api-key", "c")], "/");
+        let r1 = req_with_headers(&[("x-tenant-id", "a"), ("x-api-key", "b")], b"/");
+        let r2 = req_with_headers(&[("x-tenant-id", "a"), ("x-api-key", "c")], b"/");
         assert_ne!(
             ext.extract(&r1).items[0].hash,
             ext.extract(&r2).items[0].hash

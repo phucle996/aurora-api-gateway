@@ -24,8 +24,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use http::header::{HeaderName, HeaderValue};
-use http::StatusCode;
+use http::header::HeaderName;
 use tokio::sync::{Notify, watch};
 use aurora_engine::{Action, HeaderKey, L7Request, LocalResponse};
 use aurora_etp::{EtpInstance, EtpKind};
@@ -42,8 +41,8 @@ use crate::error::PluginError;
 use crate::ingress::PreUpstreamPlugin;
 
 const KEY_COOKIE: HeaderKey = HeaderKey::from_static("cookie");
-const WWW_AUTH_MISSING: HeaderValue = HeaderValue::from_static("Bearer realm=\"velda-edge\"");
-const WWW_AUTH_INVALID: HeaderValue = HeaderValue::from_static("Bearer error=\"invalid_token\"");
+const WWW_AUTH_MISSING: &[u8] = b"Bearer realm=\"velda-edge\"";
+const WWW_AUTH_INVALID: &[u8] = b"Bearer error=\"invalid_token\"";
 const UNKNOWN_KID_RESYNC_COOLDOWN_SECS: u64 = 2;
 
 /// Pre-compiled token extraction source using pre-hashed [`HeaderKey`] descriptors.
@@ -117,7 +116,7 @@ impl JwtAuthPlugin {
         } else {
             10.min(cfg.cache_ttl_secs)
         };
-        let core_lanes = aurora_engine::worker::get_allowed_cores().len().max(1);
+        let core_lanes = aurora_engine::sys::allowed_core_count();
         let cache = JwtCache::hardware_sized(core_lanes, cfg.cache_ttl_secs, negative_ttl);
 
         let mode_bit = cfg.mode_bit();
@@ -178,7 +177,7 @@ impl JwtAuthPlugin {
                         ))
                     })?;
                     token_sources.push(TokenSource::Header {
-                        key: HeaderKey::from_name(hname),
+                        key: HeaderKey::from_bytes(hname.as_str().as_bytes()),
                         prefix: prefix.clone().unwrap_or_default().into_boxed_str(),
                     });
                 }
@@ -205,7 +204,7 @@ impl JwtAuthPlugin {
             })?;
             claims_to_headers.push((
                 ClaimPath::compile(claim_path),
-                HeaderKey::from_name(hdr_name),
+                HeaderKey::from_bytes(hdr_name.as_str().as_bytes()),
             ));
         }
 
@@ -312,7 +311,7 @@ impl JwtAuthPlugin {
         for src in &self.token_sources {
             match src {
                 TokenSource::Header { key, prefix } => {
-                    if let Some(hdr_val) = req.headers.get_prehashed(key)
+                    if let Some(hdr_val) = req.headers.get(key)
                         && let Ok(raw_str) = std::str::from_utf8(hdr_val)
                     {
                         let trimmed = raw_str.trim();
@@ -329,7 +328,7 @@ impl JwtAuthPlugin {
                     }
                 }
                 TokenSource::Cookie { name } => {
-                    for hdr_val in req.headers.get_all_prehashed(&KEY_COOKIE) {
+                    for hdr_val in req.headers.get_all(&KEY_COOKIE) {
                         if let Ok(cookie_header) = std::str::from_utf8(hdr_val) {
                             for pair in cookie_header.split(';') {
                                 let pair = pair.trim();
@@ -346,7 +345,9 @@ impl JwtAuthPlugin {
                     }
                 }
                 TokenSource::Query { param } => {
-                    if let Some(query) = req.uri.query() {
+                    if !req.query.is_empty()
+                        && let Ok(query) = std::str::from_utf8(req.query)
+                    {
                         for pair in query.split('&') {
                             if let Some((k, v)) = pair.split_once('=')
                                 && k == param.as_ref()
@@ -365,9 +366,9 @@ impl JwtAuthPlugin {
     #[inline(always)]
     fn reject_missing_token(req: &mut L7Request<'_>) -> Action {
         req.headers
-            .insert_bypass(http::header::WWW_AUTHENTICATE, WWW_AUTH_MISSING.as_bytes());
-        Action::Respond(LocalResponse::json_error(
-            StatusCode::UNAUTHORIZED,
+            .insert_bypass_static(b"www-authenticate", WWW_AUTH_MISSING);
+        Action::Respond(LocalResponse::from_static(
+            401,
             br#"{"error":"unauthorized"}"#,
         ))
     }
@@ -375,9 +376,9 @@ impl JwtAuthPlugin {
     #[inline(always)]
     fn reject_invalid_token(req: &mut L7Request<'_>) -> Action {
         req.headers
-            .insert_bypass(http::header::WWW_AUTHENTICATE, WWW_AUTH_INVALID.as_bytes());
-        Action::Respond(LocalResponse::json_error(
-            StatusCode::UNAUTHORIZED,
+            .insert_bypass_static(b"www-authenticate", WWW_AUTH_INVALID);
+        Action::Respond(LocalResponse::from_static(
+            401,
             br#"{"error":"unauthorized"}"#,
         ))
     }
@@ -503,11 +504,10 @@ impl PreUpstreamPlugin for JwtAuthPlugin {
         // 1. Pull 64B JwtCache control block into L1D (`_MM_HINT_T0`)
         self.cache.prefetch_control_l1();
 
-        let now = req.ingress_time_sec();
+        let now = req.state.ingress_time_sec();
         let table_guard = self.key_store.load();
         let cache_enabled = self.cache.is_enabled();
 
-        // 2. Check L3 JwtCache via zero-atomic `lookup_and_apply` against JwksStore key_tags
         let fp = if cache_enabled {
             let fp = {
                 let Some(token_str) = self.extract_token(req) else {
@@ -523,14 +523,14 @@ impl PreUpstreamPlugin for JwtAuthPlugin {
                 .cache
                 .lookup_and_apply(fp, now, &table_guard, |headers| {
                     for (key, val) in headers {
-                        req.headers.insert_prehashed(key, val.as_bytes());
+                        req.headers.insert(key, val.as_bytes());
                     }
                 }) {
                 CacheHitKind::Positive => return Action::Continue,
                 CacheHitKind::Unauthorized => return Self::reject_invalid_token(req),
                 CacheHitKind::Forbidden => {
-                    return Action::Respond(LocalResponse::json_error(
-                        StatusCode::FORBIDDEN,
+                    return Action::Respond(LocalResponse::from_static(
+                        403,
                         br#"{"error":"forbidden"}"#,
                     ));
                 }
@@ -548,8 +548,6 @@ impl PreUpstreamPlugin for JwtAuthPlugin {
             return Self::reject_invalid_token(req);
         }
 
-        // 3. Cache Miss (or uncached `cache_ttl_secs: 0` hot path): verify signature via L1D/L3 JwksStore + per-slot u4 alg.
-        // Kept non-#[cold] so uncached traffic avoids `.text.unlikely` / `-Os` degradation.
         let policy = JwtValidationPolicy {
             boot_salt: self.cache.boot_salt(),
             key_table: &table_guard,
@@ -565,7 +563,7 @@ impl PreUpstreamPlugin for JwtAuthPlugin {
             Ok(verified) => {
                 if let Some(headers) = verified.injected_headers.as_deref() {
                     for (key, val) in headers {
-                        req.headers.insert_prehashed(key, val.as_bytes());
+                        req.headers.insert(key, val.as_bytes());
                     }
                 }
                 if cache_enabled {
@@ -591,8 +589,8 @@ impl PreUpstreamPlugin for JwtAuthPlugin {
                         &table_guard,
                     );
                 }
-                Action::Respond(LocalResponse::json_error(
-                    StatusCode::FORBIDDEN,
+                Action::Respond(LocalResponse::from_static(
+                    403,
                     br#"{"error":"forbidden"}"#,
                 ))
             }
@@ -639,15 +637,13 @@ impl PreUpstreamPlugin for JwtAuthPlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aurora_engine::{HeaderView, HttpMethod, HttpVersion};
+    use aurora_etp::registry::build_registry;
+    use aurora_etp::{EtpEntryConfig, EtpKind, EtpPoolSettings, EtpTransportSecurity};
     use base64::prelude::*;
-    use http::header::AUTHORIZATION;
-    use http::{Method, Uri, Version};
     use ring::hmac;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
-    use aurora_engine::{Body, HeaderView};
-    use aurora_etp::registry::build_registry;
-    use aurora_etp::{EtpEntryConfig, EtpKind, EtpPoolSettings, EtpTransportSecurity};
 
     fn create_hs_token(
         alg: JwtAlgorithm,
@@ -705,18 +701,19 @@ mod tests {
         assert!(plugin.etp_id().is_none());
 
         let mut req_missing = L7Request::new(
-            Method::GET,
-            Uri::from_static("http://example.com/api"),
-            Version::HTTP_11,
+            HttpMethod::Get,
+            b"/api",
+            HttpVersion::Http11,
             HeaderView::empty(),
-            Body::Empty,
+            &[],
         );
-        req_missing.ingress_time_nanos = 1_700_000_000 * 1_000_000_000;
+        req_missing.host = b"example.com";
+        req_missing.state.ingress_time_nanos = 1_700_000_000 * 1_000_000_000;
         let mut up = 0;
         match plugin.on_upstream_request(&mut req_missing, &mut up) {
             Action::Respond(resp) => {
-                assert_eq!(resp.status, StatusCode::UNAUTHORIZED);
-                assert_eq!(resp.body.as_slice(), br#"{"error":"unauthorized"}"#);
+                assert_eq!(resp.status, 401);
+                assert_eq!(resp.body.as_ref(), br#"{"error":"unauthorized"}"#);
             }
             other => panic!("Expected Action::Respond(401 unauthorized), got {other:?}"),
         }
@@ -728,23 +725,15 @@ mod tests {
             r#"{"sub":"u100","exp":2000000000}"#,
         );
         let mut hdrs = HeaderView::empty();
-        hdrs.insert(AUTHORIZATION, format!("Bearer {token}").as_bytes());
-        let mut req_ok = L7Request::new(
-            Method::GET,
-            Uri::from_static("http://example.com/api"),
-            Version::HTTP_11,
-            hdrs,
-            Body::Empty,
-        );
-        req_ok.ingress_time_nanos = 1_700_000_000 * 1_000_000_000;
+        hdrs.insert("authorization", format!("Bearer {token}").as_bytes());
+        let mut req_ok = L7Request::new(HttpMethod::Get, b"/api", HttpVersion::Http11, hdrs, &[]);
+        req_ok.host = b"example.com";
+        req_ok.state.ingress_time_nanos = 1_700_000_000 * 1_000_000_000;
         assert!(matches!(
             plugin.on_upstream_request(&mut req_ok, &mut up),
             Action::Continue
         ));
-        assert_eq!(
-            req_ok.headers.get(HeaderName::from_static("x-sub")).unwrap(),
-            b"u100"
-        );
+        assert_eq!(req_ok.headers.get("x-sub").unwrap(), b"u100");
     }
 
     #[tokio::test]
@@ -826,24 +815,16 @@ mod tests {
             r#"{"sub":"alice","exp":2000000000}"#,
         );
         let mut h = HeaderView::empty();
-        h.insert(AUTHORIZATION, format!("Bearer {vault_tok}").as_bytes());
-        let mut req = L7Request::new(
-            Method::GET,
-            Uri::from_static("http://example.com/v1"),
-            Version::HTTP_11,
-            h,
-            Body::Empty,
-        );
-        req.ingress_time_nanos = 1_700_000_000 * 1_000_000_000;
+        h.insert("authorization", format!("Bearer {vault_tok}").as_bytes());
+        let mut req = L7Request::new(HttpMethod::Get, b"/v1", HttpVersion::Http11, h, &[]);
+        req.host = b"example.com";
+        req.state.ingress_time_nanos = 1_700_000_000 * 1_000_000_000;
         let mut up = 0;
         assert!(matches!(
             plugin.on_upstream_request(&mut req, &mut up),
             Action::Continue
         ));
-        assert_eq!(
-            req.headers.get(HeaderName::from_static("x-user")).unwrap(),
-            b"alice"
-        );
+        assert_eq!(req.headers.get("x-user").unwrap(), b"alice");
 
         srv.abort();
     }
@@ -950,33 +931,27 @@ mod tests {
         );
         let mk_req = |t: &str, ts_sec: u64| {
             let mut h = HeaderView::empty();
-            h.insert(AUTHORIZATION, format!("Bearer {t}").as_bytes());
-            let mut req = L7Request::new(
-                Method::GET,
-                Uri::from_static("http://example.com/v1"),
-                Version::HTTP_11,
-                h,
-                Body::Empty,
-            );
-            req.ingress_time_nanos = ts_sec * 1_000_000_000;
+            h.insert("authorization", format!("Bearer {t}").as_bytes());
+            let mut req = L7Request::new(HttpMethod::Get, b"/v1", HttpVersion::Http11, h, &[]);
+            req.host = b"example.com";
+            req.state.ingress_time_nanos = ts_sec * 1_000_000_000;
             req
         };
 
         let mut up = 0;
-        // Flood UnknownKid inside cooldown -> triggers only ONE immediate background sync
         let mut req1 = mk_req(&tok_v2, 1_700_000_000);
         match plugin.on_upstream_request(&mut req1, &mut up) {
             Action::Respond(resp) => {
-                assert_eq!(resp.status, StatusCode::UNAUTHORIZED);
-                assert_eq!(resp.body.as_slice(), br#"{"error":"unauthorized"}"#);
+                assert_eq!(resp.status, 401);
+                assert_eq!(resp.body.as_ref(), br#"{"error":"unauthorized"}"#);
             }
             other => panic!("Expected Action::Respond(401 unauthorized), got {other:?}"),
         }
         let mut req2 = mk_req(&tok_v2, 1_700_000_000);
         match plugin.on_upstream_request(&mut req2, &mut up) {
             Action::Respond(resp) => {
-                assert_eq!(resp.status, StatusCode::UNAUTHORIZED);
-                assert_eq!(resp.body.as_slice(), br#"{"error":"unauthorized"}"#);
+                assert_eq!(resp.status, 401);
+                assert_eq!(resp.body.as_ref(), br#"{"error":"unauthorized"}"#);
             }
             other => panic!("Expected Action::Respond(401 unauthorized), got {other:?}"),
         }

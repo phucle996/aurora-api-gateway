@@ -178,25 +178,25 @@ pub enum FaultHeaderMatchRule {
 }
 
 impl FaultHeaderMatchRule {
-    /// Constructs a presence rule from a [`HeaderName`], pre-computing its SIMD tag once.
     #[inline]
     pub fn present(name: HeaderName) -> Self {
-        Self::Present(HeaderKey::from_name(name))
+        Self::Present(HeaderKey::from_bytes(name.as_str().as_bytes()))
     }
 
-    /// Constructs an exact-value rule from a [`HeaderName`], pre-computing its SIMD tag once.
     #[inline]
     pub fn exact(name: HeaderName, expected: impl Into<String>) -> Self {
-        Self::Exact(HeaderKey::from_name(name), expected.into())
+        Self::Exact(
+            HeaderKey::from_bytes(name.as_str().as_bytes()),
+            expected.into(),
+        )
     }
 
-    /// Evaluates this rule against request headers with zero runtime hashing.
     #[inline]
     pub fn matches(&self, headers: &aurora_engine::HeaderView<'_>) -> bool {
         match self {
-            Self::Present(key) => headers.contains_prehashed(key),
+            Self::Present(key) => headers.contains_key(key),
             Self::Exact(key, expected) => headers
-                .get_prehashed(key)
+                .get(key)
                 .and_then(|val| std::str::from_utf8(val).ok())
                 .is_some_and(|val| val == expected.as_str()),
         }
@@ -261,7 +261,7 @@ impl FaultCondition {
 
         let delay_override = req
             .headers
-            .get_prehashed(&KEY_FAULT_DELAY_MS)
+            .get(&KEY_FAULT_DELAY_MS)
             .and_then(|v| std::str::from_utf8(v).ok())
             .and_then(|s| s.trim().parse::<u64>().ok())
             .filter(|&ms| ms > 0)
@@ -269,7 +269,7 @@ impl FaultCondition {
 
         let abort_override = req
             .headers
-            .get_prehashed(&KEY_FAULT_ABORT_STATUS)
+            .get(&KEY_FAULT_ABORT_STATUS)
             .and_then(|v| std::str::from_utf8(v).ok())
             .and_then(|s| s.trim().parse::<u16>().ok())
             .filter(|&code| (400..=599).contains(&code))
@@ -279,14 +279,12 @@ impl FaultCondition {
     }
 }
 
-/// Extracts authoritative client IP as RFC 4291 `u128` from `req.state.client_ip`,
-/// falling back to `X-Real-IP` or the right-most `X-Forwarded-For` entry.
 #[inline]
 fn extract_client_ip(req: &L7Request<'_>) -> Option<u128> {
     if req.state.client_ip != 0 {
         return Some(req.state.client_ip);
     }
-    if let Some(val) = req.headers.get_prehashed(&KEY_X_REAL_IP) {
+    if let Some(val) = req.headers.get(&KEY_X_REAL_IP) {
         let first = match val.iter().position(|&b| b == b',') {
             Some(idx) => &val[..idx],
             None => val,
@@ -296,7 +294,7 @@ fn extract_client_ip(req: &L7Request<'_>) -> Option<u128> {
         }
     }
 
-    let bytes = req.headers.get_prehashed(&KEY_X_FORWARDED_FOR)?;
+    let bytes = req.headers.get(&KEY_X_FORWARDED_FOR)?;
     let last = match bytes.iter().rposition(|&b| b == b',') {
         Some(idx) => &bytes[idx + 1..],
         None => bytes,
@@ -307,8 +305,7 @@ fn extract_client_ip(req: &L7Request<'_>) -> Option<u128> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use http::{Method, Uri, Version};
-    use aurora_engine::{Body, HeaderView};
+    use aurora_engine::{HeaderView, HttpMethod, HttpVersion};
 
     #[test]
     fn test_ip_range_matcher_single_and_merged_cidrs() {
@@ -337,35 +334,22 @@ mod tests {
         };
 
         let mut headers = HeaderView::empty();
-        headers.insert(HeaderName::from_static("x-fault-delay-ms"), b"9999");
-        headers.insert(
-            HeaderName::from_static("x-fault-abort-status"),
-            b"504",
-        );
-        let req = L7Request::new(
-            Method::GET,
-            Uri::from_static("/test"),
-            Version::HTTP_11,
-            headers,
-            Body::Empty,
-        );
+        headers.insert("x-fault-delay-ms", b"9999");
+        headers.insert("x-fault-abort-status", b"504");
+        let req = L7Request::new(HttpMethod::Get, b"/test", HttpVersion::Http11, headers, &[]);
         assert_eq!(
             cond.extract_overrides(&req),
             (Some(1500), Some(StatusCode::GATEWAY_TIMEOUT))
         );
 
-        // Non-error status ("200") and out-of-range/non-numeric names must be ignored
         let mut bad_headers = HeaderView::empty();
-        bad_headers.insert(
-            HeaderName::from_static("x-fault-abort-status"),
-            b"200",
-        );
+        bad_headers.insert("x-fault-abort-status", b"200");
         let bad_req = L7Request::new(
-            Method::GET,
-            Uri::from_static("/test"),
-            Version::HTTP_11,
+            HttpMethod::Get,
+            b"/test",
+            HttpVersion::Http11,
             bad_headers,
-            Body::Empty,
+            &[],
         );
         assert_eq!(cond.extract_overrides(&bad_req), (None, None));
     }
