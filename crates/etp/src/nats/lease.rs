@@ -1,32 +1,17 @@
-//! NATS session lease (`NatsLease`) borrowing `Slot[idx]` in-place inside [`EtpPageArena`]
-//! with direct `Deref`/`DerefMut` to [`NatsStream`], in-place `reconnect()`, and
-//! `recreate_in_background()`.
-//!
-//! ```text
-//!   Plugin uses NatsLease (Deref / DerefMut -> &mut NatsStream at Slot[idx])
-//!         │
-//!         ├─► Error -> reconnect().await ──► connect_authenticated -> replace_leased_slot(idx)
-//!         ├─► Error -> recreate_in_background() ──► sets broken = true
-//!         └─► Drop:
-//!               ├─ !broken && idx < baseline  ──► L2 prefetch + ready_bitmap[idx] = 1
-//!               ├─ !broken && idx >= baseline ──► auto-decay burst slot
-//!               └─  broken                    ──► discard + trigger_replenish()
-//!               └─  semaphore.add_permits(1)  ──► return semaphore permit
-//! ```
-
 use std::fmt;
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 
-use crate::nats::connect::NatsStream;
 use crate::error::EtpError;
+use crate::nats::config::NatsEtpConfig;
 use crate::nats::pool::NatsEtp;
+use crate::pool::PoolCore;
+use crate::transport::EtpStream;
 
-/// Exclusive RAII lease borrowing an authenticated NATS [`NatsStream`] at `Slot[idx]`.
 pub struct NatsLease {
-    pub pool: Arc<NatsEtp>,
-    pub slot_idx: usize,
-    pub broken: bool,
+    pool: Arc<NatsEtp>,
+    slot_idx: usize,
+    broken: bool,
 }
 
 const _: () = assert!(std::mem::size_of::<NatsLease>() == 24);
@@ -42,22 +27,25 @@ impl fmt::Debug for NatsLease {
 }
 
 impl Deref for NatsLease {
-    type Target = NatsStream;
+    type Target = EtpStream;
 
     #[inline(always)]
     fn deref(&self) -> &Self::Target {
-        unsafe { self.pool.arena.slot_ref(self.slot_idx) }
+        // SAFETY: `NatsLease` exclusively owns initialized `self.slot_idx` until `Drop`.
+        unsafe { self.pool.core.slot_ref(self.slot_idx) }
     }
 }
 
 impl DerefMut for NatsLease {
     #[inline(always)]
     fn deref_mut(&mut self) -> &mut Self::Target {
-        unsafe { self.pool.arena.slot_mut(self.slot_idx) }
+        // SAFETY: `&mut self` proves unique mutable access to exclusively owned `self.slot_idx`.
+        unsafe { &mut *self.pool.core.slot_mut_ptr(self.slot_idx) }
     }
 }
 
 impl NatsLease {
+    #[inline]
     pub(crate) fn new(pool: Arc<NatsEtp>, slot_idx: usize) -> Self {
         Self {
             pool,
@@ -66,22 +54,24 @@ impl NatsLease {
         }
     }
 
-    /// Establishes and authenticates a fresh NATS connection and replaces `Slot[idx]`
-    /// in-place while retaining the semaphore permit.
+    #[inline(always)]
+    pub fn id(&self) -> &str {
+        &self.pool.config.id
+    }
+
+    #[inline(always)]
+    pub fn config(&self) -> &NatsEtpConfig {
+        &self.pool.config
+    }
+
     #[cold]
     #[inline(never)]
     pub async fn reconnect(&mut self) -> Result<(), EtpError> {
         self.broken = true;
         let fresh = self.pool.connect_authenticated().await?;
-        self.pool.arena.replace_leased_slot(self.slot_idx, fresh);
+        self.pool.core.replace_slot(self.slot_idx, fresh);
         self.broken = false;
         Ok(())
-    }
-
-    /// Flags this connection as broken so `Drop` discards it and triggers replenishment.
-    #[inline(always)]
-    pub fn config(&self) -> &crate::nats::config::NatsEtpConfig {
-        &self.pool.config
     }
 
     #[inline]
@@ -92,14 +82,14 @@ impl NatsLease {
 
 impl Drop for NatsLease {
     fn drop(&mut self) {
-        if !self.broken {
-            self.pool.arena.release_healthy_slot(self.slot_idx);
-        } else {
-            self.pool.arena.discard_broken_slot(self.slot_idx);
-            if self.slot_idx < self.pool.arena.baseline_slots {
-                self.pool.trigger_replenish();
-            }
+        if self.pool.core.release_on_drop(self.slot_idx, self.broken) {
+            PoolCore::spawn_replenish(
+                &self.pool,
+                |p| &p.core,
+                |p| &p.config.id,
+                "NATS",
+                |p| async move { p.connect_authenticated().await },
+            );
         }
-        self.pool.semaphore.add_permits(1);
     }
 }

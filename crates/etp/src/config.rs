@@ -1,33 +1,9 @@
-//! External Third-Party (`aurora-etp`) declarative configuration, host/port resolution,
-//! bincode JSON adapter, and deterministic 64-bit FNV-1a fingerprinting.
-//!
-//! ```text
-//!   EtpEntryConfig::validate() / resolve_endpoint() / fingerprint()
-//!         │
-//!         ├─► [1] Validate id != "", pool_size > 0, connect_timeout_ms > 0
-//!         ├─► [2] validate_security() ──► explicit plain | tls | mtls | start_tls invariants
-//!         ├─► [3] resolve_endpoint()  ──► host (+ optional port) | brokers[] | seed_nodes[]
-//!         └─► [4] fingerprint()       ──► 64-bit FNV-1a (64-bit block hash + canonical JSON)
-//!
-//!   FNV-1a Hash Input Stream & Config Layout:
-//!   ┌──────────────────────────────────────────────────────────────────────────────┐
-//!   │ [len+id] [len+kind] [sec:1B] [pool_size:8B] [conn_to:8B] [idle_to:8B]        │
-//!   │ [tls_flag:1B] [ca_pem] [cli_cert] [cli_key] [sni] [insecure:1B] [ver:1B]     │
-//!   │ [pin_sha256] [sorted canonical JSON]                                         │
-//!   └──────────────────────────────────────────────────────────────────────────────┘
-//! ```
-
 use std::fmt;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::error::EtpError;
 
-// ============================================================================
-// Transport Security & Declarative TLS Policy Schema (Zero Runtime TLS/IO)
-// ============================================================================
-
-/// Transport-level security mode for an ETP connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EtpTransportSecurity {
@@ -39,7 +15,6 @@ pub enum EtpTransportSecurity {
 }
 
 impl EtpTransportSecurity {
-    /// Canonical lowercase snake_case name matching JSON schema.
     #[inline]
     pub const fn as_str(&self) -> &'static str {
         match self {
@@ -57,60 +32,36 @@ impl fmt::Display for EtpTransportSecurity {
     }
 }
 
-/// Supported TLS protocol version policies for outbound ETP connections.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum EtpTlsVersion {
-    /// Negotiates TLS 1.3 or TLS 1.2 automatically (prefers TLS 1.3).
     #[default]
     #[serde(rename = "auto", alias = "all")]
     Auto,
-    /// Restricts handshake strictly to TLS 1.2.
     #[serde(rename = "1.2", alias = "tls1.2", alias = "tls12")]
     Tls12,
-    /// Restricts handshake strictly to TLS 1.3.
     #[serde(rename = "1.3", alias = "tls1.3", alias = "tls13")]
     Tls13,
 }
 
-/// Outbound TLS / mTLS configuration schema for an External Third-Party endpoint.
-///
-/// Certs are supplied via config fields (`ca_cert_pem`, `pinned_cert_sha256`,
-/// `client_cert_pem`, `client_key_pem`); OS trust stores are never loaded.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct EtpTlsConfig {
-    /// Optional custom CA certificate bundle in PEM format.
     #[serde(default)]
     pub ca_cert_pem: Option<String>,
-
-    /// Optional client leaf certificate chain in PEM format for mTLS.
     #[serde(default)]
     pub client_cert_pem: Option<String>,
-
-    /// Optional client private key in PEM format for mTLS.
     #[serde(default)]
     pub client_key_pem: Option<String>,
-
-    /// Optional explicit SNI server name override.
     #[serde(default)]
     pub server_name: Option<String>,
-
-    /// Disables server certificate chain and hostname verification when true.
     #[serde(default)]
     pub insecure_skip_verify: bool,
-
-    /// TLS protocol version policy (`auto`, `1.2`, or `1.3`).
     #[serde(default)]
     pub tls_version: EtpTlsVersion,
-
-    /// Optional SHA-256 certificate pin (`"sha256:<64 hex>"` or `"<64 hex>"`,
-    /// optional `:` / `-` separators) verified in constant time as `[u64; 4]`.
     #[serde(default)]
     pub pinned_cert_sha256: Option<String>,
 }
 
 impl EtpTlsConfig {
-    /// Validates pinned SHA-256 hex length, PEM block presence, client cert/key pairing,
-    /// and SNI syntax without touching OS cert stores or compiling runtime `rustls` state.
     pub fn validate(&self) -> Result<(), EtpError> {
         self.parse_pinned_sha256_u64x4()?;
 
@@ -170,7 +121,6 @@ impl EtpTlsConfig {
         Ok(())
     }
 
-    /// Parses and validates `pinned_cert_sha256` into `[u64; 4]` little-endian integer words.
     pub fn parse_pinned_sha256_u64x4(&self) -> Result<Option<[u64; 4]>, EtpError> {
         let Some(raw) = &self.pinned_cert_sha256 else {
             return Ok(None);
@@ -187,7 +137,8 @@ impl EtpTlsConfig {
             trimmed
         };
 
-        let mut nibbles = Vec::with_capacity(64);
+        let mut nibbles = [0u8; 64];
+        let mut count = 0usize;
         for &b in hex_body.as_bytes() {
             if b == b':' || b == b'-' {
                 continue;
@@ -203,20 +154,24 @@ impl EtpTlsConfig {
                     )));
                 }
             };
-            nibbles.push(nibble);
+            if count == 64 {
+                count += 1;
+                break;
+            }
+            nibbles[count] = nibble;
+            count += 1;
         }
 
-        if nibbles.len() != 64 {
+        if count != 64 {
             return Err(EtpError::Tls(format!(
                 "pinned_cert_sha256 must decode to 32 bytes (64 hex chars), got {} hex chars",
-                nibbles.len()
+                count
             )));
         }
 
         let mut bytes = [0u8; 32];
-        let (pairs, _) = nibbles.as_chunks::<2>();
-        for (i, &[hi, lo]) in pairs.iter().enumerate() {
-            bytes[i] = (hi << 4) | lo;
+        for (i, dst) in bytes.iter_mut().enumerate() {
+            *dst = (nibbles[i * 2] << 4) | nibbles[i * 2 + 1];
         }
         Ok(Some([
             u64::from_le_bytes(bytes[0..8].try_into().unwrap()),
@@ -227,11 +182,6 @@ impl EtpTlsConfig {
     }
 }
 
-// ============================================================================
-// ETP Kind & Pool Settings
-// ============================================================================
-
-/// Supported External Third-Party data source categories.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum EtpKind {
     #[serde(rename = "redis")]
@@ -293,7 +243,6 @@ pub enum EtpKind {
 }
 
 impl EtpKind {
-    /// Returns the canonical lowercase string identifier for this ETP kind.
     pub const fn as_str(&self) -> &'static str {
         match self {
             Self::Redis => "redis",
@@ -326,43 +275,6 @@ impl EtpKind {
             Self::Upstash => "upstash",
         }
     }
-
-    /// Parses an ETP kind identifier (case-insensitive).
-    #[allow(clippy::should_implement_trait)]
-    pub fn from_str(s: &str) -> Option<Self> {
-        let normalized = s.trim().to_ascii_lowercase();
-        match normalized.as_str() {
-            "redis" => Some(Self::Redis),
-            "clickhouse" | "click_house" => Some(Self::ClickHouse),
-            "s3" => Some(Self::S3),
-            "loki" => Some(Self::Loki),
-            "elasticsearch" => Some(Self::Elasticsearch),
-            "otlp" => Some(Self::Otlp),
-            "kafka" => Some(Self::Kafka),
-            "statsd" => Some(Self::Statsd),
-            "vault" | "openbao" => Some(Self::Vault),
-            "aws_secrets_manager" | "aws_secrets" => Some(Self::AwsSecretsManager),
-            "keycloak" => Some(Self::Keycloak),
-            "hydra" | "ory_hydra" => Some(Self::Hydra),
-            "authelia" => Some(Self::Authelia),
-            "okta" => Some(Self::Okta),
-            "auth0" => Some(Self::Auth0),
-            "entra_id" | "azure_ad" => Some(Self::EntraId),
-            "cognito" | "aws_cognito" => Some(Self::Cognito),
-            "oidc" => Some(Self::Oidc),
-            "dynamodb" | "dynamo_db" => Some(Self::DynamoDb),
-            "memcached" => Some(Self::Memcached),
-            "postgres" | "postgresql" => Some(Self::Postgres),
-            "mysql" | "mariadb" => Some(Self::MySql),
-            "nats" => Some(Self::Nats),
-            "valkey" => Some(Self::Valkey),
-            "dragonfly" | "dragonflydb" => Some(Self::Dragonfly),
-            "aws_elasticache" | "elasticache" => Some(Self::AwsElastiCache),
-            "gcp_memorystore" | "memorystore" => Some(Self::GcpMemorystore),
-            "upstash" => Some(Self::Upstash),
-            _ => None,
-        }
-    }
 }
 
 impl fmt::Display for EtpKind {
@@ -375,7 +287,48 @@ impl std::str::FromStr for EtpKind {
     type Err = EtpError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Self::from_str(s).ok_or_else(|| EtpError::Config(format!("Unknown ETP kind '{s}'")))
+        let trimmed = s.trim();
+        let bytes = trimmed.as_bytes();
+        if bytes.len() > 32 {
+            return Err(EtpError::Config(format!("Unknown ETP kind '{s}'")));
+        }
+        let mut buf = [0u8; 32];
+        for (i, &b) in bytes.iter().enumerate() {
+            buf[i] = b.to_ascii_lowercase();
+        }
+        let lower = std::str::from_utf8(&buf[..bytes.len()])
+            .map_err(|_| EtpError::Config(format!("Unknown ETP kind '{s}'")))?;
+        match lower {
+            "redis" => Ok(Self::Redis),
+            "clickhouse" | "click_house" => Ok(Self::ClickHouse),
+            "s3" => Ok(Self::S3),
+            "loki" => Ok(Self::Loki),
+            "elasticsearch" => Ok(Self::Elasticsearch),
+            "otlp" => Ok(Self::Otlp),
+            "kafka" => Ok(Self::Kafka),
+            "statsd" => Ok(Self::Statsd),
+            "vault" | "openbao" => Ok(Self::Vault),
+            "aws_secrets_manager" | "aws_secrets" => Ok(Self::AwsSecretsManager),
+            "keycloak" => Ok(Self::Keycloak),
+            "hydra" | "ory_hydra" => Ok(Self::Hydra),
+            "authelia" => Ok(Self::Authelia),
+            "okta" => Ok(Self::Okta),
+            "auth0" => Ok(Self::Auth0),
+            "entra_id" | "azure_ad" => Ok(Self::EntraId),
+            "cognito" | "aws_cognito" => Ok(Self::Cognito),
+            "oidc" => Ok(Self::Oidc),
+            "dynamodb" | "dynamo_db" => Ok(Self::DynamoDb),
+            "memcached" => Ok(Self::Memcached),
+            "postgres" | "postgresql" => Ok(Self::Postgres),
+            "mysql" | "mariadb" => Ok(Self::MySql),
+            "nats" => Ok(Self::Nats),
+            "valkey" => Ok(Self::Valkey),
+            "dragonfly" | "dragonflydb" => Ok(Self::Dragonfly),
+            "aws_elasticache" | "elasticache" => Ok(Self::AwsElastiCache),
+            "gcp_memorystore" | "memorystore" => Ok(Self::GcpMemorystore),
+            "upstash" => Ok(Self::Upstash),
+            _ => Err(EtpError::Config(format!("Unknown ETP kind '{s}'"))),
+        }
     }
 }
 
@@ -395,7 +348,6 @@ fn default_settings() -> serde_json::Value {
     serde_json::Value::Object(serde_json::Map::new())
 }
 
-/// Connection pool tuning parameters for an ETP entry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EtpPoolSettings {
     #[serde(default = "default_pool_size")]
@@ -416,9 +368,6 @@ impl Default for EtpPoolSettings {
     }
 }
 
-/// Custom serde adapter allowing `serde_json::Value` to roundtrip cleanly through
-/// non-self-describing binary encoders such as `bincode` while staying native JSON in
-/// human-readable formats.
 pub mod json_value_bincode {
     use super::*;
 
@@ -446,11 +395,6 @@ pub mod json_value_bincode {
     }
 }
 
-// ============================================================================
-// Declarative Entry Config & Validation
-// ============================================================================
-
-/// Legacy URL-style keys rejected cleanly in favor of explicit `host` + `port` (+ `base_path`).
 const FORBIDDEN_URL_SETTING_KEYS: &[&str] = &[
     "endpoint",
     "url",
@@ -462,7 +406,6 @@ const FORBIDDEN_URL_SETTING_KEYS: &[&str] = &[
     "introspection_url",
 ];
 
-/// Declarative configuration for a single External Third-Party dependency.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EtpEntryConfig {
     pub id: String,
@@ -477,24 +420,16 @@ pub struct EtpEntryConfig {
 }
 
 impl EtpEntryConfig {
-    /// Returns the declared transport security mode for this ETP entry.
     #[inline]
     pub const fn transport_security(&self) -> EtpTransportSecurity {
         self.security
     }
 
-    /// Returns `true` when traffic is protected by TLS (`tls`, `mtls`, or `start_tls`).
     #[inline]
     pub const fn is_tls_transport(&self) -> bool {
         !matches!(self.security, EtpTransportSecurity::Plain)
     }
 
-    /// Returns the compiled TLS settings implied by `self.security` and `self.tls`.
-    ///
-    /// - `Plain` yields `None`.
-    /// - `Tls` and `StartTls` fall back to `EtpTlsConfig::default()` (WebPKI root CAs, TLS 1.3/1.2)
-    ///   when `self.tls` is `None`.
-    /// - `Mtls` returns `self.tls.clone()` (validated to contain `client_cert_pem` + `client_key_pem`).
     pub fn effective_tls(&self) -> Option<EtpTlsConfig> {
         match self.security {
             EtpTransportSecurity::Plain => None,
@@ -505,7 +440,6 @@ impl EtpEntryConfig {
         }
     }
 
-    /// Enforces that `self.security` is among the modes supported by a specific ETP provider.
     pub fn require_security(&self, allowed: &[EtpTransportSecurity]) -> Result<(), EtpError> {
         if allowed.contains(&self.security) {
             return Ok(());
@@ -520,7 +454,6 @@ impl EtpEntryConfig {
         )))
     }
 
-    /// Validates consistency between declared `security` mode and `tls` configuration.
     pub fn validate_security(&self) -> Result<(), EtpError> {
         match self.security {
             EtpTransportSecurity::Plain => {
@@ -566,7 +499,6 @@ impl EtpEntryConfig {
         Ok(())
     }
 
-    /// Validates configuration invariants, security policy, TLS syntax, and host/port settings.
     pub fn validate(&self) -> Result<(), EtpError> {
         if self.id.trim().is_empty() {
             return Err(EtpError::Config("ETP entry 'id' cannot be empty".into()));
@@ -632,9 +564,6 @@ impl EtpEntryConfig {
         Ok(())
     }
 
-    /// Computes a deterministic 64-bit FNV-1a fingerprint across all fields of this entry.
-    ///
-    /// Used by `crate::registry::reconcile` for O(1) equality checks on hot reload.
     pub fn fingerprint(&self) -> u64 {
         let mut hash: u64 = FNV1A_OFFSET_BASIS;
         fnv1a_write_str(&mut hash, &self.id);
@@ -674,9 +603,255 @@ impl EtpEntryConfig {
     }
 }
 
-// ============================================================================
-// Deterministic 64-bit FNV-1a Helpers
-// ============================================================================
+pub(crate) fn parse_host_only(raw: &str, id: &str) -> Result<String, EtpError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(EtpError::Config(format!("ETP '{id}' host cannot be empty")));
+    }
+    if trimmed.contains("://")
+        || trimmed.contains('/')
+        || trimmed.contains('?')
+        || trimmed.contains('#')
+        || trimmed.contains('@')
+        || trimmed.chars().any(char::is_whitespace)
+    {
+        return Err(EtpError::Config(format!(
+            "ETP '{id}' host '{trimmed}' must be a bare hostname or IP without scheme, path, or credentials"
+        )));
+    }
+    if let Some(after_open) = trimmed.strip_prefix('[') {
+        let Some(inner) = after_open.strip_suffix(']') else {
+            return Err(EtpError::Config(format!(
+                "ETP '{id}' host '{trimmed}' must not embed ':port' (use 'port' field instead)"
+            )));
+        };
+        if inner.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err(EtpError::Config(format!(
+                "ETP '{id}' host '{trimmed}' has invalid bracketed IPv6 address"
+            )));
+        }
+        return Ok(inner.to_string());
+    }
+    if trimmed.contains(':') && trimmed.parse::<std::net::Ipv6Addr>().is_err() {
+        return Err(EtpError::Config(format!(
+            "ETP '{id}' host '{trimmed}' must not embed ':port' (use 'port' field instead)"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+pub(crate) fn resolve_host_port(
+    entry: &EtpEntryConfig,
+    default_port: u16,
+) -> Result<Option<(String, u16)>, EtpError> {
+    let obj = entry.settings.as_object().ok_or_else(|| {
+        EtpError::Config(format!("ETP '{}' settings must be a JSON object", entry.id))
+    })?;
+    let Some(host_val) = obj.get("host") else {
+        return Ok(None);
+    };
+    let raw_host = host_val
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            EtpError::Config(format!(
+                "ETP '{}' setting 'host' must be a non-empty string",
+                entry.id
+            ))
+        })?;
+    let host = parse_host_only(raw_host, &entry.id)?;
+    let port = if let Some(port_val) = obj.get("port") {
+        let p = port_val.as_u64().ok_or_else(|| {
+            EtpError::Config(format!(
+                "ETP '{}' setting 'port' must be an integer",
+                entry.id
+            ))
+        })?;
+        let port = u16::try_from(p).map_err(|_| {
+            EtpError::Config(format!(
+                "ETP '{}' port {p} is outside valid u16 range",
+                entry.id
+            ))
+        })?;
+        if port == 0 {
+            return Err(EtpError::Config(format!(
+                "ETP '{}' port must be greater than 0",
+                entry.id
+            )));
+        }
+        port
+    } else {
+        default_port
+    };
+    Ok(Some((host, port)))
+}
+
+pub(crate) fn format_host_port(host: &str, port: u16) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+pub(crate) fn split_host_port(
+    raw: &str,
+    default_port: u16,
+    id: &str,
+) -> Result<(String, u16), EtpError> {
+    let s = raw.trim();
+    if let Some(after_open) = s.strip_prefix('[') {
+        let Some((host, rest)) = after_open.split_once(']') else {
+            return Err(EtpError::Config(format!(
+                "ETP '{id}' invalid IPv6 target '{raw}'"
+            )));
+        };
+        let port = if let Some(p_str) = rest.strip_prefix(':') {
+            p_str.parse::<u16>().map_err(|_| {
+                EtpError::Config(format!("ETP '{id}' invalid port in '{raw}'"))
+            })?
+        } else {
+            default_port
+        };
+        return Ok((host.to_string(), port));
+    }
+    if let Some((host, port_str)) = s.rsplit_once(':')
+        && !host.is_empty()
+        && !host.contains(':')
+        && let Ok(port) = port_str.parse::<u16>()
+        && port > 0
+    {
+        return Ok((host.to_string(), port));
+    }
+    Ok((s.to_string(), default_port))
+}
+
+fn parse_nonzero_port(raw: &str, id: &str, context: &str) -> Result<u16, EtpError> {
+    let port = raw.parse::<u16>().map_err(|_| {
+        EtpError::Config(format!(
+            "ETP '{id}' target '{context}' has invalid port '{raw}'"
+        ))
+    })?;
+    if port == 0 {
+        return Err(EtpError::Config(format!(
+            "ETP '{id}' port must be greater than 0 in '{context}'"
+        )));
+    }
+    Ok(port)
+}
+
+pub(crate) fn parse_host_port_target(
+    raw: &str,
+    default_port: u16,
+    id: &str,
+) -> Result<(String, u16), EtpError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(EtpError::Config(format!(
+            "ETP '{id}' target host[:port] cannot be empty"
+        )));
+    }
+    if trimmed.contains("://")
+        || trimmed.contains('/')
+        || trimmed.contains('?')
+        || trimmed.contains('#')
+        || trimmed.contains('@')
+        || trimmed.chars().any(char::is_whitespace)
+    {
+        return Err(EtpError::Config(format!(
+            "ETP '{id}' target '{trimmed}' must be 'host' or 'host:port' without URL schemes or paths"
+        )));
+    }
+    if let Some(after_open) = trimmed.strip_prefix('[') {
+        let (addr, rest) = after_open.split_once(']').ok_or_else(|| {
+            EtpError::Config(format!("ETP '{id}' target '{trimmed}' has unclosed '['"))
+        })?;
+        if addr.is_empty() || addr.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err(EtpError::Config(format!(
+                "ETP '{id}' target '{trimmed}' has invalid IPv6 host"
+            )));
+        }
+        let port = if rest.is_empty() {
+            default_port
+        } else if let Some(port_str) = rest.strip_prefix(':') {
+            parse_nonzero_port(port_str, id, trimmed)?
+        } else {
+            return Err(EtpError::Config(format!(
+                "ETP '{id}' target '{trimmed}' has invalid authority suffix '{rest}'"
+            )));
+        };
+        return Ok((addr.to_string(), port));
+    }
+    if let Some((host, port_str)) = trimmed.rsplit_once(':')
+        && !host.contains(':')
+    {
+        if host.is_empty() {
+            return Err(EtpError::Config(format!(
+                "ETP '{id}' target '{trimmed}' has empty host"
+            )));
+        }
+        let port = parse_nonzero_port(port_str, id, trimmed)?;
+        return Ok((host.to_string(), port));
+    }
+    let host = parse_host_only(trimmed, id)?;
+    Ok((host, default_port))
+}
+
+pub(crate) fn synthesize_endpoint_uri(
+    scheme: &str,
+    host: &str,
+    port: u16,
+    base_path: &str,
+) -> String {
+    format!("{scheme}://{}{base_path}", format_host_port(host, port))
+}
+
+pub(crate) fn format_host_header(host: &str, port: u16, is_tls: bool) -> String {
+    let is_default = (is_tls && port == 443) || (!is_tls && port == 80);
+    if is_default {
+        host.to_string()
+    } else {
+        format_host_port(host, port)
+    }
+}
+
+pub(crate) fn read_base_path(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    id: &str,
+) -> Result<String, EtpError> {
+    match obj.get("base_path").and_then(|v| v.as_str()) {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.contains("://") || trimmed.contains('?') || trimmed.contains('#') {
+                return Err(EtpError::Config(format!(
+                    "ETP '{id}' base_path '{trimmed}' must be a path prefix, not a URL or query"
+                )));
+            }
+            let trimmed = trimmed.trim_end_matches('/');
+            if trimmed.is_empty() {
+                Ok(String::new())
+            } else if trimmed.starts_with('/') {
+                Ok(trimmed.to_string())
+            } else {
+                Ok(format!("/{trimmed}"))
+            }
+        }
+        None => Ok(String::new()),
+    }
+}
+
+#[inline]
+pub(crate) fn opt_trimmed_str(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> Option<String> {
+    obj.get(key)
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
 
 const FNV1A_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV1A_PRIME: u64 = 0x0100_0000_01b3;

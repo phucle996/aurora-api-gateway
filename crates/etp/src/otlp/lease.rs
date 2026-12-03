@@ -1,38 +1,16 @@
-//! OTLP connection lease (`OtlpLease`) borrowing `Slot[idx]` in-place inside [`EtpPageArena`]
-//! with direct `Deref`/`DerefMut` to [`OtlpConn`], in-place `reconnect()`, and
-//! `recreate_in_background()`.
-//!
-//! ```text
-//!   Plugin uses OtlpLease (Deref / DerefMut -> &mut OtlpConn at Slot[idx])
-//!         │
-//!         ├─► OtlpConn::Http(OtlpStream)  |  OtlpConn::Grpc(h2::client::SendRequest)
-//!         ├─► reconnect().await ──► connect_fresh -> replace_leased_slot(Slot[idx])
-//!         ├─► recreate_in_background() ──► sets broken = true
-//!         └─► Drop:
-//!               ├─ !broken && idx < baseline  ──► L2 prefetch + ready_bitmap[idx] = 1
-//!               ├─ !broken && idx >= baseline ──► auto-decay spare slot (init=0, busy=0)
-//!               └─  broken                    ──► discard + trigger_replenish()
-//!               └─  semaphore.add_permits(1)  ──► return semaphore permit
-//!
-//!   In-Place Lease Memory Handle (24 Bytes):
-//!   ┌────────────────────────────────────────────────────────────────────────────┐
-//!   │ OtlpLease { pool: Arc<OtlpEtp>, slot_idx: usize, broken: bool }            │
-//!   │   ──► &(pool.arena + (slot_idx << 6) + 64) : OtlpConn (zero pointer jump)  │
-//!   └────────────────────────────────────────────────────────────────────────────┘
-//! ```
-
 use std::fmt;
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 
 use crate::error::EtpError;
+use crate::otlp::config::OtlpEtpConfig;
 use crate::otlp::pool::{OtlpConn, OtlpEtp};
+use crate::pool::PoolCore;
 
-/// Exclusive RAII lease borrowing an [`OtlpConn`] in-place at `Slot[idx]`.
 pub struct OtlpLease {
-    pub pool: Arc<OtlpEtp>,
-    pub slot_idx: usize,
-    pub broken: bool,
+    pool: Arc<OtlpEtp>,
+    slot_idx: usize,
+    broken: bool,
 }
 
 const _: () = assert!(std::mem::size_of::<OtlpLease>() == 24);
@@ -52,18 +30,21 @@ impl Deref for OtlpLease {
 
     #[inline(always)]
     fn deref(&self) -> &Self::Target {
-        unsafe { self.pool.arena.slot_ref(self.slot_idx) }
+        // SAFETY: `OtlpLease` exclusively owns initialized `self.slot_idx` until `Drop`.
+        unsafe { self.pool.core.slot_ref(self.slot_idx) }
     }
 }
 
 impl DerefMut for OtlpLease {
     #[inline(always)]
     fn deref_mut(&mut self) -> &mut Self::Target {
-        unsafe { self.pool.arena.slot_mut(self.slot_idx) }
+        // SAFETY: `&mut self` proves unique mutable access to exclusively owned `self.slot_idx`.
+        unsafe { &mut *self.pool.core.slot_mut_ptr(self.slot_idx) }
     }
 }
 
 impl OtlpLease {
+    #[inline]
     pub(crate) fn new(pool: Arc<OtlpEtp>, slot_idx: usize) -> Self {
         Self {
             pool,
@@ -72,23 +53,24 @@ impl OtlpLease {
         }
     }
 
-    /// Establishes a fresh OTLP HTTP/1.1 or HTTP/2 connection and replaces `Slot[idx]`
-    /// in-place while retaining the semaphore permit.
+    #[inline(always)]
+    pub fn id(&self) -> &str {
+        &self.pool.config.id
+    }
+
+    #[inline(always)]
+    pub fn config(&self) -> &OtlpEtpConfig {
+        &self.pool.config
+    }
+
     #[cold]
     #[inline(never)]
     pub async fn reconnect(&mut self) -> Result<(), EtpError> {
         self.broken = true;
         let fresh = self.pool.connect_fresh().await?;
-        self.pool.arena.replace_leased_slot(self.slot_idx, fresh);
+        self.pool.core.replace_slot(self.slot_idx, fresh);
         self.broken = false;
         Ok(())
-    }
-
-    /// Flags this connection as broken so `Drop` discards it, releases the permit,
-    /// and triggers background replenishment in [`OtlpEtp`].
-    #[inline(always)]
-    pub fn config(&self) -> &crate::otlp::config::OtlpEtpConfig {
-        &self.pool.config
     }
 
     #[inline]
@@ -99,14 +81,14 @@ impl OtlpLease {
 
 impl Drop for OtlpLease {
     fn drop(&mut self) {
-        if !self.broken {
-            self.pool.arena.release_healthy_slot(self.slot_idx);
-        } else {
-            self.pool.arena.discard_broken_slot(self.slot_idx);
-            if self.slot_idx < self.pool.arena.baseline_slots {
-                self.pool.trigger_replenish();
-            }
+        if self.pool.core.release_on_drop(self.slot_idx, self.broken) {
+            PoolCore::spawn_replenish(
+                &self.pool,
+                |p| &p.core,
+                |p| &p.config.id,
+                "OTLP",
+                |p| async move { p.connect_fresh().await },
+            );
         }
-        self.pool.semaphore.add_permits(1);
     }
 }

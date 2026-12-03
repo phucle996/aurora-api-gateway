@@ -1,35 +1,17 @@
-//! Kafka connection lease (`KafkaLease`) borrowing `Slot[idx]` in-place inside [`EtpPageArena`]
-//! with direct `Deref`/`DerefMut` to [`KafkaStream`], in-place `reconnect()`, and
-//! `recreate_in_background()`.
-//!
-//! ```text
-//!   Plugin uses KafkaLease (Deref / DerefMut -> &mut KafkaStream at Slot[idx])
-//!         │
-//!         ├─► reconnect().await ──► connect_fresh -> replace_leased_slot(Slot[idx])
-//!         ├─► recreate_in_background() ──► sets broken = true
-//!         └─► Drop ──► baseline: L2 + ready; spare: auto-decay; broken: replenish
-//!               └─  semaphore.add_permits(1)  ──► return semaphore permit
-//!
-//!   In-Place Lease Memory Handle (24 Bytes):
-//!   ┌────────────────────────────────────────────────────────────────────────────┐
-//!   │ KafkaLease { pool: Arc<KafkaEtp>, slot_idx: usize, broken: bool }          │
-//!   │   ──► &(pool.arena + (slot_idx << 6) + 64) : KafkaStream (zero pointer jump) │
-//!   └────────────────────────────────────────────────────────────────────────────┘
-//! ```
-
 use std::fmt;
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 
-use crate::kafka::connect::KafkaStream;
 use crate::error::EtpError;
-use crate::kafka::pool::KafkaEtp;
+use crate::kafka::config::KafkaEtpConfig;
+use crate::kafka::pool::KafkaNodePool;
+use crate::pool::PoolCore;
+use crate::transport::EtpStream;
 
-/// Exclusive RAII lease borrowing a Kafka [`KafkaStream`] in-place at `Slot[idx]`.
 pub struct KafkaLease {
-    pub pool: Arc<KafkaEtp>,
-    pub slot_idx: usize,
-    pub broken: bool,
+    pool: Arc<KafkaNodePool>,
+    slot_idx: usize,
+    broken: bool,
 }
 
 const _: () = assert!(std::mem::size_of::<KafkaLease>() == 24);
@@ -45,23 +27,26 @@ impl fmt::Debug for KafkaLease {
 }
 
 impl Deref for KafkaLease {
-    type Target = KafkaStream;
+    type Target = EtpStream;
 
     #[inline(always)]
     fn deref(&self) -> &Self::Target {
-        unsafe { self.pool.arena.slot_ref(self.slot_idx) }
+        // SAFETY: `KafkaLease` exclusively owns initialized `self.slot_idx` until `Drop`.
+        unsafe { self.pool.core.slot_ref(self.slot_idx) }
     }
 }
 
 impl DerefMut for KafkaLease {
     #[inline(always)]
     fn deref_mut(&mut self) -> &mut Self::Target {
-        unsafe { self.pool.arena.slot_mut(self.slot_idx) }
+        // SAFETY: `&mut self` proves unique mutable access to exclusively owned `self.slot_idx`.
+        unsafe { &mut *self.pool.core.slot_mut_ptr(self.slot_idx) }
     }
 }
 
 impl KafkaLease {
-    pub(crate) fn new(pool: Arc<KafkaEtp>, slot_idx: usize) -> Self {
+    #[inline]
+    pub(crate) fn new(pool: Arc<KafkaNodePool>, slot_idx: usize) -> Self {
         Self {
             pool,
             slot_idx,
@@ -69,23 +54,24 @@ impl KafkaLease {
         }
     }
 
-    /// Establishes a fresh Kafka broker connection and replaces `Slot[idx]` in-place
-    /// while retaining the semaphore permit.
+    #[inline(always)]
+    pub fn id(&self) -> &str {
+        &self.pool.config.id
+    }
+
+    #[inline(always)]
+    pub fn config(&self) -> &KafkaEtpConfig {
+        &self.pool.config
+    }
+
     #[cold]
     #[inline(never)]
     pub async fn reconnect(&mut self) -> Result<(), EtpError> {
         self.broken = true;
         let fresh = self.pool.connect_fresh().await?;
-        self.pool.arena.replace_leased_slot(self.slot_idx, fresh);
+        self.pool.core.replace_slot(self.slot_idx, fresh);
         self.broken = false;
         Ok(())
-    }
-
-    /// Flags this connection as broken so `Drop` discards it, releases the permit,
-    /// and triggers background replenishment in [`KafkaEtp`].
-    #[inline(always)]
-    pub fn config(&self) -> &crate::kafka::config::KafkaEtpConfig {
-        &self.pool.config
     }
 
     #[inline]
@@ -96,14 +82,14 @@ impl KafkaLease {
 
 impl Drop for KafkaLease {
     fn drop(&mut self) {
-        if !self.broken {
-            self.pool.arena.release_healthy_slot(self.slot_idx);
-        } else {
-            self.pool.arena.discard_broken_slot(self.slot_idx);
-            if self.slot_idx < self.pool.arena.baseline_slots {
-                self.pool.trigger_replenish();
-            }
+        if self.pool.core.release_on_drop(self.slot_idx, self.broken) {
+            PoolCore::spawn_replenish(
+                &self.pool,
+                |p| &p.core,
+                |p| &p.config.id,
+                "Kafka",
+                |p| async move { p.connect_fresh().await },
+            );
         }
-        self.pool.semaphore.add_permits(1);
     }
 }

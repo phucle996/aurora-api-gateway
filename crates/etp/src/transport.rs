@@ -1,18 +1,3 @@
-//! DynamoDb-local TCP/TLS dialer using shared hardware-accelerated [`crate::tls`],
-//! LKG/seeded integer IP (`ColdTargetAddr`), and 64B-aligned `ColdConnectBlueprint`.
-//!
-//! ```text
-//!   DynamoDb ColdConnectBlueprint::connect_stream()
-//!         │
-//!         ├─► Ip  { addr, .. }        ──► TcpStream::connect(*addr)
-//!         └─► Dns { seed/LKG ip, .. } ──► try cached/seed IP (0 DNS) -> lookup on miss
-//!               │
-//!               ▼
-//!         set_nodelay(true)
-//!           ├─ tls == None ──► DynamoDbStream::Plain(TcpStream)
-//!           └─ tls == Some ──► prebuilt TlsConnector::connect(sni, tcp) ──► DynamoDbStream::Tls
-//! ```
-
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -20,17 +5,15 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
-use tokio::net::TcpStream;
+use tokio::net::{TcpStream, UdpSocket};
 use tokio_rustls::client::TlsStream;
 
 use crate::error::EtpError;
 use crate::tls::CompiledTlsTarget;
 
 #[derive(Debug)]
-pub enum ColdTargetAddr {
+pub(crate) enum ColdTargetAddr {
     Ip {
-        ip_u128: u128,
-        port_be: u16,
         addr: SocketAddr,
     },
     Dns {
@@ -46,15 +29,7 @@ pub enum ColdTargetAddr {
 impl Clone for ColdTargetAddr {
     fn clone(&self) -> Self {
         match self {
-            Self::Ip {
-                ip_u128,
-                port_be,
-                addr,
-            } => Self::Ip {
-                ip_u128: *ip_u128,
-                port_be: *port_be,
-                addr: *addr,
-            },
+            Self::Ip { addr } => Self::Ip { addr: *addr },
             Self::Dns {
                 host,
                 port,
@@ -76,7 +51,7 @@ impl Clone for ColdTargetAddr {
 }
 
 #[inline(always)]
-fn ip_u128_to_socket_addr(ip_u128: u128, port_be: u16) -> SocketAddr {
+pub(crate) fn ip_u128_to_socket_addr(ip_u128: u128, port_be: u16) -> SocketAddr {
     if aurora_engine::lut::ip::is_v4_u128(ip_u128) {
         SocketAddr::V4(aurora_engine::lut::ip::v4itoaddr(ip_u128, port_be))
     } else {
@@ -98,11 +73,8 @@ impl ColdTargetAddr {
         let port_be = port.to_be();
 
         if let Some(ip_u128) = aurora_engine::lut::ip::parse_ip_u128(clean_host.as_bytes()) {
-            let addr = ip_u128_to_socket_addr(ip_u128, port_be);
             Self::Ip {
-                ip_u128,
-                port_be,
-                addr,
+                addr: ip_u128_to_socket_addr(ip_u128, port_be),
             }
         } else {
             let seed_u128 = seed_ip.map(u128::from_le_bytes).unwrap_or(0);
@@ -120,13 +92,14 @@ impl ColdTargetAddr {
     #[inline]
     pub fn cached_ip_u128(&self) -> u128 {
         match self {
-            Self::Ip { ip_u128, .. } => *ip_u128,
+            Self::Ip { addr } => aurora_engine::lut::ip::encode_ip_u128(addr.ip()),
             Self::Dns {
                 cached_ip_lo,
                 cached_ip_hi,
                 cached_ip_seq,
                 ..
             } => loop {
+                // Seqlock read pairs 64-bit lo/hi IP halves cleanly across concurrent DNS updates.
                 let seq1 = cached_ip_seq.load(Ordering::Acquire);
                 if (seq1 & 1) != 0 {
                     std::hint::spin_loop();
@@ -144,7 +117,7 @@ impl ColdTargetAddr {
     }
 
     #[inline]
-    fn freeze_ip(&self, ip: std::net::IpAddr) {
+    pub fn freeze_ip(&self, ip: std::net::IpAddr) {
         if let Self::Dns {
             cached_ip_lo,
             cached_ip_hi,
@@ -178,10 +151,9 @@ impl ColdTargetAddr {
     }
 }
 
-/// Isolated cold-path dial configuration separated from hot `EtpPageArena` lines.
 #[repr(align(64))]
 #[derive(Debug, Clone)]
-pub struct ColdConnectBlueprint {
+pub(crate) struct ColdConnectBlueprint {
     pub id: Box<str>,
     pub target: ColdTargetAddr,
     pub tls: Option<CompiledTlsTarget>,
@@ -216,10 +188,35 @@ impl ColdConnectBlueprint {
     }
 
     #[cold]
-    pub async fn connect_stream(&self) -> Result<DynamoDbStream, EtpError> {
-        match DynamoDbStream::connect_target(&self.target, self.tls.as_ref(), self.connect_timeout).await
+    pub async fn connect_stream(&self) -> Result<EtpStream, EtpError> {
+        match EtpStream::connect_target(&self.target, self.tls.as_ref(), self.connect_timeout).await
         {
             Ok(stream) => Ok(stream),
+            Err(EtpError::Timeout { timeout_ms, .. }) => Err(EtpError::Timeout {
+                id: self.id.to_string(),
+                timeout_ms,
+            }),
+            Err(err) => Err(err),
+        }
+    }
+
+    #[cold]
+    pub async fn connect_tcp(&self) -> Result<EtpStream, EtpError> {
+        let timeout_ms = u64::try_from(self.connect_timeout.as_millis()).unwrap_or(u64::MAX);
+        match tokio::time::timeout(self.connect_timeout, connect_tcp_target(&self.target)).await {
+            Ok(Ok(tcp)) => Ok(EtpStream::Plain(tcp)),
+            Ok(Err(err)) => Err(err),
+            Err(_) => Err(EtpError::Timeout {
+                id: self.id.to_string(),
+                timeout_ms,
+            }),
+        }
+    }
+
+    #[cold]
+    pub async fn upgrade_tls(&self, stream: EtpStream) -> Result<EtpStream, EtpError> {
+        match stream.upgrade_tls(self.tls.as_ref(), self.connect_timeout).await {
+            Ok(upgraded) => Ok(upgraded),
             Err(EtpError::Timeout { timeout_ms, .. }) => Err(EtpError::Timeout {
                 id: self.id.to_string(),
                 timeout_ms,
@@ -232,7 +229,7 @@ impl ColdConnectBlueprint {
 #[cold]
 async fn connect_tcp_target(target: &ColdTargetAddr) -> Result<TcpStream, EtpError> {
     let tcp = match target {
-        ColdTargetAddr::Ip { addr, .. } => TcpStream::connect(*addr).await?,
+        ColdTargetAddr::Ip { addr } => TcpStream::connect(*addr).await?,
         ColdTargetAddr::Dns {
             host,
             port,
@@ -256,15 +253,88 @@ async fn connect_tcp_target(target: &ColdTargetAddr) -> Result<TcpStream, EtpErr
     Ok(tcp)
 }
 
-/// Unified TCP or TLS stream connected to DynamoDb.
+#[cold]
+pub(crate) async fn connect_udp_target(
+    target: &ColdTargetAddr,
+    id: &str,
+) -> Result<UdpSocket, EtpError> {
+    let target_addr: SocketAddr = match target {
+        ColdTargetAddr::Ip { addr } => *addr,
+        ColdTargetAddr::Dns {
+            host,
+            port,
+            port_be,
+            ..
+        } => {
+            let cached = target.cached_ip_u128();
+            if cached != 0 {
+                ip_u128_to_socket_addr(cached, *port_be)
+            } else {
+                let resolved = tokio::net::lookup_host((&**host, *port))
+                    .await?
+                    .next()
+                    .ok_or_else(|| {
+                        EtpError::Config(format!(
+                            "StatsD ETP '{id}' host '{host}:{port}' resolved no addresses"
+                        ))
+                    })?;
+                target.freeze_ip(resolved.ip());
+                resolved
+            }
+        }
+    };
+
+    let bind_addr = match target_addr {
+        SocketAddr::V4(_) => "0.0.0.0:0",
+        SocketAddr::V6(_) => "[::]:0",
+    };
+    let socket = UdpSocket::bind(bind_addr).await?;
+    socket.connect(target_addr).await?;
+    Ok(socket)
+}
+
+#[cold]
+pub(crate) async fn connect_h2(
+    stream: EtpStream,
+    id: &str,
+    label: &'static str,
+    timeout: Duration,
+) -> Result<h2::client::SendRequest<bytes::Bytes>, EtpError> {
+    let timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
+    let (send_request, connection) = tokio::time::timeout(timeout, h2::client::handshake(stream))
+        .await
+        .map_err(|_| EtpError::Timeout {
+            id: id.to_string(),
+            timeout_ms,
+        })?
+        .map_err(|err| {
+            EtpError::Io(std::io::Error::other(format!(
+                "{label} ETP '{id}' HTTP/2 handshake failed: {err}"
+            )))
+        })?;
+
+    let etp_id = id.to_string();
+    tokio::spawn(async move {
+        if let Err(err) = connection.await {
+            tracing::debug!(id = %etp_id, error = %err, "{label} ETP H2 driver exited");
+        }
+    });
+
+    send_request.ready().await.map_err(|err| {
+        EtpError::Io(std::io::Error::other(format!(
+            "{label} ETP '{id}' HTTP/2 session not ready: {err}"
+        )))
+    })
+}
+
 #[derive(Debug)]
-pub enum DynamoDbStream {
+pub enum EtpStream {
     Plain(TcpStream),
     Tls(Box<TlsStream<TcpStream>>),
 }
 
-impl DynamoDbStream {
-    pub async fn connect_target(
+impl EtpStream {
+    pub(crate) async fn connect_target(
         target: &ColdTargetAddr,
         tls: Option<&CompiledTlsTarget>,
         timeout: Duration,
@@ -289,7 +359,7 @@ impl DynamoDbStream {
             Ok(res) => res,
             Err(_) => {
                 let id = match target {
-                    ColdTargetAddr::Ip { addr, .. } => addr.to_string(),
+                    ColdTargetAddr::Ip { addr } => addr.to_string(),
                     ColdTargetAddr::Dns { host, port, .. } => format!("{host}:{port}"),
                 };
                 Err(EtpError::Timeout { id, timeout_ms })
@@ -305,6 +375,35 @@ impl DynamoDbStream {
     ) -> Result<Self, EtpError> {
         let target = ColdTargetAddr::parse(host, port);
         Self::connect_target(&target, tls, timeout).await
+    }
+
+    pub async fn upgrade_tls(
+        self,
+        tls: Option<&CompiledTlsTarget>,
+        timeout: Duration,
+    ) -> Result<Self, EtpError> {
+        match (self, tls) {
+            (Self::Plain(tcp), Some(tls_target)) => {
+                let timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
+                match tokio::time::timeout(
+                    timeout,
+                    tls_target.connector.connect(tls_target.server_name.clone(), tcp),
+                )
+                .await
+                {
+                    Ok(Ok(tls_stream)) => Ok(Self::Tls(Box::new(tls_stream))),
+                    Ok(Err(e)) => Err(EtpError::Tls(format!("StartTLS handshake failed: {e}"))),
+                    Err(_) => Err(EtpError::Timeout {
+                        id: "starttls".to_string(),
+                        timeout_ms,
+                    }),
+                }
+            }
+            (Self::Tls(tls_stream), _) => Ok(Self::Tls(tls_stream)),
+            (Self::Plain(_), None) => Err(EtpError::Tls(
+                "StartTLS requested without compiled TLS config".to_string(),
+            )),
+        }
     }
 
     pub fn set_nodelay(&self, nodelay: bool) -> Result<(), EtpError> {
@@ -351,7 +450,7 @@ impl DynamoDbStream {
     }
 }
 
-impl AsyncRead for DynamoDbStream {
+impl AsyncRead for EtpStream {
     fn poll_read(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -364,7 +463,7 @@ impl AsyncRead for DynamoDbStream {
     }
 }
 
-impl AsyncWrite for DynamoDbStream {
+impl AsyncWrite for EtpStream {
     fn poll_write(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,

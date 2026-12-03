@@ -1,17 +1,23 @@
-//! Okta ETP connection pool (`aurora-etp::okta`).
-//!
-//! ```text
-//!   EtpEntryConfig (kind == EtpKind::Okta)
-//!         └──► OktaEtpConfig ──► OktaEtp ──► OktaLease (&mut OktaStream)
-//! ```
-
 pub mod config;
-pub mod connect;
-pub mod lease;
-pub mod pool;
 
 pub use config::OktaEtpConfig;
-pub use connect::OktaStream;
-pub use lease::OktaLease;
-pub use pool::OktaEtp;
 
+use crate::error::EtpError;
+use crate::pool::{PlainLease, PlainPool};
+use crate::transport::EtpStream;
+
+pub type OktaStream = EtpStream;
+pub type OktaEtp = PlainPool<OktaEtpConfig>;
+pub type OktaLease = PlainLease<OktaEtpConfig>;
+
+impl OktaEtp {
+    pub fn from_compiled(config: OktaEtpConfig) -> Result<Self, EtpError> {
+        Self::new(config)
+    }
+
+    pub fn new(config: OktaEtpConfig) -> Result<Self, EtpError> {
+        Self::new_with(config, |c| {
+            (&c.id, &c.host, c.port, c.seed_ip, c.tls.as_ref(), &c.pool)
+        })
+    }
+}

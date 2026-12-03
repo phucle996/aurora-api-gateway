@@ -1,17 +1,23 @@
-//! Cognito ETP connection pool (`aurora-etp::cognito`).
-//!
-//! ```text
-//!   EtpEntryConfig (kind == EtpKind::Cognito)
-//!         └──► CognitoEtpConfig ──► CognitoEtp ──► CognitoLease (&mut CognitoStream)
-//! ```
-
 pub mod config;
-pub mod connect;
-pub mod lease;
-pub mod pool;
 
 pub use config::CognitoEtpConfig;
-pub use connect::CognitoStream;
-pub use lease::CognitoLease;
-pub use pool::CognitoEtp;
 
+use crate::error::EtpError;
+use crate::pool::{PlainLease, PlainPool};
+use crate::transport::EtpStream;
+
+pub type CognitoStream = EtpStream;
+pub type CognitoEtp = PlainPool<CognitoEtpConfig>;
+pub type CognitoLease = PlainLease<CognitoEtpConfig>;
+
+impl CognitoEtp {
+    pub fn from_compiled(config: CognitoEtpConfig) -> Result<Self, EtpError> {
+        Self::new(config)
+    }
+
+    pub fn new(config: CognitoEtpConfig) -> Result<Self, EtpError> {
+        Self::new_with(config, |c| {
+            (&c.id, &c.host, c.port, c.seed_ip, c.tls.as_ref(), &c.pool)
+        })
+    }
+}

@@ -1,17 +1,23 @@
-//! Memcached ETP Connection Pool (`aurora-etp::memcached`).
-//!
-//! ```text
-//!   EtpEntryConfig (kind == EtpKind::Memcached)
-//!         └──► MemcachedEtpConfig ──► MemcachedEtp ──► MemcachedLease
-//! ```
-
 pub mod config;
-pub mod connect;
-pub mod lease;
-pub mod pool;
 
 pub use config::MemcachedEtpConfig;
-pub use connect::MemcachedStream;
-pub use lease::MemcachedLease;
-pub use pool::MemcachedEtp;
 
+use crate::error::EtpError;
+use crate::pool::{PlainLease, PlainPool};
+use crate::transport::EtpStream;
+
+pub type MemcachedStream = EtpStream;
+pub type MemcachedEtp = PlainPool<MemcachedEtpConfig>;
+pub type MemcachedLease = PlainLease<MemcachedEtpConfig>;
+
+impl MemcachedEtp {
+    pub fn from_compiled(config: MemcachedEtpConfig) -> Result<Self, EtpError> {
+        Self::new(config)
+    }
+
+    pub fn new(config: MemcachedEtpConfig) -> Result<Self, EtpError> {
+        Self::new_with(config, |c| {
+            (&c.id, &c.host, c.port, c.seed_ip, c.tls.as_ref(), &c.pool)
+        })
+    }
+}

@@ -1,38 +1,25 @@
-//! AWS ElastiCache (`aurora-etp::aws_elasticache`) IAM-authenticated ETP supporting
-//! `standalone` and `cluster` topologies.
-//!
-//! ```text
-//!   AwsElastiCacheEtpConfig (AWS IAM Auth only; static password rejected)
-//!     ├─► Standalone(Arc<AwsElastiCacheNodePool>)
-//!     └─► Cluster(Arc<AwsElastiCacheClusterPool>)
-//! ```
-
 pub mod config;
-pub mod connect;
-pub mod lease;
-pub mod pool;
-pub mod slots;
+pub mod iam;
 
 pub use config::{AwsElastiCacheEtpConfig, AwsElastiCacheMode};
-pub use connect::AwsElastiCacheStream;
-pub use lease::AwsElastiCacheLease;
-pub use pool::{AwsElastiCacheClusterPool, AwsElastiCacheNodePool, AwsIamSigner};
-pub use slots::{SlotMap, crc16_slot};
+pub use iam::AwsIamSigner;
+pub use crate::resp::{SlotMap, crc16_slot};
 
 use std::fmt;
 use std::sync::Arc;
 
 use crate::error::EtpError;
+use crate::resp::{
+    RespAuth, RespBranch, RespClusterPool, RespClusterSpec, RespLease, RespNodePool, RespNodeSpec,
+};
+use crate::transport::EtpStream;
 
-#[derive(Debug, Clone)]
-pub enum AwsElastiCacheBranch {
-    Standalone(Arc<AwsElastiCacheNodePool>),
-    Cluster(Arc<AwsElastiCacheClusterPool>),
-}
+pub type AwsElastiCacheStream = EtpStream;
+pub type AwsElastiCacheLease = RespLease;
 
 pub struct AwsElastiCacheEtp {
     pub config: AwsElastiCacheEtpConfig,
-    pub branch: AwsElastiCacheBranch,
+    branch: RespBranch,
 }
 
 impl fmt::Debug for AwsElastiCacheEtp {
@@ -40,106 +27,102 @@ impl fmt::Debug for AwsElastiCacheEtp {
         f.debug_struct("AwsElastiCacheEtp")
             .field("id", &self.config.id)
             .field("mode", &self.config.mode)
-            .field("region", &self.config.region)
+            .field("branch", &self.branch)
             .finish()
     }
 }
 
 impl AwsElastiCacheEtp {
-
     pub fn from_compiled(config: AwsElastiCacheEtpConfig) -> Result<Self, EtpError> {
         Self::new(config)
     }
 
     pub fn new(config: AwsElastiCacheEtpConfig) -> Result<Self, EtpError> {
+        let signer = AwsIamSigner {
+            region: config.region.clone(),
+            replication_group_id: config.replication_group_id.clone(),
+            username: config.username.clone(),
+            access_key_id: config.access_key_id.clone(),
+            secret_access_key: config.secret_access_key.clone(),
+            session_token: config.session_token.clone(),
+        };
         let branch = match config.mode {
-            AwsElastiCacheMode::Standalone => AwsElastiCacheBranch::Standalone(Arc::new(
-                AwsElastiCacheNodePool::from_config(&config)?,
-            )),
-            AwsElastiCacheMode::Cluster => AwsElastiCacheBranch::Cluster(Arc::new(
-                AwsElastiCacheClusterPool::new(config.clone()),
-            )),
+            AwsElastiCacheMode::Standalone => {
+                let pool = RespNodePool::new(RespNodeSpec {
+                    id: &config.id,
+                    host: &config.host,
+                    port: config.port,
+                    seed_ip: config.seed_ip,
+                    auth: RespAuth::AwsIam {
+                        signer,
+                        db: config.db,
+                    },
+                    pool: &config.pool,
+                    tls: config.tls.as_ref(),
+                })?;
+                RespBranch::Standalone(Arc::new(pool))
+            }
+            AwsElastiCacheMode::Cluster => {
+                let cluster = RespClusterPool::new(RespClusterSpec {
+                    id: config.id.clone(),
+                    default_port: config.port,
+                    seed_nodes: config.seed_nodes.clone(),
+                    pool: config.pool.clone(),
+                    tls: config.tls.clone(),
+                    auth: RespAuth::AwsIam { signer, db: 0 },
+                });
+                RespBranch::Cluster(Arc::new(cluster))
+            }
         };
         Ok(Self { config, branch })
     }
 
     #[inline(always)]
     pub const fn is_cluster(&self) -> bool {
-        matches!(self.branch, AwsElastiCacheBranch::Cluster(_))
+        self.branch.is_cluster()
     }
 
-    #[inline]
-    pub fn cluster(&self) -> Option<&Arc<AwsElastiCacheClusterPool>> {
-        match &self.branch {
-            AwsElastiCacheBranch::Cluster(c) => Some(c),
-            AwsElastiCacheBranch::Standalone(_) => None,
-        }
+    pub async fn ensure_cluster_initialized(&self) -> Result<(), EtpError> {
+        self.branch.ensure_initialized().await
     }
 
     pub async fn warm(&self, count: usize) -> Result<(), EtpError> {
-        match &self.branch {
-            AwsElastiCacheBranch::Standalone(p) => p.warm(count).await,
-            AwsElastiCacheBranch::Cluster(p) => p.warm(count).await,
-        }
+        self.branch.warm(count).await
     }
 
     #[inline]
     pub fn try_acquire(&self) -> Option<AwsElastiCacheLease> {
-        match &self.branch {
-            AwsElastiCacheBranch::Standalone(p) => p.try_acquire(),
-            AwsElastiCacheBranch::Cluster(p) => p.try_acquire_any(),
-        }
+        self.branch.try_acquire()
     }
 
     #[inline]
     pub async fn acquire(&self) -> Result<AwsElastiCacheLease, EtpError> {
-        match &self.branch {
-            AwsElastiCacheBranch::Standalone(p) => p.acquire().await,
-            AwsElastiCacheBranch::Cluster(p) => p.acquire_any().await,
-        }
+        self.branch.acquire().await
     }
 
     #[inline]
     pub fn cluster_node_for_slot(&self, slot: u16) -> Option<usize> {
-        match &self.branch {
-            AwsElastiCacheBranch::Standalone(_) => None,
-            AwsElastiCacheBranch::Cluster(c) => c.node_for_slot(slot),
-        }
+        self.branch.cluster_node_for_slot(slot)
     }
 
     #[inline]
     pub async fn acquire_for_node(&self, node_idx: usize) -> Result<AwsElastiCacheLease, EtpError> {
-        match &self.branch {
-            AwsElastiCacheBranch::Standalone(p) => p.acquire().await,
-            AwsElastiCacheBranch::Cluster(c) => c.acquire_for_node(node_idx).await,
-        }
+        self.branch.acquire_for_node(node_idx).await
     }
 
     #[inline]
     pub async fn acquire_for_slot(&self, slot: u16) -> Result<AwsElastiCacheLease, EtpError> {
-        match &self.branch {
-            AwsElastiCacheBranch::Standalone(p) => p.acquire().await,
-            AwsElastiCacheBranch::Cluster(c) => c.acquire_for_slot(slot).await,
-        }
+        self.branch.acquire_for_slot(slot).await
     }
 
     #[inline]
     pub async fn acquire_for_addr(&self, host_port: &str) -> Result<AwsElastiCacheLease, EtpError> {
-        match &self.branch {
-            AwsElastiCacheBranch::Standalone(p) => p.acquire().await,
-            AwsElastiCacheBranch::Cluster(c) => c.acquire_for_addr(host_port).await,
-        }
+        self.branch.acquire_for_addr(host_port).await
     }
 
     #[inline]
     pub fn report_moved(&self, slot: u16, target_host_port: &str) -> Result<usize, EtpError> {
-        match &self.branch {
-            AwsElastiCacheBranch::Standalone(_) => Err(EtpError::Config(format!(
-                "AwsElastiCache ETP '{}' received cluster -MOVED redirect while configured with mode='standalone'",
-                self.config.id
-            ))),
-            AwsElastiCacheBranch::Cluster(c) => c.report_moved(slot, target_host_port),
-        }
+        self.branch
+            .report_moved(&self.config.id, "AwsElastiCache", slot, target_host_port)
     }
 }
-

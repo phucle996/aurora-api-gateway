@@ -1,14 +1,11 @@
-//! Keycloak HTTP Identity ETP configuration parser (`KeycloakEtpConfig`).
-//!
-//! ```text
-//!   EtpEntryConfig (kind == EtpKind::Keycloak) ──► KeycloakEtpConfig
-//! ```
-
 use serde::{Deserialize, Serialize};
 
-use crate::config::{EtpEntryConfig, EtpKind, EtpPoolSettings, EtpTransportSecurity};
-use crate::tls::{CompiledTlsConfig, compile_tls_config};
+use crate::config::{
+    EtpEntryConfig, EtpKind, EtpPoolSettings, EtpTransportSecurity, format_host_header,
+    opt_trimmed_str, read_base_path, resolve_host_port, synthesize_endpoint_uri,
+};
 use crate::error::EtpError;
+use crate::tls::{CompiledTlsConfig, compile_tls_config};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KeycloakEtpConfig {
@@ -28,8 +25,6 @@ pub struct KeycloakEtpConfig {
 }
 
 impl KeycloakEtpConfig {
-
-    /// Validates and precompiles all configuration + TLS/target material for SHM.
     pub fn compile(entry: &EtpEntryConfig) -> Result<Self, EtpError> {
         if entry.kind != EtpKind::Keycloak {
             return Err(EtpError::KindMismatch {
@@ -45,7 +40,14 @@ impl KeycloakEtpConfig {
             EtpTransportSecurity::Mtls,
         ])?;
 
-        let (host, port) = resolve_local_endpoint(entry)?;
+        let is_tls = entry.is_tls_transport();
+        let default_port = if is_tls { 8443 } else { 8080 };
+        let (host, port) = resolve_host_port(entry, default_port)?.ok_or_else(|| {
+            EtpError::Config(format!(
+                "ETP '{}' settings missing host/port target specification",
+                entry.id
+            ))
+        })?;
         let obj = entry.settings.as_object().ok_or_else(|| {
             EtpError::Config(format!(
                 "{} ETP '{}' settings must be an object",
@@ -54,19 +56,10 @@ impl KeycloakEtpConfig {
             ))
         })?;
 
-        let is_tls = entry.is_tls_transport();
         let base_path = read_base_path(obj, &entry.id)?;
         let scheme = if is_tls { "https" } else { "http" };
         let endpoint = synthesize_endpoint_uri(scheme, &host, port, &base_path);
         let host_header = format_host_header(&host, port, is_tls);
-
-        let opt_str = |key: &str| -> Option<String> {
-            obj.get(key)
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string)
-        };
 
         let mut custom_headers = Vec::new();
         if let Some(hdrs) = obj.get("headers").and_then(|v| v.as_object()) {
@@ -84,9 +77,9 @@ impl KeycloakEtpConfig {
             host,
             port,
             host_header,
-            bearer_token: opt_str("bearer_token"),
-            client_id: opt_str("client_id"),
-            client_secret: opt_str("client_secret"),
+            bearer_token: opt_trimmed_str(obj, "bearer_token"),
+            client_id: opt_trimmed_str(obj, "client_id"),
+            client_secret: opt_trimmed_str(obj, "client_secret"),
             custom_headers,
             pool: entry.pool.clone(),
             tls,
@@ -94,143 +87,3 @@ impl KeycloakEtpConfig {
         })
     }
 }
-
-fn local_default_port(is_tls: bool) -> u16 {
-    if is_tls { 8443 } else { 8080 }
-}
-
-fn local_parse_host_only(raw: &str, id: &str) -> Result<String, EtpError> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err(EtpError::Config(format!("ETP '{id}' host cannot be empty")));
-    }
-    if trimmed.contains("://")
-        || trimmed.contains('/')
-        || trimmed.contains('?')
-        || trimmed.contains('#')
-        || trimmed.contains('@')
-        || trimmed.chars().any(char::is_whitespace)
-    {
-        return Err(EtpError::Config(format!(
-            "ETP '{id}' host '{trimmed}' must be a bare hostname or IP without scheme, path, or credentials"
-        )));
-    }
-    if let Some(after_open) = trimmed.strip_prefix('[') {
-        let Some(inner) = after_open.strip_suffix(']') else {
-            return Err(EtpError::Config(format!(
-                "ETP '{id}' host '{trimmed}' must not embed ':port' (use 'port' field instead)"
-            )));
-        };
-        if inner.parse::<std::net::Ipv6Addr>().is_err() {
-            return Err(EtpError::Config(format!(
-                "ETP '{id}' host '{trimmed}' has invalid bracketed IPv6 address"
-            )));
-        }
-        return Ok(inner.to_string());
-    }
-    if trimmed.contains(':') && trimmed.parse::<std::net::Ipv6Addr>().is_err() {
-        return Err(EtpError::Config(format!(
-            "ETP '{id}' host '{trimmed}' must not embed ':port' (use 'port' field instead)"
-        )));
-    }
-    Ok(trimmed.to_string())
-}
-
-fn resolve_local_endpoint(entry: &EtpEntryConfig) -> Result<(String, u16), EtpError> {
-    let obj = entry.settings.as_object().ok_or_else(|| {
-        EtpError::Config(format!("ETP '{}' settings must be a JSON object", entry.id))
-    })?;
-    let is_tls = entry.is_tls_transport();
-    if let Some(host_val) = obj.get("host") {
-        let raw_host = host_val
-            .as_str()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| {
-                EtpError::Config(format!(
-                    "ETP '{}' setting 'host' must be a non-empty string",
-                    entry.id
-                ))
-            })?;
-        let host = local_parse_host_only(raw_host, &entry.id)?;
-        let port = if let Some(port_val) = obj.get("port") {
-            let p = port_val.as_u64().ok_or_else(|| {
-                EtpError::Config(format!("ETP '{}' setting 'port' must be an integer", entry.id))
-            })?;
-            let port = u16::try_from(p).map_err(|_| {
-                EtpError::Config(format!(
-                    "ETP '{}' port {p} is outside valid u16 range",
-                    entry.id
-                ))
-            })?;
-            if port == 0 {
-                return Err(EtpError::Config(format!(
-                    "ETP '{}' port must be greater than 0",
-                    entry.id
-                )));
-            }
-            port
-        } else {
-            local_default_port(is_tls)
-        };
-        return Ok((host, port));
-    }
-    
-    Err(EtpError::Config(format!(
-        "ETP '{}' settings missing host/port target specification",
-        entry.id
-    )))
-}
-
-#[allow(dead_code)]
-fn format_host_port(host: &str, port: u16) -> String {
-    if host.contains(':') && !host.starts_with('[') {
-        format!("[{host}]:{port}")
-    } else {
-        format!("{host}:{port}")
-    }
-}
-
-#[allow(dead_code)]
-fn synthesize_endpoint_uri(scheme: &str, host: &str, port: u16, base_path: &str) -> String {
-    format!("{scheme}://{}{base_path}", format_host_port(host, port))
-}
-
-#[allow(dead_code)]
-fn format_host_header(host: &str, port: u16, is_tls: bool) -> String {
-    let is_default = (is_tls && port == 443) || (!is_tls && port == 80);
-    if is_default {
-        host.to_string()
-    } else if host.contains(':') && !host.starts_with('[') {
-        format!("[{host}]:{port}")
-    } else {
-        format!("{host}:{port}")
-    }
-}
-
-#[allow(dead_code)]
-fn read_base_path(
-    obj: &serde_json::Map<String, serde_json::Value>,
-    id: &str,
-) -> Result<String, EtpError> {
-    match obj.get("base_path").and_then(|v| v.as_str()) {
-        Some(raw) => {
-            let trimmed = raw.trim();
-            if trimmed.contains("://") || trimmed.contains('?') || trimmed.contains('#') {
-                return Err(EtpError::Config(format!(
-                    "ETP '{id}' base_path '{trimmed}' must be a path prefix, not a URL or query"
-                )));
-            }
-            let trimmed = trimmed.trim_end_matches('/');
-            if trimmed.is_empty() {
-                Ok(String::new())
-            } else if trimmed.starts_with('/') {
-                Ok(trimmed.to_string())
-            } else {
-                Ok(format!("/{trimmed}"))
-            }
-        }
-        None => Ok(String::new()),
-    }
-}
-

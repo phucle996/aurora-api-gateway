@@ -1,17 +1,23 @@
-//! Authelia ETP connection pool (`aurora-etp::authelia`).
-//!
-//! ```text
-//!   EtpEntryConfig (kind == EtpKind::Authelia)
-//!         └──► AutheliaEtpConfig ──► AutheliaEtp ──► AutheliaLease (&mut AutheliaStream)
-//! ```
-
 pub mod config;
-pub mod connect;
-pub mod lease;
-pub mod pool;
 
 pub use config::AutheliaEtpConfig;
-pub use connect::AutheliaStream;
-pub use lease::AutheliaLease;
-pub use pool::AutheliaEtp;
 
+use crate::error::EtpError;
+use crate::pool::{PlainLease, PlainPool};
+use crate::transport::EtpStream;
+
+pub type AutheliaStream = EtpStream;
+pub type AutheliaEtp = PlainPool<AutheliaEtpConfig>;
+pub type AutheliaLease = PlainLease<AutheliaEtpConfig>;
+
+impl AutheliaEtp {
+    pub fn from_compiled(config: AutheliaEtpConfig) -> Result<Self, EtpError> {
+        Self::new(config)
+    }
+
+    pub fn new(config: AutheliaEtpConfig) -> Result<Self, EtpError> {
+        Self::new_with(config, |c| {
+            (&c.id, &c.host, c.port, c.seed_ip, c.tls.as_ref(), &c.pool)
+        })
+    }
+}

@@ -133,7 +133,7 @@ pub(crate) async fn read_expected_replies(
     })
     .await
     .map_err(|_| EtpError::Timeout {
-        id: lease.pool.config.id.clone(),
+        id: lease.id().to_string(),
         timeout_ms: 500,
     })?
 }

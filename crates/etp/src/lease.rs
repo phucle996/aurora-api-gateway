@@ -1,18 +1,3 @@
-//! Unified outer ETP connection lease (`EtpLease`) for dispatcher borrow/return.
-//!
-//! ```text
-//!   EtpInstance::acquire() / try_acquire() / acquire_for_slot()
-//!         │
-//!         ▼
-//!   EtpLease (32B enum wrapping provider's 24B Slot[idx] RAII Lease)
-//!         │
-//!         ├─► lease.vault()?   ──► &mut VaultLease   (DerefMut -> &mut VaultStream)
-//!         ├─► lease.redis()?   ──► &mut RedisLease   (DerefMut -> &mut RedisStream)
-//!         ├─► lease.postgres()?──► &mut PostgresLease
-//!         ├─► ... (all 28 ETP kinds; mismatched kind returns EtpError::KindMismatch)
-//!         └─► Drop ──► returns Slot[idx] in-place to provider's EtpPageArena
-//! ```
-
 use std::fmt;
 
 use crate::auth0::Auth0Lease;
@@ -191,47 +176,15 @@ impl EtpLease {
         }
     }
 
-    /// Returns the owning ETP entry `id` string.
     #[inline]
     pub fn id(&self) -> &str {
-        match self {
-            Self::Redis(l) => &l.pool.id,
-            Self::Valkey(l) => &l.pool.id,
-            Self::Dragonfly(l) => &l.pool.config.id,
-            Self::AwsElastiCache(l) => &l.pool.id,
-            Self::GcpMemorystore(l) => &l.pool.id,
-            Self::Upstash(l) => &l.pool.config.id,
-            Self::ClickHouse(l) => &l.pool.config.id,
-            Self::S3(l) => &l.pool.config.id,
-            Self::Loki(l) => &l.pool.config.id,
-            Self::Elasticsearch(l) => &l.pool.config.id,
-            Self::Otlp(l) => &l.pool.config.id,
-            Self::Kafka(l) => &l.pool.config.id,
-            Self::Statsd(l) => &l.pool.config.id,
-            Self::Vault(l) => &l.pool.config.id,
-            Self::AwsSecretsManager(l) => &l.pool.config.id,
-            Self::Keycloak(l) => &l.pool.config.id,
-            Self::Hydra(l) => &l.pool.config.id,
-            Self::Authelia(l) => &l.pool.config.id,
-            Self::Okta(l) => &l.pool.config.id,
-            Self::Auth0(l) => &l.pool.config.id,
-            Self::EntraId(l) => &l.pool.config.id,
-            Self::Cognito(l) => &l.pool.config.id,
-            Self::Oidc(l) => &l.pool.config.id,
-            Self::DynamoDb(l) => &l.pool.config.id,
-            Self::Memcached(l) => &l.pool.config.id,
-            Self::Postgres(l) => &l.pool.config.id,
-            Self::MySql(l) => &l.pool.config.id,
-            Self::Nats(l) => &l.pool.config.id,
-        }
+        dispatch_lease!(self, inner => inner.id())
     }
 
-    /// Re-establishes a fresh underlying provider connection in-place at the borrowed slot.
     pub async fn reconnect(&mut self) -> Result<(), EtpError> {
         dispatch_lease!(self, inner => inner.reconnect().await)
     }
 
-    /// Marks the leased slot broken so `Drop` discards it and triggers background replenish.
     #[inline]
     pub fn recreate_in_background(&mut self) {
         dispatch_lease!(self, inner => inner.recreate_in_background());

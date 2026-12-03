@@ -1,27 +1,6 @@
-//! PostgreSQL connection pool (`PostgresEtp`) backed by [`EtpPageArena`] with wire v3
-//! `StartupMessage`, optional `SSLRequest` StartTLS upgrade, and Cleartext / MD5 / SCRAM-SHA-256
-//! authentication.
-//!
-//! ```text
-//!   PostgresEtp::connect_authenticated()
-//!         │
-//!         ├─► 1. security == Plain    ──► ColdConnectBlueprint::connect_stream()
-//!         │      security == StartTls ──► connect_tcp() -> SSLRequest(80877103) -> 'S' -> upgrade_tls()
-//!         ├─► 2. Send PG v3 StartupMessage (user, database, client_encoding=UTF8)
-//!         └─► 3. Backend message loop:
-//!               ├─ 'R' (0)  AuthenticationOk          ──► await ReadyForQuery ('Z')
-//!               ├─ 'R' (3)  CleartextPassword         ──► send 'p' password\0
-//!               ├─ 'R' (5)  MD5Password(salt[4])      ──► send 'p' "md5"+hex
-//!               ├─ 'R' (10) SASL (SCRAM-SHA-256)      ──► client-first -> server-first -> proof -> verify 'v'
-//!               ├─ 'S'/'K'/'N'                        ──► skip parameter/key/notice frame
-//!               ├─ 'E'      ErrorResponse             ──► Err(EtpError::Config)
-//!               └─ 'Z'      ReadyForQuery             ──► Ok(PostgresStream)
-//! ```
-
 use std::fmt;
 use std::num::NonZeroU32;
 use std::sync::Arc;
-use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
@@ -29,27 +8,22 @@ use ring::digest::{SHA256, digest};
 use ring::hmac;
 use ring::pbkdf2;
 use ring::rand::{SecureRandom, SystemRandom};
-use tokio::sync::Semaphore;
 
-use crate::arena::{EtpPageArena, ReadyAcquire};
+use crate::arena::ReadyAcquire;
 use crate::config::EtpTransportSecurity;
-use crate::postgres::connect::{ColdConnectBlueprint, PostgresStream};
 use crate::error::EtpError;
+use crate::pool::PoolCore;
 use crate::postgres::config::PostgresEtpConfig;
 use crate::postgres::lease::PostgresLease;
+use crate::tls::build_tls_target_for_host;
+use crate::transport::{ColdConnectBlueprint, EtpStream};
 
-/// PostgreSQL connection pool with pre-authenticated wire v3 sessions inside [`EtpPageArena`].
 pub struct PostgresEtp {
     pub config: PostgresEtpConfig,
-    pub(crate) blueprint: ColdConnectBlueprint,
+    blueprint: ColdConnectBlueprint,
     startup_packet: Box<[u8]>,
-    pub(crate) arena: EtpPageArena<PostgresStream>,
-    pub(crate) semaphore: Semaphore,
-    connect_timeout: Duration,
-    idle_timeout_secs: u64,
+    pub(crate) core: PoolCore<EtpStream>,
 }
-
-const _: () = assert!(std::mem::size_of::<crate::arena::ArenaSlot<PostgresStream>>() == 64);
 
 impl fmt::Debug for PostgresEtp {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -58,33 +32,31 @@ impl fmt::Debug for PostgresEtp {
             .field("host", &self.config.host)
             .field("port", &self.config.port)
             .field("database", &self.config.database)
-            .field("idle_len", &self.arena.ready_count())
+            .field("idle_len", &self.core.ready_count())
             .finish()
     }
 }
 
 impl PostgresEtp {
-
-    /// Constructs a pool directly from a precompiled config (zero JSON/PEM parsing).
     pub fn from_compiled(config: PostgresEtpConfig) -> Result<Self, EtpError> {
         Self::new(config)
     }
 
-    /// Creates a new [`PostgresEtp`] pool from a parsed [`PostgresEtpConfig`].
     pub fn new(config: PostgresEtpConfig) -> Result<Self, EtpError> {
-        let tls_target = config.tls.as_ref().map(|c| crate::tls::build_tls_target_for_host(&config.id, &config.host, c)).transpose()?;
-        let connect_timeout = Duration::from_millis(config.pool.connect_timeout_ms.max(1));
-        let idle_timeout_secs = config.pool.idle_timeout_ms.div_ceil(1000);
-
+        let tls_target = config
+            .tls
+            .as_ref()
+            .map(|c| build_tls_target_for_host(&config.id, &config.host, c))
+            .transpose()?;
+        let core = PoolCore::new(&config.pool);
         let blueprint = ColdConnectBlueprint::new_with_seed(
             &config.id,
             &config.host,
             config.port,
             config.seed_ip,
             tls_target,
-            connect_timeout,
+            core.connect_timeout(),
         );
-
         let startup_packet = build_startup_packet(
             &config.username,
             &config.database,
@@ -92,28 +64,21 @@ impl PostgresEtp {
         )
         .into_boxed_slice();
 
-        let arena = EtpPageArena::new(config.pool.pool_size);
-        let semaphore = Semaphore::new(arena.total_slots);
-
         Ok(Self {
             config,
             blueprint,
             startup_packet,
-            arena,
-            semaphore,
-            connect_timeout,
-            idle_timeout_secs,
+            core,
         })
     }
 
-    /// Establishes a fresh stream and completes PostgreSQL StartTLS (when configured) + wire v3
-    /// startup + authentication.
     #[cold]
     #[inline(never)]
-    pub(crate) async fn connect_authenticated(&self) -> Result<PostgresStream, EtpError> {
+    pub(crate) async fn connect_authenticated(&self) -> Result<EtpStream, EtpError> {
         const PG_SSL_REQUEST: [u8; 8] = [0x00, 0x00, 0x00, 0x08, 0x04, 0xd2, 0x16, 0x2f];
         let id = &self.config.id;
-        let timeout_ms = u64::try_from(self.connect_timeout.as_millis()).unwrap_or(u64::MAX);
+        let connect_timeout = self.core.connect_timeout();
+        let timeout_ms = u64::try_from(connect_timeout.as_millis()).unwrap_or(u64::MAX);
 
         let mut stream = match self.config.security {
             EtpTransportSecurity::Plain => self.blueprint.connect_stream().await?,
@@ -132,7 +97,7 @@ impl PostgresEtp {
                     }
                     Ok(())
                 };
-                match tokio::time::timeout(self.connect_timeout, negotiate).await {
+                match tokio::time::timeout(connect_timeout, negotiate).await {
                     Ok(res) => res?,
                     Err(_) => {
                         return Err(EtpError::Timeout {
@@ -172,9 +137,7 @@ impl PostgresEtp {
                         let auth_code =
                             u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
                         match auth_code {
-                            0 => {
-                                // AuthenticationOk; wait for ReadyForQuery ('Z').
-                            }
+                            0 => {}
                             3 => {
                                 let pw = password.ok_or_else(|| {
                                     EtpError::Config(format!(
@@ -265,9 +228,7 @@ impl PostgresEtp {
                         }
                     }
                     b'Z' => return Ok(stream),
-                    b'S' | b'K' | b'N' => {
-                        // ParameterStatus, BackendKeyData, NoticeResponse
-                    }
+                    b'S' | b'K' | b'N' => {}
                     b'E' => {
                         let msg = parse_pg_error(&payload);
                         return Err(EtpError::Config(format!("Postgres '{id}' error: {msg}")));
@@ -282,8 +243,7 @@ impl PostgresEtp {
             }
         };
 
-        let timeout_ms = u64::try_from(self.connect_timeout.as_millis()).unwrap_or(u64::MAX);
-        match tokio::time::timeout(self.connect_timeout, handshake).await {
+        match tokio::time::timeout(connect_timeout, handshake).await {
             Ok(res) => res,
             Err(_) => Err(EtpError::Timeout {
                 id: self.config.id.clone(),
@@ -292,83 +252,17 @@ impl PostgresEtp {
         }
     }
 
-    /// Pre-warms up to `baseline_slots` authenticated PostgreSQL connections into the arena.
     pub async fn warm(self: &Arc<Self>, count: usize) -> Result<(), EtpError> {
-        if count == 0 {
-            return Ok(());
-        }
-        let needed = count
-            .min(self.arena.baseline_slots)
-            .saturating_sub(self.arena.baseline_active_count());
-        if needed == 0 {
-            return Ok(());
-        }
-
-        let mut permits = Vec::with_capacity(needed);
-        let mut guards = Vec::with_capacity(needed);
-        for _ in 0..needed {
-            let Ok(permit) = self.semaphore.try_acquire() else {
-                break;
-            };
-            let Some(guard) = self.arena.claim_empty_slot(false) else {
-                drop(permit);
-                break;
-            };
-            permits.push(permit);
-            guards.push(Some(guard));
-        }
-        if guards.is_empty() {
-            return Ok(());
-        }
-
-        let mut set = tokio::task::JoinSet::new();
-        for idx in 0..guards.len() {
-            let pool = Arc::clone(self);
-            set.spawn(async move { (idx, pool.connect_authenticated().await) });
-        }
-
-        let mut first_err: Option<EtpError> = None;
-        while let Some(joined) = set.join_next().await {
-            match joined {
-                Ok((idx, Ok(conn))) => {
-                    if let Some(guard) = guards[idx].take() {
-                        guard.commit_warm(conn);
-                    }
-                }
-                Ok((idx, Err(err))) => {
-                    guards[idx].take();
-                    if first_err.is_none() {
-                        first_err = Some(err);
-                    }
-                }
-                Err(join_err) => {
-                    if first_err.is_none() {
-                        first_err = Some(EtpError::Io(std::io::Error::other(format!(
-                            "ETP warm task panicked: {join_err}"
-                        ))));
-                    }
-                }
-            }
-        }
-        drop(guards);
-        drop(permits);
-
-        if let Some(err) = first_err {
-            return Err(err);
-        }
-        Ok(())
+        PoolCore::warm(self, |p| &p.core, count, |p| async move {
+            p.connect_authenticated().await
+        })
+        .await
     }
 
-    /// Non-blocking fast path: borrows a warm PostgreSQL connection in-place via `TZCNT`.
-    pub fn try_acquire(self: &std::sync::Arc<Self>) -> Option<PostgresLease> {
-        let permit = self.semaphore.try_acquire().ok()?;
-        match self.arena.try_acquire_ready_slot(self.idle_timeout_secs) {
-            ReadyAcquire::Hit(slot_idx) => {
-                permit.forget();
-                Some(PostgresLease::new(std::sync::Arc::clone(self), slot_idx))
-            }
+    pub fn try_acquire(self: &Arc<Self>) -> Option<PostgresLease> {
+        match self.core.try_acquire_slot() {
+            ReadyAcquire::Hit(slot_idx) => Some(PostgresLease::new(Arc::clone(self), slot_idx)),
             ReadyAcquire::Empty { discarded } => {
-                drop(permit);
                 if discarded {
                     self.trigger_replenish();
                 }
@@ -377,111 +271,33 @@ impl PostgresEtp {
         }
     }
 
-    /// Acquires an authenticated PostgreSQL session lease.
     #[inline]
-    pub async fn acquire(self: &std::sync::Arc<Self>) -> Result<PostgresLease, EtpError> {
+    pub async fn acquire(self: &Arc<Self>) -> Result<PostgresLease, EtpError> {
         if let Some(lease) = self.try_acquire() {
             return Ok(lease);
         }
-        self.acquire_slow().await
+        let slot_idx = self
+            .core
+            .acquire_slow(&self.config.id, || self.connect_authenticated())
+            .await?;
+        Ok(PostgresLease::new(Arc::clone(self), slot_idx))
     }
 
     #[cold]
     #[inline(never)]
-    async fn acquire_slow(self: &std::sync::Arc<Self>) -> Result<PostgresLease, EtpError> {
-        let permit =
-            match tokio::time::timeout(self.connect_timeout, self.semaphore.acquire()).await {
-                Ok(Ok(permit)) => permit,
-                _ => {
-                    return Err(EtpError::PoolExhausted {
-                        id: self.config.id.clone(),
-                    });
-                }
-            };
-
-        if let ReadyAcquire::Hit(slot_idx) =
-            self.arena.try_acquire_ready_slot(self.idle_timeout_secs)
-        {
-            permit.forget();
-            return Ok(PostgresLease::new(std::sync::Arc::clone(self), slot_idx));
-        }
-
-        let Some(guard) = self.arena.claim_empty_slot(true) else {
-            return Err(EtpError::PoolExhausted {
-                id: self.config.id.clone(),
-            });
-        };
-
-        let stream = self.connect_authenticated().await?;
-        let slot_idx = guard.commit_leased(stream);
-        permit.forget();
-        Ok(PostgresLease::new(std::sync::Arc::clone(self), slot_idx))
-    }
-
-    /// Triggers lock-free background replenishment using Cache Line 0 `AtomicBool` CAS.
-    #[cold]
-    #[inline(never)]
-    pub(crate) fn trigger_replenish(self: &std::sync::Arc<Self>) {
-        if !self.arena.try_begin_replenish() {
-            return;
-        }
-
-        let Ok(handle) = tokio::runtime::Handle::try_current() else {
-            self.arena.abort_replenish();
-            return;
-        };
-
-        let weak = std::sync::Arc::downgrade(self);
-        handle.spawn(async move {
-            loop {
-                let Some(pool) = weak.upgrade() else {
-                    break;
-                };
-                pool.arena.clear_replenish_pending();
-
-                let deficit = pool
-                    .arena
-                    .baseline_slots
-                    .saturating_sub(pool.arena.baseline_active_count());
-
-                for _ in 0..deficit {
-                    let Ok(permit) = pool.semaphore.try_acquire() else {
-                        break;
-                    };
-                    let Some(guard) = pool.arena.claim_empty_slot(false) else {
-                        drop(permit);
-                        break;
-                    };
-                    match pool.connect_authenticated().await {
-                        Ok(stream) => {
-                            guard.commit_warm(stream);
-                            drop(permit);
-                        }
-                        Err(err) => {
-                            drop(guard);
-                            drop(permit);
-                            tracing::warn!(
-                                id = %pool.config.id,
-                                error = %err,
-                                "Postgres ETP background replenishment failed"
-                            );
-                            pool.arena.abort_replenish();
-                            return;
-                        }
-                    }
-                }
-
-                if pool.arena.try_finish_replenish() {
-                    break;
-                }
-            }
-        });
+    pub(crate) fn trigger_replenish(self: &Arc<Self>) {
+        PoolCore::spawn_replenish(
+            self,
+            |p| &p.core,
+            |p| &p.config.id,
+            "Postgres",
+            |p| async move { p.connect_authenticated().await },
+        );
     }
 }
 
 fn build_startup_packet(username: &str, database: &str, application_name: Option<&str>) -> Vec<u8> {
     let mut params = Vec::with_capacity(128);
-    // Reserve 4 bytes length + 4 bytes protocol version 3.0 (196608)
     params.extend_from_slice(&[0u8; 4]);
     params.extend_from_slice(&196_608u32.to_be_bytes());
 
@@ -505,7 +321,7 @@ fn build_startup_packet(username: &str, database: &str, application_name: Option
 }
 
 async fn write_pg_message(
-    stream: &mut PostgresStream,
+    stream: &mut EtpStream,
     msg_type: u8,
     body: &[u8],
 ) -> Result<(), EtpError> {
@@ -519,7 +335,7 @@ async fn write_pg_message(
     Ok(())
 }
 
-async fn read_pg_message(stream: &mut PostgresStream) -> Result<(u8, Vec<u8>), EtpError> {
+async fn read_pg_message(stream: &mut EtpStream) -> Result<(u8, Vec<u8>), EtpError> {
     let mut header = [0u8; 5];
     stream.read_exact(&mut header).await?;
     let msg_type = header[0];
@@ -661,11 +477,11 @@ impl ScramClientState {
         let sk_hmac = hmac::Key::new(hmac::HMAC_SHA256, stored_key.as_ref());
         let client_sig = hmac::sign(&sk_hmac, auth_message.as_bytes());
         let mut proof = [0u8; 32];
-        for (dst, (a, b)) in proof
+        for (dst, (ck, cs)) in proof
             .iter_mut()
             .zip(client_key.as_ref().iter().zip(client_sig.as_ref().iter()))
         {
-            *dst = a ^ b;
+            *dst = ck ^ cs;
         }
 
         let srv_hmac = hmac::Key::new(hmac::HMAC_SHA256, server_key.as_ref());
@@ -724,15 +540,13 @@ fn md5_hex(input: &[u8]) -> String {
     hex
 }
 
-// Compact RFC 1321 MD5 digest for PostgreSQL AuthenticationMD5Password compatibility.
-#[allow(clippy::many_single_char_names)]
 fn md5_rfc1321(data: &[u8]) -> [u8; 16] {
-    const S: [u32; 64] = [
+    const SHIFTS: [u32; 64] = [
         7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5,
         9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10,
         15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
     ];
-    const K: [u32; 64] = [
+    const TABLE: [u32; 64] = [
         0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613,
         0xfd469501, 0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193,
         0xa679438e, 0x49b40821, 0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d,
@@ -753,48 +567,49 @@ fn md5_rfc1321(data: &[u8]) -> [u8; 16] {
     }
     padded.extend_from_slice(&bit_len.to_le_bytes());
 
-    let mut a0: u32 = 0x6745_2301;
-    let mut b0: u32 = 0xefcd_ab89;
-    let mut c0: u32 = 0x98ba_dcfe;
-    let mut d0: u32 = 0x1032_5476;
+    let mut acc_a: u32 = 0x6745_2301;
+    let mut acc_b: u32 = 0xefcd_ab89;
+    let mut acc_c: u32 = 0x98ba_dcfe;
+    let mut acc_d: u32 = 0x1032_5476;
 
     for chunk in padded.as_chunks::<64>().0 {
-        let mut m = [0u32; 16];
-        for (i, word) in m.iter_mut().enumerate() {
-            let off = i * 4;
+        let mut block = [0u32; 16];
+        for (idx, word) in block.iter_mut().enumerate() {
+            let off = idx * 4;
             *word =
                 u32::from_le_bytes([chunk[off], chunk[off + 1], chunk[off + 2], chunk[off + 3]]);
         }
-        let (mut a, mut b, mut c, mut d) = (a0, b0, c0, d0);
-        for i in 0..64 {
-            let (f, g) = match i {
-                0..=15 => ((b & c) | ((!b) & d), i),
-                16..=31 => ((d & b) | ((!d) & c), (5 * i + 1) % 16),
-                32..=47 => (b ^ c ^ d, (3 * i + 5) % 16),
-                _ => (c ^ (b | (!d)), (7 * i) % 16),
+        let (mut state_a, mut state_b, mut state_c, mut state_d) = (acc_a, acc_b, acc_c, acc_d);
+        for step in 0..64 {
+            let (mix, word_idx) = match step {
+                0..=15 => ((state_b & state_c) | ((!state_b) & state_d), step),
+                16..=31 => ((state_d & state_b) | ((!state_d) & state_c), (5 * step + 1) % 16),
+                32..=47 => (state_b ^ state_c ^ state_d, (3 * step + 5) % 16),
+                _ => (state_c ^ (state_b | (!state_d)), (7 * step) % 16),
             };
-            let temp = d;
-            d = c;
-            c = b;
-            b = b.wrapping_add(
-                a.wrapping_add(f)
-                    .wrapping_add(K[i])
-                    .wrapping_add(m[g])
-                    .rotate_left(S[i]),
+            let next_a = state_d;
+            state_d = state_c;
+            state_c = state_b;
+            state_b = state_b.wrapping_add(
+                state_a
+                    .wrapping_add(mix)
+                    .wrapping_add(TABLE[step])
+                    .wrapping_add(block[word_idx])
+                    .rotate_left(SHIFTS[step]),
             );
-            a = temp;
+            state_a = next_a;
         }
-        a0 = a0.wrapping_add(a);
-        b0 = b0.wrapping_add(b);
-        c0 = c0.wrapping_add(c);
-        d0 = d0.wrapping_add(d);
+        acc_a = acc_a.wrapping_add(state_a);
+        acc_b = acc_b.wrapping_add(state_b);
+        acc_c = acc_c.wrapping_add(state_c);
+        acc_d = acc_d.wrapping_add(state_d);
     }
 
     let mut out = [0u8; 16];
-    out[0..4].copy_from_slice(&a0.to_le_bytes());
-    out[4..8].copy_from_slice(&b0.to_le_bytes());
-    out[8..12].copy_from_slice(&c0.to_le_bytes());
-    out[12..16].copy_from_slice(&d0.to_le_bytes());
+    out[0..4].copy_from_slice(&acc_a.to_le_bytes());
+    out[4..8].copy_from_slice(&acc_b.to_le_bytes());
+    out[8..12].copy_from_slice(&acc_c.to_le_bytes());
+    out[12..16].copy_from_slice(&acc_d.to_le_bytes());
     out
 }
 

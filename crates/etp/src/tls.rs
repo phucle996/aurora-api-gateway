@@ -1,23 +1,3 @@
-//! Shared hardware-accelerated TLS precompiler and runtime connector builder (`aurora-etp::tls`).
-//!
-//! Strictly loads trust material from `EtpTlsConfig` / [`CompiledTlsConfig`]
-//! (`ca_cert_pem` / `pinned_cert_sha256` / `client_cert_pem` + `client_key_pem`,
-//! falling back only to static `webpki_roots`); OS certificate stores are never accessed.
-//!
-//! ```text
-//!   control-worker: compile_tls_config(&EtpTlsConfig)
-//!     ├─ parse PEM certs & private key (PKCS8/PKCS1/SEC1) -> raw DER bytes
-//!     ├─ parse SHA-256 pin hex                            -> [u64; 4] LE words
-//!     ├─ resolve & validate canonical SNI + ALPN bytes
-//!     └─ dry-run ClientConfig validation                  -> CompiledTlsConfig
-//!                                                                  │
-//!   dataplane runtime: build_tls_target(&CompiledTlsConfig) ◄──────┘
-//!     ├─ O(1) OnceLock<Arc<CryptoProvider>> (aws-lc-rs: AES-GCM on HW AES+PCLMULQDQ/NEON-AES, ChaCha20 fallback)
-//!     ├─ O(1) OnceLock<Arc<RootCertStore>>  (webpki_roots fallback; never touches OS cert stores)
-//!     ├─ PinnedSha256ServerCertVerifier     (aws_lc_rs SHA256 SHA-NI/AVX2/ARMv8-CE + constant-time LE word compare)
-//!     └─ prebuilt TlsConnector + ServerName -> Stored directly in ColdConnectBlueprint
-//! ```
-
 use std::fmt;
 use std::io::BufReader;
 use std::sync::{Arc, OnceLock};
@@ -44,8 +24,6 @@ fn shared_crypto_provider() -> Arc<CryptoProvider> {
     Arc::clone(SHARED_CRYPTO_PROVIDER.get_or_init(|| {
         let mut provider = rustls::crypto::aws_lc_rs::default_provider();
 
-        // Decoupled compile-time hardware feature check: prefer AES-GCM only when hardware AES +
-        // carry-less multiplication (x86_64) or ARMv8 Crypto Extensions (aarch64) are enabled.
         #[cfg(any(
             all(
                 target_arch = "x86_64",
@@ -67,7 +45,6 @@ fn shared_crypto_provider() -> Arc<CryptoProvider> {
         let has_hw_aes = false;
 
         if !has_hw_aes {
-            // Promote ChaCha20-Poly1305 ahead of AES-GCM on baseline CPUs without HW AES.
             provider.cipher_suites.sort_by_key(|suite| {
                 let name = format!("{:?}", suite.suite());
                 if name.contains("CHACHA20") { 0 } else { 1 }
@@ -212,7 +189,6 @@ impl rustls::client::danger::ServerCertVerifier for PinnedSha256ServerCertVerifi
         _ocsp_response: &[u8],
         _now: UnixTime,
     ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        // Hardware-accelerated SHA-256 via aws-lc-rs (SHA-NI/AVX2 on x86_64, ARMv8 Crypto on aarch64).
         let hashed = digest(&SHA256, end_entity.as_ref());
         let bytes = hashed.as_ref();
         let actual = [
@@ -329,7 +305,6 @@ pub fn compile_tls_config(
         .filter(|s| !s.is_empty());
     let server_name_is_override = explicit_sni.is_some();
     let server_name_raw = explicit_sni.unwrap_or(host);
-    // Validate SNI syntax early at compile time.
     ServerName::try_from(server_name_raw.to_string()).map_err(|e| {
         EtpError::Tls(format!(
             "ETP '{id}' invalid TLS server name '{server_name_raw}': {e}"
@@ -375,7 +350,6 @@ pub fn compile_tls_config(
         alpn_protocols: alpn_protocols.iter().map(|p| p.to_vec()).collect(),
     };
 
-    // Dry-run compile ClientConfig at control-worker compile time so invalid cert/key pairs fail early.
     let _ = build_tls_target(id, &compiled)?;
     Ok(Some(compiled))
 }

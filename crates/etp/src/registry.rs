@@ -1,18 +1,3 @@
-//! External Third-Party instance registry (`EtpRegistry`), unified dispatcher (`EtpInstance`),
-//! and Make-Before-Break hot reload.
-//!
-//! ```text
-//!   Hot-Path Dispatch (Velda Edge Borrow / Return):
-//!     EtpInstance::acquire() / acquire_for_slot(slot) ──► EtpLease
-//!           └─► lease.vault()? / lease.redis()? / ... ──► &mut <Kind>Lease
-//!           └─► Drop ──► Slot[idx] returned in-place to provider EtpPageArena
-//!
-//!   Sync Reload (etp.bin) calls registry::reconcile(&current, new_configs, prewarm)
-//!         │
-//!         ├─► unchanged fingerprint ──► Arc::clone(existing)  [Zero reconnect]
-//!         └─► changed / new         ──► build_instance(cfg) -> warm_instance()
-//! ```
-
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -98,83 +83,86 @@ pub struct EtpRegistry {
     pub entries: HashMap<String, Arc<EtpInstance>>,
 }
 
+macro_rules! dispatch_backend {
+    ($backend:expr, $p:ident => $body:expr) => {
+        match $backend {
+            EtpBackend::Redis($p) => $body,
+            EtpBackend::Valkey($p) => $body,
+            EtpBackend::Dragonfly($p) => $body,
+            EtpBackend::AwsElastiCache($p) => $body,
+            EtpBackend::GcpMemorystore($p) => $body,
+            EtpBackend::Upstash($p) => $body,
+            EtpBackend::ClickHouse($p) => $body,
+            EtpBackend::S3($p) => $body,
+            EtpBackend::Loki($p) => $body,
+            EtpBackend::Elasticsearch($p) => $body,
+            EtpBackend::Otlp($p) => $body,
+            EtpBackend::Kafka($p) => $body,
+            EtpBackend::Statsd($p) => $body,
+            EtpBackend::Vault($p) => $body,
+            EtpBackend::AwsSecretsManager($p) => $body,
+            EtpBackend::Keycloak($p) => $body,
+            EtpBackend::Hydra($p) => $body,
+            EtpBackend::Authelia($p) => $body,
+            EtpBackend::Okta($p) => $body,
+            EtpBackend::Auth0($p) => $body,
+            EtpBackend::EntraId($p) => $body,
+            EtpBackend::Cognito($p) => $body,
+            EtpBackend::Oidc($p) => $body,
+            EtpBackend::DynamoDb($p) => $body,
+            EtpBackend::Memcached($p) => $body,
+            EtpBackend::Postgres($p) => $body,
+            EtpBackend::MySql($p) => $body,
+            EtpBackend::Nats($p) => $body,
+        }
+    };
+    ($backend:expr, |$p:ident, $lease_variant:ident| $body:expr) => {
+        match $backend {
+            EtpBackend::Redis($p) => { let $lease_variant = EtpLease::Redis; $body }
+            EtpBackend::Valkey($p) => { let $lease_variant = EtpLease::Valkey; $body }
+            EtpBackend::Dragonfly($p) => { let $lease_variant = EtpLease::Dragonfly; $body }
+            EtpBackend::AwsElastiCache($p) => { let $lease_variant = EtpLease::AwsElastiCache; $body }
+            EtpBackend::GcpMemorystore($p) => { let $lease_variant = EtpLease::GcpMemorystore; $body }
+            EtpBackend::Upstash($p) => { let $lease_variant = EtpLease::Upstash; $body }
+            EtpBackend::ClickHouse($p) => { let $lease_variant = EtpLease::ClickHouse; $body }
+            EtpBackend::S3($p) => { let $lease_variant = EtpLease::S3; $body }
+            EtpBackend::Loki($p) => { let $lease_variant = EtpLease::Loki; $body }
+            EtpBackend::Elasticsearch($p) => { let $lease_variant = EtpLease::Elasticsearch; $body }
+            EtpBackend::Otlp($p) => { let $lease_variant = EtpLease::Otlp; $body }
+            EtpBackend::Kafka($p) => { let $lease_variant = EtpLease::Kafka; $body }
+            EtpBackend::Statsd($p) => { let $lease_variant = EtpLease::Statsd; $body }
+            EtpBackend::Vault($p) => { let $lease_variant = EtpLease::Vault; $body }
+            EtpBackend::AwsSecretsManager($p) => { let $lease_variant = EtpLease::AwsSecretsManager; $body }
+            EtpBackend::Keycloak($p) => { let $lease_variant = EtpLease::Keycloak; $body }
+            EtpBackend::Hydra($p) => { let $lease_variant = EtpLease::Hydra; $body }
+            EtpBackend::Authelia($p) => { let $lease_variant = EtpLease::Authelia; $body }
+            EtpBackend::Okta($p) => { let $lease_variant = EtpLease::Okta; $body }
+            EtpBackend::Auth0($p) => { let $lease_variant = EtpLease::Auth0; $body }
+            EtpBackend::EntraId($p) => { let $lease_variant = EtpLease::EntraId; $body }
+            EtpBackend::Cognito($p) => { let $lease_variant = EtpLease::Cognito; $body }
+            EtpBackend::Oidc($p) => { let $lease_variant = EtpLease::Oidc; $body }
+            EtpBackend::DynamoDb($p) => { let $lease_variant = EtpLease::DynamoDb; $body }
+            EtpBackend::Memcached($p) => { let $lease_variant = EtpLease::Memcached; $body }
+            EtpBackend::Postgres($p) => { let $lease_variant = EtpLease::Postgres; $body }
+            EtpBackend::MySql($p) => { let $lease_variant = EtpLease::MySql; $body }
+            EtpBackend::Nats($p) => { let $lease_variant = EtpLease::Nats; $body }
+        }
+    };
+}
+
 impl EtpInstance {
-    /// Pre-warms `count` connections in the underlying provider pool in parallel.
     pub async fn warm(&self, count: usize) -> Result<(), EtpError> {
         warm_instance(self, count).await
     }
 
-    /// Acquires an exclusive connection lease wrapped in [`EtpLease`].
     pub async fn acquire(&self) -> Result<EtpLease, EtpError> {
-        match &self.backend {
-            EtpBackend::Redis(p) => p.acquire().await.map(EtpLease::Redis),
-            EtpBackend::Valkey(p) => p.acquire().await.map(EtpLease::Valkey),
-            EtpBackend::Dragonfly(p) => p.acquire().await.map(EtpLease::Dragonfly),
-            EtpBackend::AwsElastiCache(p) => p.acquire().await.map(EtpLease::AwsElastiCache),
-            EtpBackend::GcpMemorystore(p) => p.acquire().await.map(EtpLease::GcpMemorystore),
-            EtpBackend::Upstash(p) => p.acquire().await.map(EtpLease::Upstash),
-            EtpBackend::ClickHouse(p) => p.acquire().await.map(EtpLease::ClickHouse),
-            EtpBackend::S3(p) => p.acquire().await.map(EtpLease::S3),
-            EtpBackend::Loki(p) => p.acquire().await.map(EtpLease::Loki),
-            EtpBackend::Elasticsearch(p) => p.acquire().await.map(EtpLease::Elasticsearch),
-            EtpBackend::Otlp(p) => p.acquire().await.map(EtpLease::Otlp),
-            EtpBackend::Kafka(p) => p.acquire().await.map(EtpLease::Kafka),
-            EtpBackend::Statsd(p) => p.acquire().await.map(EtpLease::Statsd),
-            EtpBackend::Vault(p) => p.acquire().await.map(EtpLease::Vault),
-            EtpBackend::AwsSecretsManager(p) => {
-                p.acquire().await.map(EtpLease::AwsSecretsManager)
-            }
-            EtpBackend::Keycloak(p) => p.acquire().await.map(EtpLease::Keycloak),
-            EtpBackend::Hydra(p) => p.acquire().await.map(EtpLease::Hydra),
-            EtpBackend::Authelia(p) => p.acquire().await.map(EtpLease::Authelia),
-            EtpBackend::Okta(p) => p.acquire().await.map(EtpLease::Okta),
-            EtpBackend::Auth0(p) => p.acquire().await.map(EtpLease::Auth0),
-            EtpBackend::EntraId(p) => p.acquire().await.map(EtpLease::EntraId),
-            EtpBackend::Cognito(p) => p.acquire().await.map(EtpLease::Cognito),
-            EtpBackend::Oidc(p) => p.acquire().await.map(EtpLease::Oidc),
-            EtpBackend::DynamoDb(p) => p.acquire().await.map(EtpLease::DynamoDb),
-            EtpBackend::Memcached(p) => p.acquire().await.map(EtpLease::Memcached),
-            EtpBackend::Postgres(p) => p.acquire().await.map(EtpLease::Postgres),
-            EtpBackend::MySql(p) => p.acquire().await.map(EtpLease::MySql),
-            EtpBackend::Nats(p) => p.acquire().await.map(EtpLease::Nats),
-        }
+        dispatch_backend!(&self.backend, |p, wrap| p.acquire().await.map(wrap))
     }
 
-    /// Non-blocking attempt to borrow an already-warm connection lease.
     pub fn try_acquire(&self) -> Option<EtpLease> {
-        match &self.backend {
-            EtpBackend::Redis(p) => p.try_acquire().map(EtpLease::Redis),
-            EtpBackend::Valkey(p) => p.try_acquire().map(EtpLease::Valkey),
-            EtpBackend::Dragonfly(p) => p.try_acquire().map(EtpLease::Dragonfly),
-            EtpBackend::AwsElastiCache(p) => p.try_acquire().map(EtpLease::AwsElastiCache),
-            EtpBackend::GcpMemorystore(p) => p.try_acquire().map(EtpLease::GcpMemorystore),
-            EtpBackend::Upstash(p) => p.try_acquire().map(EtpLease::Upstash),
-            EtpBackend::ClickHouse(p) => p.try_acquire().map(EtpLease::ClickHouse),
-            EtpBackend::S3(p) => p.try_acquire().map(EtpLease::S3),
-            EtpBackend::Loki(p) => p.try_acquire().map(EtpLease::Loki),
-            EtpBackend::Elasticsearch(p) => p.try_acquire().map(EtpLease::Elasticsearch),
-            EtpBackend::Otlp(p) => p.try_acquire().map(EtpLease::Otlp),
-            EtpBackend::Kafka(p) => p.try_acquire().map(EtpLease::Kafka),
-            EtpBackend::Statsd(p) => p.try_acquire().map(EtpLease::Statsd),
-            EtpBackend::Vault(p) => p.try_acquire().map(EtpLease::Vault),
-            EtpBackend::AwsSecretsManager(p) => p.try_acquire().map(EtpLease::AwsSecretsManager),
-            EtpBackend::Keycloak(p) => p.try_acquire().map(EtpLease::Keycloak),
-            EtpBackend::Hydra(p) => p.try_acquire().map(EtpLease::Hydra),
-            EtpBackend::Authelia(p) => p.try_acquire().map(EtpLease::Authelia),
-            EtpBackend::Okta(p) => p.try_acquire().map(EtpLease::Okta),
-            EtpBackend::Auth0(p) => p.try_acquire().map(EtpLease::Auth0),
-            EtpBackend::EntraId(p) => p.try_acquire().map(EtpLease::EntraId),
-            EtpBackend::Cognito(p) => p.try_acquire().map(EtpLease::Cognito),
-            EtpBackend::Oidc(p) => p.try_acquire().map(EtpLease::Oidc),
-            EtpBackend::DynamoDb(p) => p.try_acquire().map(EtpLease::DynamoDb),
-            EtpBackend::Memcached(p) => p.try_acquire().map(EtpLease::Memcached),
-            EtpBackend::Postgres(p) => p.try_acquire().map(EtpLease::Postgres),
-            EtpBackend::MySql(p) => p.try_acquire().map(EtpLease::MySql),
-            EtpBackend::Nats(p) => p.try_acquire().map(EtpLease::Nats),
-        }
+        dispatch_backend!(&self.backend, |p, wrap| p.try_acquire().map(wrap))
     }
 
-    /// Returns `true` if this instance runs a sharded Cluster topology.
     #[inline]
     pub fn is_cluster(&self) -> bool {
         match &self.backend {
@@ -186,33 +174,12 @@ impl EtpInstance {
         }
     }
 
-    /// Lazily initializes Cluster slot discovery when running in Cluster mode (no-op otherwise).
     pub async fn ensure_cluster_initialized(&self) -> Result<(), EtpError> {
         match &self.backend {
-            EtpBackend::Redis(p) => {
-                if let Some(c) = p.cluster() {
-                    c.ensure_initialized().await?;
-                }
-                Ok(())
-            }
-            EtpBackend::Valkey(p) => {
-                if let Some(c) = p.cluster() {
-                    c.ensure_initialized().await?;
-                }
-                Ok(())
-            }
-            EtpBackend::AwsElastiCache(p) => {
-                if let Some(c) = p.cluster() {
-                    c.ensure_initialized().await?;
-                }
-                Ok(())
-            }
-            EtpBackend::GcpMemorystore(p) => {
-                if let Some(c) = p.cluster() {
-                    c.ensure_initialized().await?;
-                }
-                Ok(())
-            }
+            EtpBackend::Redis(p) => p.ensure_cluster_initialized().await,
+            EtpBackend::Valkey(p) => p.ensure_cluster_initialized().await,
+            EtpBackend::AwsElastiCache(p) => p.ensure_cluster_initialized().await,
+            EtpBackend::GcpMemorystore(p) => p.ensure_cluster_initialized().await,
             _ => Ok(()),
         }
     }
@@ -292,6 +259,30 @@ impl EtpInstance {
             _ => Err(EtpError::KindMismatch {
                 id: self.id.clone(),
                 expected: "redis|valkey|aws_elasticache|gcp_memorystore",
+                actual: self.kind.as_str(),
+            }),
+        }
+    }
+
+    /// Updates Kafka per-broker sub-pools from `MetadataResponse` broker endpoints.
+    pub fn kafka_update_brokers(&self, brokers: &[(i32, String, u16)]) -> Result<(), EtpError> {
+        match &self.backend {
+            EtpBackend::Kafka(p) => p.update_brokers(brokers),
+            _ => Err(EtpError::KindMismatch {
+                id: self.id.clone(),
+                expected: EtpKind::Kafka.as_str(),
+                actual: self.kind.as_str(),
+            }),
+        }
+    }
+
+    /// Acquires a pooled Kafka lease bound to partition-leader broker `node_id`.
+    pub async fn acquire_kafka_broker(&self, node_id: i32) -> Result<EtpLease, EtpError> {
+        match &self.backend {
+            EtpBackend::Kafka(p) => p.acquire_for_broker(node_id).await.map(EtpLease::Kafka),
+            _ => Err(EtpError::KindMismatch {
+                id: self.id.clone(),
+                expected: EtpKind::Kafka.as_str(),
                 actual: self.kind.as_str(),
             }),
         }
@@ -441,15 +432,12 @@ pub fn build_instance(config: &EtpEntryConfig) -> Result<EtpInstance, EtpError> 
     })
 }
 
-/// Builds an [`EtpRegistry`] synchronously without pre-warming network connections.
-///
-/// Suitable for cold-start bootstrap paths executed before an async runtime starts.
 pub fn build_registry(configs: &[EtpEntryConfig]) -> Result<EtpRegistry, EtpError> {
     let mut entries = HashMap::with_capacity(configs.len());
-    let mut seen = HashSet::with_capacity(configs.len());
+    let mut seen: HashSet<&str> = HashSet::with_capacity(configs.len());
 
     for cfg in configs {
-        if !seen.insert(cfg.id.clone()) {
+        if !seen.insert(cfg.id.as_str()) {
             return Err(EtpError::Config(format!(
                 "Duplicate ETP entry id '{}'",
                 cfg.id
@@ -462,61 +450,23 @@ pub fn build_registry(configs: &[EtpEntryConfig]) -> Result<EtpRegistry, EtpErro
     Ok(EtpRegistry { entries })
 }
 
-/// Pre-warms `count` connections in a single [`EtpInstance`]'s underlying connection pool.
 pub async fn warm_instance(inst: &EtpInstance, count: usize) -> Result<(), EtpError> {
     if count == 0 {
         return Ok(());
     }
-    match &inst.backend {
-        EtpBackend::Redis(pool) => pool.warm(count).await,
-        EtpBackend::ClickHouse(pool) => pool.warm(count).await,
-        EtpBackend::S3(pool) => pool.warm(count).await,
-        EtpBackend::Loki(pool) => pool.warm(count).await,
-        EtpBackend::Elasticsearch(pool) => pool.warm(count).await,
-        EtpBackend::Otlp(pool) => pool.warm(count).await,
-        EtpBackend::Kafka(pool) => pool.warm(count).await,
-        EtpBackend::Statsd(pool) => pool.warm(count).await,
-        EtpBackend::Vault(pool) => pool.warm(count).await,
-        EtpBackend::AwsSecretsManager(pool) => pool.warm(count).await,
-        EtpBackend::Keycloak(pool) => pool.warm(count).await,
-        EtpBackend::Hydra(pool) => pool.warm(count).await,
-        EtpBackend::Authelia(pool) => pool.warm(count).await,
-        EtpBackend::Okta(pool) => pool.warm(count).await,
-        EtpBackend::Auth0(pool) => pool.warm(count).await,
-        EtpBackend::EntraId(pool) => pool.warm(count).await,
-        EtpBackend::Cognito(pool) => pool.warm(count).await,
-        EtpBackend::Oidc(pool) => pool.warm(count).await,
-        EtpBackend::DynamoDb(pool) => pool.warm(count).await,
-        EtpBackend::Memcached(pool) => pool.warm(count).await,
-        EtpBackend::Postgres(pool) => pool.warm(count).await,
-        EtpBackend::MySql(pool) => pool.warm(count).await,
-        EtpBackend::Nats(pool) => pool.warm(count).await,
-        EtpBackend::Valkey(pool) => pool.warm(count).await,
-        EtpBackend::Dragonfly(pool) => pool.warm(count).await,
-        EtpBackend::AwsElastiCache(pool) => pool.warm(count).await,
-        EtpBackend::GcpMemorystore(pool) => pool.warm(count).await,
-        EtpBackend::Upstash(pool) => pool.warm(count).await,
-    }
+    dispatch_backend!(&inst.backend, pool => pool.warm(count).await)
 }
 
-/// Reconciles `current` against `new_configs` using Make-Before-Break semantics:
-///
-/// 1. Unchanged entries (`existing.fingerprint == cfg.fingerprint()`) are reused via
-///    `Arc::clone` with zero reconnection or downtime.
-/// 2. New or modified entries are instantiated and (when `warm_count > 0`) pre-warmed
-///    via `warm_instance(&instance, warm_count).await?` before returning the candidate `EtpRegistry`.
-/// 3. Removed or replaced `Arc<EtpInstance>` handles stay alive until all active
-///    typed leases referencing them drop.
 pub async fn reconcile(
     current: &EtpRegistry,
     new_configs: &[EtpEntryConfig],
     warm_count: usize,
 ) -> Result<EtpRegistry, EtpError> {
     let mut new_entries = HashMap::with_capacity(new_configs.len());
-    let mut seen = HashSet::with_capacity(new_configs.len());
+    let mut seen: HashSet<&str> = HashSet::with_capacity(new_configs.len());
 
     for cfg in new_configs {
-        if !seen.insert(cfg.id.clone()) {
+        if !seen.insert(cfg.id.as_str()) {
             return Err(EtpError::Config(format!(
                 "Duplicate ETP entry id '{}'",
                 cfg.id
@@ -543,17 +493,15 @@ pub async fn reconcile(
     })
 }
 
-/// Synchronously reconciles `current` against `new_configs` without async socket warming,
-/// reusing unchanged `Arc<EtpInstance>` pools by `fingerprint`.
 pub fn reconcile_sync(
     current: &EtpRegistry,
     new_configs: &[EtpEntryConfig],
 ) -> Result<EtpRegistry, EtpError> {
     let mut new_entries = HashMap::with_capacity(new_configs.len());
-    let mut seen = HashSet::with_capacity(new_configs.len());
+    let mut seen: HashSet<&str> = HashSet::with_capacity(new_configs.len());
 
     for cfg in new_configs {
-        if !seen.insert(cfg.id.clone()) {
+        if !seen.insert(cfg.id.as_str()) {
             return Err(EtpError::Config(format!(
                 "Duplicate ETP entry id '{}'",
                 cfg.id

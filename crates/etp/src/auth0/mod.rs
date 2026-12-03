@@ -1,17 +1,23 @@
-//! Auth0 ETP connection pool (`aurora-etp::auth0`).
-//!
-//! ```text
-//!   EtpEntryConfig (kind == EtpKind::Auth0)
-//!         └──► Auth0EtpConfig ──► Auth0Etp ──► Auth0Lease (&mut Auth0Stream)
-//! ```
-
 pub mod config;
-pub mod connect;
-pub mod lease;
-pub mod pool;
 
 pub use config::Auth0EtpConfig;
-pub use connect::Auth0Stream;
-pub use lease::Auth0Lease;
-pub use pool::Auth0Etp;
 
+use crate::error::EtpError;
+use crate::pool::{PlainLease, PlainPool};
+use crate::transport::EtpStream;
+
+pub type Auth0Stream = EtpStream;
+pub type Auth0Etp = PlainPool<Auth0EtpConfig>;
+pub type Auth0Lease = PlainLease<Auth0EtpConfig>;
+
+impl Auth0Etp {
+    pub fn from_compiled(config: Auth0EtpConfig) -> Result<Self, EtpError> {
+        Self::new(config)
+    }
+
+    pub fn new(config: Auth0EtpConfig) -> Result<Self, EtpError> {
+        Self::new_with(config, |c| {
+            (&c.id, &c.host, c.port, c.seed_ip, c.tls.as_ref(), &c.pool)
+        })
+    }
+}

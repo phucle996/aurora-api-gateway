@@ -1,28 +1,23 @@
-//! Elasticsearch External Third-Party (`aurora-etp::elasticsearch`) connection pool and lease.
-//!
-//! ```text
-//!   EtpEntryConfig ──► ElasticsearchEtpConfig::compile() ──► ElasticsearchEtp::new()
-//!         │
-//!         ▼
-//!   warm() / acquire() / try_acquire() ──► EtpPageArena<EtpStream> (TZCNT Slot[idx])
-//!         │
-//!         ▼
-//!   ElasticsearchLease ──► Deref/DerefMut(&mut EtpStream) | reconnect() | recreate_in_background()
-//!
-//!   Module & Memory Ownership:
-//!   ┌────────────────────────────────────────────────────────────────────────────┐
-//!   │ config.rs (ElasticsearchEtpConfig) | pool.rs (Blueprint + PageArena)       │
-//!   │ lease.rs  (ElasticsearchLease borrowing Slot[idx] in-place inside Arena)   │
-//!   └────────────────────────────────────────────────────────────────────────────┘
-//! ```
-
 pub mod config;
-pub mod connect;
-pub mod lease;
-pub mod pool;
 
 pub use config::ElasticsearchEtpConfig;
-pub use connect::ElasticsearchStream;
-pub use lease::ElasticsearchLease;
-pub use pool::ElasticsearchEtp;
 
+use crate::error::EtpError;
+use crate::pool::{PlainLease, PlainPool};
+use crate::transport::EtpStream;
+
+pub type ElasticsearchStream = EtpStream;
+pub type ElasticsearchEtp = PlainPool<ElasticsearchEtpConfig>;
+pub type ElasticsearchLease = PlainLease<ElasticsearchEtpConfig>;
+
+impl ElasticsearchEtp {
+    pub fn from_compiled(config: ElasticsearchEtpConfig) -> Result<Self, EtpError> {
+        Self::new(config)
+    }
+
+    pub fn new(config: ElasticsearchEtpConfig) -> Result<Self, EtpError> {
+        Self::new_with(config, |c| {
+            (&c.id, &c.host, c.port, c.seed_ip, c.tls.as_ref(), &c.pool)
+        })
+    }
+}

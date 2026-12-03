@@ -1,17 +1,23 @@
-//! AWS DynamoDB ETP Connection Pool (`aurora-etp::dynamodb`).
-//!
-//! ```text
-//!   EtpEntryConfig (kind == EtpKind::DynamoDb)
-//!         └──► DynamoDbEtpConfig ──► DynamoDbEtp ──► DynamoDbLease
-//! ```
-
 pub mod config;
-pub mod connect;
-pub mod lease;
-pub mod pool;
 
 pub use config::DynamoDbEtpConfig;
-pub use connect::DynamoDbStream;
-pub use lease::DynamoDbLease;
-pub use pool::DynamoDbEtp;
 
+use crate::error::EtpError;
+use crate::pool::{PlainLease, PlainPool};
+use crate::transport::EtpStream;
+
+pub type DynamoDbStream = EtpStream;
+pub type DynamoDbEtp = PlainPool<DynamoDbEtpConfig>;
+pub type DynamoDbLease = PlainLease<DynamoDbEtpConfig>;
+
+impl DynamoDbEtp {
+    pub fn from_compiled(config: DynamoDbEtpConfig) -> Result<Self, EtpError> {
+        Self::new(config)
+    }
+
+    pub fn new(config: DynamoDbEtpConfig) -> Result<Self, EtpError> {
+        Self::new_with(config, |c| {
+            (&c.id, &c.host, c.port, c.seed_ip, c.tls.as_ref(), &c.pool)
+        })
+    }
+}

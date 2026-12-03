@@ -1,28 +1,23 @@
-//! ClickHouse External Third-Party (`aurora-etp::clickhouse`) connection pool and lease.
-//!
-//! ```text
-//!   EtpEntryConfig ──► ClickHouseEtpConfig::compile() ──► ClickHouseEtp::new()
-//!         │
-//!         ▼
-//!   warm() / acquire() / try_acquire() ──► EtpPageArena<EtpStream> (TZCNT Slot[idx])
-//!         │
-//!         ▼
-//!   ClickHouseLease ──► Deref/DerefMut(&mut EtpStream) | reconnect() | recreate_in_background()
-//!
-//!   Module & Memory Ownership:
-//!   ┌────────────────────────────────────────────────────────────────────────────┐
-//!   │ config.rs (ClickHouseEtpConfig) | pool.rs (Blueprint + PageArena)          │
-//!   │ lease.rs  (ClickHouseLease borrowing Slot[idx] in-place inside PageArena)  │
-//!   └────────────────────────────────────────────────────────────────────────────┘
-//! ```
-
 pub mod config;
-pub mod connect;
-pub mod lease;
-pub mod pool;
 
 pub use config::ClickHouseEtpConfig;
-pub use connect::ClickHouseStream;
-pub use lease::ClickHouseLease;
-pub use pool::ClickHouseEtp;
 
+use crate::error::EtpError;
+use crate::pool::{PlainLease, PlainPool};
+use crate::transport::EtpStream;
+
+pub type ClickHouseStream = EtpStream;
+pub type ClickHouseEtp = PlainPool<ClickHouseEtpConfig>;
+pub type ClickHouseLease = PlainLease<ClickHouseEtpConfig>;
+
+impl ClickHouseEtp {
+    pub fn from_compiled(config: ClickHouseEtpConfig) -> Result<Self, EtpError> {
+        Self::new(config)
+    }
+
+    pub fn new(config: ClickHouseEtpConfig) -> Result<Self, EtpError> {
+        Self::new_with(config, |c| {
+            (&c.id, &c.host, c.port, c.seed_ip, c.tls.as_ref(), &c.pool)
+        })
+    }
+}

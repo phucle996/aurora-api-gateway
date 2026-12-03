@@ -1,28 +1,17 @@
-//! Vault session lease (`VaultLease`) borrowing `Slot[idx]` in-place inside
-//! [`EtpPageArena`] with direct `Deref`/`DerefMut` to [`VaultStream`].
-//!
-//! ```text
-//!   VaultLease (24B) -> Deref/DerefMut(&mut VaultStream at Slot[idx])
-//!         ├─► config()                 -> &VaultEtpConfig
-//!         ├─► reconnect().await        -> connect_fresh -> replace_leased_slot(Slot[idx])
-//!         ├─► recreate_in_background() -> sets broken = true
-//!         └─► Drop -> healthy: ready_bitmap = 1 | broken: discard + trigger_replenish()
-//! ```
-
 use std::fmt;
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 
 use crate::error::EtpError;
+use crate::pool::PoolCore;
+use crate::transport::EtpStream;
 use crate::vault::config::VaultEtpConfig;
-use crate::vault::connect::VaultStream;
 use crate::vault::pool::VaultEtp;
 
-/// Exclusive RAII lease borrowing a Vault [`VaultStream`] in-place at `Slot[idx]`.
 pub struct VaultLease {
-    pub pool: Arc<VaultEtp>,
-    pub slot_idx: usize,
-    pub broken: bool,
+    pool: Arc<VaultEtp>,
+    slot_idx: usize,
+    broken: bool,
 }
 
 const _: () = assert!(std::mem::size_of::<VaultLease>() == 24);
@@ -38,18 +27,20 @@ impl fmt::Debug for VaultLease {
 }
 
 impl Deref for VaultLease {
-    type Target = VaultStream;
+    type Target = EtpStream;
 
     #[inline(always)]
     fn deref(&self) -> &Self::Target {
-        unsafe { self.pool.arena.slot_ref(self.slot_idx) }
+        // SAFETY: `VaultLease` exclusively owns initialized `self.slot_idx` until `Drop`.
+        unsafe { self.pool.core.slot_ref(self.slot_idx) }
     }
 }
 
 impl DerefMut for VaultLease {
     #[inline(always)]
     fn deref_mut(&mut self) -> &mut Self::Target {
-        unsafe { self.pool.arena.slot_mut(self.slot_idx) }
+        // SAFETY: `&mut self` proves unique mutable access to exclusively owned `self.slot_idx`.
+        unsafe { &mut *self.pool.core.slot_mut_ptr(self.slot_idx) }
     }
 }
 
@@ -64,22 +55,25 @@ impl VaultLease {
     }
 
     #[inline(always)]
+    pub fn id(&self) -> &str {
+        &self.pool.config.id
+    }
+
+    #[inline(always)]
     pub fn config(&self) -> &VaultEtpConfig {
         &self.pool.config
     }
 
-    /// Re-establishes a fresh connection and replaces `Slot[idx]` in-place.
     #[cold]
     #[inline(never)]
     pub async fn reconnect(&mut self) -> Result<(), EtpError> {
         self.broken = true;
         let fresh = self.pool.connect_fresh().await?;
-        self.pool.arena.replace_leased_slot(self.slot_idx, fresh);
+        self.pool.core.replace_slot(self.slot_idx, fresh);
         self.broken = false;
         Ok(())
     }
 
-    /// Flags this connection as broken so `Drop` discards it and triggers replenishment.
     #[inline]
     pub fn recreate_in_background(&mut self) {
         self.broken = true;
@@ -88,14 +82,14 @@ impl VaultLease {
 
 impl Drop for VaultLease {
     fn drop(&mut self) {
-        if !self.broken {
-            self.pool.arena.release_healthy_slot(self.slot_idx);
-        } else {
-            self.pool.arena.discard_broken_slot(self.slot_idx);
-            if self.slot_idx < self.pool.arena.baseline_slots {
-                self.pool.trigger_replenish();
-            }
+        if self.pool.core.release_on_drop(self.slot_idx, self.broken) {
+            PoolCore::spawn_replenish(
+                &self.pool,
+                |p| &p.core,
+                |p| &p.config.id,
+                "Vault",
+                |p| async move { p.connect_fresh().await },
+            );
         }
-        self.pool.semaphore.add_permits(1);
     }
 }

@@ -1,29 +1,3 @@
-//! Zero-parse `#[repr(C)]` flat offset-struct SHM image for compiled ETP registries (`aurora-etp::shm`).
-//!
-//! Eliminates runtime JSON/PEM/hex parsing from Dataplane hot reload:
-//!
-//! ```text
-//!   control-worker (Process 1):
-//!     &[EtpEntryConfig] ──► <kind>::compile() + optional async DNS seed_ip
-//!                           └──► pack #[repr(C)] ShmEtpImageHeader + [ShmEtpSlot] + arena
-//!                                                                              │
-//!   crates/ffi (Process 2):                                                    ▼
-//!     &[u8] SHM bank ──► ShmEtpImageReader (bounds check, 0 alloc, 0 JSON/PEM)
-//!                           ├─ slot.fingerprint == existing ──► Arc::clone [0 decode]
-//!                           └─ new / changed ──► Compiled<Kind>Config -> <Kind>Etp::from_compiled
-//!
-//!   SHM Binary Memory Layout:
-//!   ┌─────────────────────────────────────────────────────────────────────────┐
-//!   │ ShmEtpImageHeader (32B, #[repr(C)])                                     │
-//!   ├─────────────────────────────────────────────────────────────────────────┤
-//!   │ [ShmEtpSlot; slot_count] (144B/slot, #[repr(C)] inline ShmTlsHeader)    │
-//!   ├─────────────────────────────────────────────────────────────────────────┤
-//!   │ [ShmSliceRef; slice_count] (8B/ref: off + len into arena)               │
-//!   ├─────────────────────────────────────────────────────────────────────────┤
-//!   │ Arena bytes (id UTF-8, SNI, ALPN, DER certs/key, compact config fields) │
-//!   └─────────────────────────────────────────────────────────────────────────┘
-//! ```
-
 use std::collections::{HashMap, HashSet};
 use std::mem::{align_of, size_of};
 use std::net::IpAddr;
@@ -66,7 +40,7 @@ use crate::upstash::{UpstashEtp, UpstashEtpConfig};
 use crate::valkey::{ValkeyEtp, ValkeyEtpConfig};
 use crate::vault::{VaultEtp, VaultEtpConfig};
 
-pub const SHM_ETP_MAGIC: u32 = 0x4554_5053; // "ETPS"
+pub const SHM_ETP_MAGIC: u32 = 0x4554_5053;
 pub const SHM_ETP_VERSION: u32 = 1;
 
 /// Relative offset+length slice inside the trailing SHM arena.
@@ -151,7 +125,7 @@ impl ShmSliceRef {
     }
 
     #[inline(always)]
-    const fn from_le(self) -> Self {
+    const fn decode_le(self) -> Self {
         Self {
             off: u32::from_le(self.off),
             len: u32::from_le(self.len),
@@ -177,11 +151,11 @@ impl ShmTlsHeader {
     }
 
     #[inline(always)]
-    fn from_le(self) -> Self {
+    fn decode_le(self) -> Self {
         Self {
             pinned_sha256: self.pinned_sha256.map(u64::from_le),
-            server_name: self.server_name.from_le(),
-            client_key: self.client_key.from_le(),
+            server_name: self.server_name.decode_le(),
+            client_key: self.client_key.decode_le(),
             ca_slices_off: u32::from_le(self.ca_slices_off),
             ca_count: u32::from_le(self.ca_count),
             client_cert_slices_off: u32::from_le(self.client_cert_slices_off),
@@ -209,14 +183,14 @@ impl ShmEtpSlot {
     }
 
     #[inline(always)]
-    fn from_le(self) -> Self {
+    fn decode_le(self) -> Self {
         Self {
-            tls: self.tls.from_le(),
+            tls: self.tls.decode_le(),
             fingerprint: u64::from_le(self.fingerprint),
             connect_timeout_ms: u64::from_le(self.connect_timeout_ms),
             idle_timeout_ms: u64::from_le(self.idle_timeout_ms),
-            id: self.id.from_le(),
-            payload: self.payload.from_le(),
+            id: self.id.decode_le(),
+            payload: self.payload.decode_le(),
             pool_size: u32::from_le(self.pool_size),
             ..self
         }
@@ -239,7 +213,7 @@ impl ShmEtpImageHeader {
     }
 
     #[inline(always)]
-    const fn from_le(self) -> Self {
+    const fn decode_le(self) -> Self {
         Self {
             magic: u32::from_le(self.magic),
             version: u32::from_le(self.version),
@@ -765,7 +739,7 @@ pub struct ShmEtpImageReader<'a> {
 impl<'a> ShmEtpImageReader<'a> {
     /// Validates image header and section offsets upfront without allocating.
     pub fn parse(bytes: &'a [u8]) -> Result<Self, EtpError> {
-        let header = read_unaligned_struct::<ShmEtpImageHeader>(bytes, 0)?.from_le();
+        let header = read_unaligned_struct::<ShmEtpImageHeader>(bytes, 0)?.decode_le();
         if header.magic != SHM_ETP_MAGIC {
             return Err(EtpError::Config(format!(
                 "Invalid SHM ETP image magic: 0x{:08x}",
@@ -807,7 +781,7 @@ impl<'a> ShmEtpImageReader<'a> {
             return Err(EtpError::Config("SHM ETP slot index out of bounds".to_string()));
         }
         let off = (self.header.slots_off as usize) + idx * size_of::<ShmEtpSlot>();
-        Ok(read_unaligned_struct::<ShmEtpSlot>(self.bytes, off)?.from_le())
+        Ok(read_unaligned_struct::<ShmEtpSlot>(self.bytes, off)?.decode_le())
     }
 
     #[inline]
@@ -830,7 +804,7 @@ impl<'a> ShmEtpImageReader<'a> {
             return Err(EtpError::Config("SHM slice table index out of bounds".to_string()));
         }
         let off = (self.header.slices_off as usize) + (table_idx as usize) * size_of::<ShmSliceRef>();
-        Ok(read_unaligned_struct::<ShmSliceRef>(self.bytes, off)?.from_le())
+        Ok(read_unaligned_struct::<ShmSliceRef>(self.bytes, off)?.decode_le())
     }
 
     pub fn slot_id(&self, slot: &ShmEtpSlot) -> Result<&'a str, EtpError> {
@@ -1105,19 +1079,18 @@ mod tests {
         ];
 
         let image = compile_etps_to_shm(&entries).unwrap();
-        // Raw PEM headers must never appear inside the compiled SHM binary image.
         assert!(!image.windows(11).any(|w| w == b"-----BEGIN "));
 
         let reader = ShmEtpImageReader::parse(&image).unwrap();
         assert_eq!(reader.slot_count(), 2);
         let slot0 = reader.slot(0).unwrap();
         assert_eq!(reader.slot_id(&slot0).unwrap(), "vault-pin");
-        assert_eq!(slot0.tls.verify_mode, 2); // PinnedSha256
+        assert_eq!(slot0.tls.verify_mode, 2);
         assert_eq!(slot0.tls.client_cert_count, 1);
         assert!(slot0.tls.key_kind > 0);
         let slot1 = reader.slot(1).unwrap();
         assert_eq!(slot1.tls.ca_count, 1);
-        assert_eq!(slot1.tls.alpn_count, 1); // ["h2"]
+        assert_eq!(slot1.tls.alpn_count, 1);
 
         let reg1 = build_registry_from_shm(&image).unwrap();
         assert_eq!(reg1.entries.len(), 2);
@@ -1129,7 +1102,6 @@ mod tests {
             vec![b"h2".to_vec()]
         );
 
-        // Reconcile unchanged SHM -> exact pointer reuse (`Arc::ptr_eq`)
         let reg2 = reconcile_sync_from_shm(&reg1, &image).unwrap();
         assert!(Arc::ptr_eq(
             reg1.entries.get("vault-pin").unwrap(),

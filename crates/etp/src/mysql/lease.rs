@@ -1,32 +1,17 @@
-//! MySQL session lease (`MysqlLease`) borrowing `Slot[idx]` in-place inside [`EtpPageArena`]
-//! with direct `Deref`/`DerefMut` to [`MysqlStream`], in-place `reconnect()`, and
-//! `recreate_in_background()`.
-//!
-//! ```text
-//!   Plugin uses MysqlLease (Deref / DerefMut -> &mut MysqlStream at Slot[idx])
-//!         │
-//!         ├─► Error -> reconnect().await ──► connect_authenticated -> replace_leased_slot(idx)
-//!         ├─► Error -> recreate_in_background() ──► sets broken = true
-//!         └─► Drop:
-//!               ├─ !broken && idx < baseline  ──► L2 prefetch + ready_bitmap[idx] = 1
-//!               ├─ !broken && idx >= baseline ──► auto-decay burst slot
-//!               └─  broken                    ──► discard + trigger_replenish()
-//!               └─  semaphore.add_permits(1)  ──► return semaphore permit
-//! ```
-
 use std::fmt;
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 
-use crate::mysql::connect::MysqlStream;
 use crate::error::EtpError;
+use crate::mysql::config::MysqlEtpConfig;
 use crate::mysql::pool::MysqlEtp;
+use crate::pool::PoolCore;
+use crate::transport::EtpStream;
 
-/// Exclusive RAII lease borrowing an authenticated MySQL [`MysqlStream`] at `Slot[idx]`.
 pub struct MysqlLease {
-    pub pool: Arc<MysqlEtp>,
-    pub slot_idx: usize,
-    pub broken: bool,
+    pool: Arc<MysqlEtp>,
+    slot_idx: usize,
+    broken: bool,
 }
 
 const _: () = assert!(std::mem::size_of::<MysqlLease>() == 24);
@@ -42,22 +27,25 @@ impl fmt::Debug for MysqlLease {
 }
 
 impl Deref for MysqlLease {
-    type Target = MysqlStream;
+    type Target = EtpStream;
 
     #[inline(always)]
     fn deref(&self) -> &Self::Target {
-        unsafe { self.pool.arena.slot_ref(self.slot_idx) }
+        // SAFETY: `MysqlLease` exclusively owns initialized `self.slot_idx` until `Drop`.
+        unsafe { self.pool.core.slot_ref(self.slot_idx) }
     }
 }
 
 impl DerefMut for MysqlLease {
     #[inline(always)]
     fn deref_mut(&mut self) -> &mut Self::Target {
-        unsafe { self.pool.arena.slot_mut(self.slot_idx) }
+        // SAFETY: `&mut self` proves unique mutable access to exclusively owned `self.slot_idx`.
+        unsafe { &mut *self.pool.core.slot_mut_ptr(self.slot_idx) }
     }
 }
 
 impl MysqlLease {
+    #[inline]
     pub(crate) fn new(pool: Arc<MysqlEtp>, slot_idx: usize) -> Self {
         Self {
             pool,
@@ -66,22 +54,24 @@ impl MysqlLease {
         }
     }
 
-    /// Establishes and authenticates a fresh MySQL connection and replaces `Slot[idx]`
-    /// in-place while retaining the semaphore permit.
+    #[inline(always)]
+    pub fn id(&self) -> &str {
+        &self.pool.config.id
+    }
+
+    #[inline(always)]
+    pub fn config(&self) -> &MysqlEtpConfig {
+        &self.pool.config
+    }
+
     #[cold]
     #[inline(never)]
     pub async fn reconnect(&mut self) -> Result<(), EtpError> {
         self.broken = true;
         let fresh = self.pool.connect_authenticated().await?;
-        self.pool.arena.replace_leased_slot(self.slot_idx, fresh);
+        self.pool.core.replace_slot(self.slot_idx, fresh);
         self.broken = false;
         Ok(())
-    }
-
-    /// Flags this connection as broken so `Drop` discards it and triggers replenishment.
-    #[inline(always)]
-    pub fn config(&self) -> &crate::mysql::config::MysqlEtpConfig {
-        &self.pool.config
     }
 
     #[inline]
@@ -92,14 +82,14 @@ impl MysqlLease {
 
 impl Drop for MysqlLease {
     fn drop(&mut self) {
-        if !self.broken {
-            self.pool.arena.release_healthy_slot(self.slot_idx);
-        } else {
-            self.pool.arena.discard_broken_slot(self.slot_idx);
-            if self.slot_idx < self.pool.arena.baseline_slots {
-                self.pool.trigger_replenish();
-            }
+        if self.pool.core.release_on_drop(self.slot_idx, self.broken) {
+            PoolCore::spawn_replenish(
+                &self.pool,
+                |p| &p.core,
+                |p| &p.config.id,
+                "MySQL",
+                |p| async move { p.connect_authenticated().await },
+            );
         }
-        self.pool.semaphore.add_permits(1);
     }
 }

@@ -1,17 +1,23 @@
-//! Oidc ETP connection pool (`aurora-etp::oidc`).
-//!
-//! ```text
-//!   EtpEntryConfig (kind == EtpKind::Oidc)
-//!         └──► OidcEtpConfig ──► OidcEtp ──► OidcLease (&mut OidcStream)
-//! ```
-
 pub mod config;
-pub mod connect;
-pub mod lease;
-pub mod pool;
 
 pub use config::OidcEtpConfig;
-pub use connect::OidcStream;
-pub use lease::OidcLease;
-pub use pool::OidcEtp;
 
+use crate::error::EtpError;
+use crate::pool::{PlainLease, PlainPool};
+use crate::transport::EtpStream;
+
+pub type OidcStream = EtpStream;
+pub type OidcEtp = PlainPool<OidcEtpConfig>;
+pub type OidcLease = PlainLease<OidcEtpConfig>;
+
+impl OidcEtp {
+    pub fn from_compiled(config: OidcEtpConfig) -> Result<Self, EtpError> {
+        Self::new(config)
+    }
+
+    pub fn new(config: OidcEtpConfig) -> Result<Self, EtpError> {
+        Self::new_with(config, |c| {
+            (&c.id, &c.host, c.port, c.seed_ip, c.tls.as_ref(), &c.pool)
+        })
+    }
+}

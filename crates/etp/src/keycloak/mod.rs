@@ -1,17 +1,23 @@
-//! Keycloak ETP connection pool (`aurora-etp::keycloak`).
-//!
-//! ```text
-//!   EtpEntryConfig (kind == EtpKind::Keycloak)
-//!         └──► KeycloakEtpConfig ──► KeycloakEtp ──► KeycloakLease (&mut KeycloakStream)
-//! ```
-
 pub mod config;
-pub mod connect;
-pub mod lease;
-pub mod pool;
 
 pub use config::KeycloakEtpConfig;
-pub use connect::KeycloakStream;
-pub use lease::KeycloakLease;
-pub use pool::KeycloakEtp;
 
+use crate::error::EtpError;
+use crate::pool::{PlainLease, PlainPool};
+use crate::transport::EtpStream;
+
+pub type KeycloakStream = EtpStream;
+pub type KeycloakEtp = PlainPool<KeycloakEtpConfig>;
+pub type KeycloakLease = PlainLease<KeycloakEtpConfig>;
+
+impl KeycloakEtp {
+    pub fn from_compiled(config: KeycloakEtpConfig) -> Result<Self, EtpError> {
+        Self::new(config)
+    }
+
+    pub fn new(config: KeycloakEtpConfig) -> Result<Self, EtpError> {
+        Self::new_with(config, |c| {
+            (&c.id, &c.host, c.port, c.seed_ip, c.tls.as_ref(), &c.pool)
+        })
+    }
+}

@@ -1,17 +1,23 @@
-//! Upstash Redis HTTPS REST API ETP (`aurora-etp::upstash`).
-//!
-//! ```text
-//!   EtpEntryConfig (kind == EtpKind::Upstash)
-//!         └──► UpstashEtpConfig ──► UpstashEtp ──► UpstashLease
-//! ```
-
 pub mod config;
-pub mod connect;
-pub mod lease;
-pub mod pool;
 
 pub use config::UpstashEtpConfig;
-pub use connect::UpstashStream;
-pub use lease::UpstashLease;
-pub use pool::UpstashEtp;
 
+use crate::error::EtpError;
+use crate::pool::{PlainLease, PlainPool};
+use crate::transport::EtpStream;
+
+pub type UpstashStream = EtpStream;
+pub type UpstashEtp = PlainPool<UpstashEtpConfig>;
+pub type UpstashLease = PlainLease<UpstashEtpConfig>;
+
+impl UpstashEtp {
+    pub fn from_compiled(config: UpstashEtpConfig) -> Result<Self, EtpError> {
+        Self::new(config)
+    }
+
+    pub fn new(config: UpstashEtpConfig) -> Result<Self, EtpError> {
+        Self::new_with(config, |c| {
+            (&c.id, &c.host, c.port, c.seed_ip, c.tls.as_ref(), &c.pool)
+        })
+    }
+}
