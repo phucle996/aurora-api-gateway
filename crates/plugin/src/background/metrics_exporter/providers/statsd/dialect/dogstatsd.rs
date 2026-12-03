@@ -179,8 +179,8 @@ mod tests {
         );
         store.slot_on_core(0).compression_bytes_saved(256);
         store.slot_on_core(1).ffi_error();
-        store.global().ingress_reject();
-        store.global().cache_hit();
+        store.ingress_reject();
+        store.cache_hit();
 
         let snap1 = store.snapshot();
         let delta = snap1.delta_since(&MetricsSnapshot::zero());

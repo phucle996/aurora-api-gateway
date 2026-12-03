@@ -9,3 +9,7 @@ publish.workspace = true
 [dependencies]
 aurora-engine = { path = "../engine" }
 libc = "0.2"
+
+[[bench]]
+name = "observability_hotpath"
+harness = false

@@ -295,7 +295,7 @@ mod tests {
         );
         store.slot_on_core(0).compression_bytes_saved(128);
         store.slot_on_core(1).ffi_error();
-        store.global().request_enter();
+        store.request_enter();
         store.global().config_reload();
         store.global().set_active_generation(9);
 

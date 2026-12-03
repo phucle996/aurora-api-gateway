@@ -34,7 +34,6 @@ use super::types::{
     STATUS_MASK_WORDS, http_status_to_slot,
 };
 
-// Compile-time guard: 8 x 64-bit mask words accommodate all 501 active slots inside 512 aligned slots.
 const _: () = assert!(STATUS_MASK_WORDS * 64 == HTTP_STATUS_ARRAY_LEN);
 const _: () = assert!(HTTP_STATUS_ARRAY_LEN >= HTTP_STATUS_SLOTS);
 
