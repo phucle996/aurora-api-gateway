@@ -65,12 +65,11 @@ static ngx_inline void aurora_add_elapsed_ns(uint64_t *acc, uint64_t t0) {
 #define AURORA_CTX_BODY_DONE         ((uint16_t)(1U << 4))
 #define AURORA_CTX_BODY_READ_DONE    ((uint16_t)(1U << 5))
 #define AURORA_CTX_BODY_WAIT_PENDING ((uint16_t)(1U << 6))
+#define AURORA_CTX_BODY_NEED_PREFIX  ((uint16_t)(1U << 7))
 
-#define AURORA_BODY_CAPTURE_PREFIX   ((uint8_t)(1U << 0))
-#define AURORA_BODY_PREFIX_TRUNCATED ((uint8_t)(1U << 1))
-#define AURORA_BODY_CAPTURE_SHA256   ((uint8_t)(1U << 2))
-#define AURORA_BODY_HAS_SHA256       ((uint8_t)(1U << 3))
-#define AURORA_BODY_SHA256_ABORTED   ((uint8_t)(1U << 4))
+#define AURORA_BODY_CAPTURE_SHA256   ((uint8_t)(1U << 0))
+#define AURORA_BODY_HAS_SHA256       ((uint8_t)(1U << 1))
+#define AURORA_BODY_SHA256_ABORTED   ((uint8_t)(1U << 2))
 
 typedef struct {
   ngx_flag_t enabled;
@@ -78,9 +77,6 @@ typedef struct {
 } ngx_http_gateway_loc_conf_t;
 
 typedef struct {
-  uint8_t        *prefix;
-  size_t          prefix_len;
-  size_t          prefix_cap;
   uint64_t        max_sha256_bytes;
   uint64_t        sha256_bytes_seen;
   AuroraSha256Ctx sha256_ctx;

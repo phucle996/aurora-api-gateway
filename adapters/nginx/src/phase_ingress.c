@@ -2,6 +2,77 @@
 
 #define AURORA_VAR_MAX_LEN ((1U << 28) - 1U)
 
+/* QUIRK: NGINX workers are single-threaded and aurora_phase_ingress() borrows req_body
+ * synchronously, so coalescing multi-chain/file body prefixes here avoids per-request mmap. */
+static uint8_t g_body_scratch[AURORA_INGRESS_MAX_BODY_BYTES];
+
+static void extract_request_body_prefix(const ngx_http_request_t *r,
+                                        const uint8_t **out_ptr,
+                                        size_t *out_len,
+                                        ngx_flag_t *out_truncated) {
+  *out_ptr       = NULL;
+  *out_len       = 0;
+  *out_truncated = 0;
+
+  if (r->request_body == NULL || r->request_body->bufs == NULL) {
+    return;
+  }
+
+  ngx_chain_t *cl = r->request_body->bufs;
+  if (AURORA_LIKELY(cl->next == NULL && cl->buf != NULL && ngx_buf_in_memory(cl->buf)
+                    && cl->buf->last > cl->buf->pos)) {
+    size_t blen = (size_t)(cl->buf->last - cl->buf->pos);
+    if (blen > AURORA_INGRESS_MAX_BODY_BYTES) {
+      *out_len       = AURORA_INGRESS_MAX_BODY_BYTES;
+      *out_truncated = 1;
+    } else {
+      *out_len = blen;
+    }
+    *out_ptr = cl->buf->pos;
+    return;
+  }
+
+  size_t copied = 0;
+  for (; cl != NULL; cl = cl->next) {
+    ngx_buf_t *b = cl->buf;
+    if (b == NULL) {
+      continue;
+    }
+    if (ngx_buf_in_memory(b) && b->last > b->pos) {
+      size_t blen   = (size_t)(b->last - b->pos);
+      size_t remain = AURORA_INGRESS_MAX_BODY_BYTES - copied;
+      size_t take   = (blen < remain) ? blen : remain;
+      if (take > 0) {
+        ngx_memcpy(g_body_scratch + copied, b->pos, take);
+        copied += take;
+      }
+      if (take < blen) {
+        *out_truncated = 1;
+        break;
+      }
+    } else if (b->in_file && b->file != NULL && b->file_last > b->file_pos) {
+      off_t  fdiff  = b->file_last - b->file_pos;
+      size_t remain = AURORA_INGRESS_MAX_BODY_BYTES - copied;
+      size_t take   = ((uint64_t)fdiff < (uint64_t)remain) ? (size_t)fdiff : remain;
+      if (take > 0) {
+        ssize_t n = ngx_read_file(b->file, g_body_scratch + copied, take, b->file_pos);
+        if (n > 0) {
+          copied += (size_t)n;
+        }
+      }
+      if ((uint64_t)fdiff > (uint64_t)remain) {
+        *out_truncated = 1;
+        break;
+      }
+    }
+  }
+
+  if (copied > 0) {
+    *out_ptr = g_body_scratch;
+    *out_len = copied;
+  }
+}
+
 static AURORA_COLD ngx_int_t send_ingress_response(ngx_http_request_t *r,
                                                    ngx_http_gateway_ctx_t *ctx,
                                                    const AuroraIngressOutcome *out) {
@@ -99,7 +170,7 @@ static AURORA_COLD void aurora_ingress_body_handler(ngx_http_request_t *r) {
       aurora_sha256_finish(&rb->sha256_ctx, rb->sha256);
       rb->flags |= AURORA_BODY_HAS_SHA256;
     }
-    rb->flags &= (uint8_t)~(AURORA_BODY_CAPTURE_PREFIX | AURORA_BODY_CAPTURE_SHA256);
+    rb->flags &= (uint8_t)~AURORA_BODY_CAPTURE_SHA256;
   }
   ctx->state_flags = (uint16_t)((ctx->state_flags & ~AURORA_CTX_BODY_WAIT_PENDING)
                                 | AURORA_CTX_BODY_READ_DONE);
@@ -116,48 +187,12 @@ static AURORA_COLD ngx_int_t capture_request_body_chunks(ngx_http_request_t *r,
       continue;
     }
     size_t chunk_len = (size_t)(cl->buf->last - cl->buf->pos);
-
-    if (rb->flags & AURORA_BODY_CAPTURE_PREFIX) {
-      if (rb->prefix == NULL) {
-        size_t cap = AURORA_INGRESS_MAX_BODY_BYTES;
-        if (!r->headers_in.chunked && r->headers_in.content_length_n > 0
-            && (uint64_t)r->headers_in.content_length_n < (uint64_t)cap) {
-          cap = (size_t)r->headers_in.content_length_n;
-        }
-        rb->prefix = ngx_pnalloc(r->pool, cap);
-        if (AURORA_UNLIKELY(rb->prefix == NULL)) {
-          rb->flags &= (uint8_t)~AURORA_BODY_CAPTURE_PREFIX;
-        } else {
-          rb->prefix_cap = cap;
-        }
-      }
-      if (rb->prefix != NULL) {
-        size_t remain = rb->prefix_cap - rb->prefix_len;
-        size_t take   = (chunk_len < remain) ? chunk_len : remain;
-        if (take > 0) {
-          ngx_memcpy(rb->prefix + rb->prefix_len, cl->buf->pos, take);
-          rb->prefix_len += take;
-        }
-        if (take < chunk_len) {
-          rb->flags = (uint8_t)((rb->flags & ~AURORA_BODY_CAPTURE_PREFIX)
-                                | AURORA_BODY_PREFIX_TRUNCATED);
-        }
-      }
-    }
-
-    if ((rb->flags & AURORA_BODY_CAPTURE_SHA256) && !(rb->flags & AURORA_BODY_SHA256_ABORTED)) {
-      if ((uint64_t)chunk_len > rb->max_sha256_bytes - rb->sha256_bytes_seen) {
-        rb->flags = (uint8_t)((rb->flags & ~AURORA_BODY_CAPTURE_SHA256)
-                              | AURORA_BODY_SHA256_ABORTED);
-      } else {
-        aurora_sha256_update(&rb->sha256_ctx, cl->buf->pos, chunk_len);
-        rb->sha256_bytes_seen += (uint64_t)chunk_len;
-      }
-    }
-
-    if ((rb->flags & (AURORA_BODY_CAPTURE_PREFIX | AURORA_BODY_CAPTURE_SHA256)) == 0) {
+    if ((uint64_t)chunk_len > rb->max_sha256_bytes - rb->sha256_bytes_seen) {
+      rb->flags = (uint8_t)((rb->flags & ~AURORA_BODY_CAPTURE_SHA256) | AURORA_BODY_SHA256_ABORTED);
       break;
     }
+    aurora_sha256_update(&rb->sha256_ctx, cl->buf->pos, chunk_len);
+    rb->sha256_bytes_seen += (uint64_t)chunk_len;
   }
 
   return ngx_http_next_request_body_filter(r, in);
@@ -166,9 +201,7 @@ static AURORA_COLD ngx_int_t capture_request_body_chunks(ngx_http_request_t *r,
 ngx_int_t ngx_http_gateway_request_body_filter(ngx_http_request_t *r, ngx_chain_t *in) {
   ngx_http_gateway_ctx_t *ctx = ngx_http_get_module_ctx(r, ngx_http_gateway_module);
   if (AURORA_LIKELY(ctx == NULL || ctx->req_body == NULL
-                    || (ctx->req_body->flags
-                        & (AURORA_BODY_CAPTURE_PREFIX | AURORA_BODY_CAPTURE_SHA256))
-                           == 0)) {
+                    || (ctx->req_body->flags & AURORA_BODY_CAPTURE_SHA256) == 0)) {
     return ngx_http_next_request_body_filter(r, in);
   }
   return capture_request_body_chunks(r, ctx->req_body, in);
@@ -196,27 +229,31 @@ static AURORA_COLD ngx_int_t start_ingress_body_capture(ngx_http_request_t *r,
     return NGX_OK;
   }
 
-  aurora_req_body_t *rb = ngx_http_gateway_ensure_req_body(r, ctx);
-  if (AURORA_UNLIKELY(rb == NULL)) {
-    aurora_add_elapsed_ns(&ctx->gateway_ns, t0);
-    *out_deferred = 1;
-    return NGX_HTTP_INTERNAL_SERVER_ERROR;
-  }
-
-  rb->flags = (uint8_t)((need_prefix ? AURORA_BODY_CAPTURE_PREFIX : 0U)
-                        | (need_sha256 ? AURORA_BODY_CAPTURE_SHA256 : 0U));
-  rb->max_sha256_bytes  = max_sha256_bytes;
-  rb->sha256_bytes_seen = 0;
+  aurora_req_body_t *rb = NULL;
   if (need_sha256) {
+    rb = ngx_http_gateway_ensure_req_body(r, ctx);
+    if (AURORA_UNLIKELY(rb == NULL)) {
+      aurora_add_elapsed_ns(&ctx->gateway_ns, t0);
+      *out_deferred = 1;
+      return NGX_HTTP_INTERNAL_SERVER_ERROR;
+    }
+    rb->flags             = AURORA_BODY_CAPTURE_SHA256;
+    rb->max_sha256_bytes  = max_sha256_bytes;
+    rb->sha256_bytes_seen = 0;
     aurora_sha256_init(&rb->sha256_ctx);
+  }
+  if (need_prefix) {
+    ctx->state_flags |= AURORA_CTX_BODY_NEED_PREFIX;
   }
   ctx->state_flags |= AURORA_CTX_BODY_WAIT_PENDING;
   *out_deferred = 1;
 
   ngx_int_t brc = ngx_http_read_client_request_body(r, aurora_ingress_body_handler);
   if (brc == NGX_ERROR || brc >= NGX_HTTP_SPECIAL_RESPONSE) {
-    rb->flags &= (uint8_t)~(AURORA_BODY_CAPTURE_PREFIX | AURORA_BODY_CAPTURE_SHA256);
-    ctx->state_flags &= (uint16_t)~AURORA_CTX_BODY_WAIT_PENDING;
+    if (rb != NULL) {
+      rb->flags &= (uint8_t)~AURORA_BODY_CAPTURE_SHA256;
+    }
+    ctx->state_flags &= (uint16_t)~(AURORA_CTX_BODY_WAIT_PENDING | AURORA_CTX_BODY_NEED_PREFIX);
     aurora_add_elapsed_ns(&ctx->gateway_ns, t0);
     return brc;
   }
@@ -283,12 +320,17 @@ static AURORA_NOINLINE ngx_int_t execute_ingress_phase(ngx_http_request_t *r,
   in.alloc_ctx        = r->pool;
   in.in_headers       = in_hdrs;
   in.in_headers_count = in_hdrs_count;
-  if (AURORA_UNLIKELY(rb != NULL)) {
-    if (rb->flags & (AURORA_BODY_PREFIX_TRUNCATED | AURORA_BODY_SHA256_ABORTED)) {
+  if (AURORA_UNLIKELY(ctx->state_flags & AURORA_CTX_BODY_NEED_PREFIX)) {
+    ngx_flag_t prefix_truncated = 0;
+    extract_request_body_prefix(r, &in.req_body, &in.req_body_len, &prefix_truncated);
+    if (prefix_truncated) {
       in.in_flags |= AURORA_INGRESS_IN_BODY_TRUNCATED;
     }
-    in.req_body        = rb->prefix;
-    in.req_body_len    = rb->prefix_len;
+  }
+  if (AURORA_UNLIKELY(rb != NULL)) {
+    if (rb->flags & AURORA_BODY_SHA256_ABORTED) {
+      in.in_flags |= AURORA_INGRESS_IN_BODY_TRUNCATED;
+    }
     in.req_body_sha256 = (rb->flags & AURORA_BODY_HAS_SHA256) ? rb->sha256 : NULL;
   }
   if (AURORA_LIKELY(r->connection != NULL)) {

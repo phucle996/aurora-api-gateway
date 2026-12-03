@@ -1,11 +1,14 @@
 use std::cell::RefCell;
 
-use aho_corasick::{AhoCorasick, MatchKind};
+use aho_corasick::{AhoCorasick, AhoCorasickKind, MatchKind};
 
 use crate::error::PluginError;
 
 pub const MAX_BODY_SCAN_BYTES: usize = 32 * 1024;
 const STACK_BUF_BYTES: usize = 1024;
+
+const FLAG_DECODE: u8 = 1 << 0;
+const FLAG_COMPACT: u8 = 1 << 1;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ScanContext {
@@ -50,6 +53,7 @@ impl WafEngine {
 
         let ac = AhoCorasick::builder()
             .ascii_case_insensitive(true)
+            .kind(Some(AhoCorasickKind::DFA))
             .match_kind(MatchKind::Standard)
             .build(patterns)
             .map_err(|e| PluginError::Config(format!("Failed to compile WAF automaton: {e}")))?;
@@ -71,77 +75,162 @@ impl WafEngine {
             return false;
         }
 
-        if !needs_normalization(input, ctx) {
+        let flags = classify_bytes(input, ctx);
+        if flags == 0 {
             return ac.find(input).is_some();
         }
 
-        if input.len() <= STACK_BUF_BYTES {
-            let mut buf = [0u8; STACK_BUF_BYTES];
-            return scan_normalized(ac, input, ctx, &mut buf[..input.len()]);
+        if (flags & FLAG_DECODE) == 0 {
+            if ac.find(input).is_some() {
+                return true;
+            }
+            return scan_compact_only(ac, input, ctx);
         }
 
-        if input.len() <= MAX_BODY_SCAN_BYTES {
-            return TLS_SCRATCH.with(|cell| {
-                let mut scratch = cell.borrow_mut();
-                if scratch.len() < input.len() {
-                    scratch.resize(input.len(), 0);
-                }
-                scan_normalized(ac, input, ctx, &mut scratch[..input.len()])
-            });
-        }
-
-        let mut heap_buf = vec![0u8; input.len()];
-        scan_normalized(ac, input, ctx, &mut heap_buf)
+        with_scratch(input.len(), |buf| scan_decoded(ac, input, ctx, buf))
     }
 }
 
 #[inline]
-fn scan_normalized(ac: &AhoCorasick, input: &[u8], ctx: ScanContext, buf: &mut [u8]) -> bool {
+fn with_scratch<R>(len: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
+    if len <= STACK_BUF_BYTES {
+        let mut buf = [0u8; STACK_BUF_BYTES];
+        return f(&mut buf[..len]);
+    }
+    if len <= MAX_BODY_SCAN_BYTES {
+        return TLS_SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            if scratch.len() < len {
+                scratch.resize(len, 0);
+            }
+            f(&mut scratch[..len])
+        });
+    }
+    let mut heap_buf = vec![0u8; len];
+    f(&mut heap_buf)
+}
+
+#[inline]
+fn scan_decoded(ac: &AhoCorasick, input: &[u8], ctx: ScanContext, buf: &mut [u8]) -> bool {
     let (decoded_len, has_compaction) = decode_percent_passes(input, ctx, buf);
     if ac.find(&buf[..decoded_len]).is_some() {
         return true;
     }
-    if has_compaction {
-        let compact_len = compact_evasions(buf, decoded_len, ctx);
+    if has_compaction
+        && let Some(first_mut) = find_first_compaction_offset(&buf[..decoded_len], ctx)
+    {
+        let compact_len = compact_evasions_at(buf, decoded_len, first_mut, ctx);
         return ac.find(&buf[..compact_len]).is_some();
     }
     false
 }
 
-#[inline(always)]
-fn needs_normalization(bytes: &[u8], ctx: ScanContext) -> bool {
+#[inline]
+fn scan_compact_only(ac: &AhoCorasick, input: &[u8], ctx: ScanContext) -> bool {
+    let Some(first_mut) = find_first_compaction_offset(input, ctx) else {
+        return false;
+    };
+    with_scratch(input.len(), |buf| {
+        buf.copy_from_slice(input);
+        let compact_len = compact_evasions_at(buf, input.len(), first_mut, ctx);
+        ac.find(&buf[..compact_len]).is_some()
+    })
+}
+
+#[inline]
+fn classify_bytes(bytes: &[u8], ctx: ScanContext) -> u8 {
     let convert_plus = ctx.convert_plus();
     let norm_backslash = ctx.normalize_backslash();
-    let mut prev_space = false;
-    let mut i = 0;
+    let mut flags = 0u8;
+    let mut i = 0usize;
+
+    #[cfg(target_arch = "x86_64")]
+    let (mut prev_space, mut prev_dash, mut prev_slash) = {
+        use core::arch::x86_64::*;
+
+        // SAFETY: SSE2 is baseline on x86_64 and each iteration validates `i + 16 <= bytes.len()`.
+        unsafe {
+            let v_pct = _mm_set1_epi8(b'%' as i8);
+            let v_zero = _mm_set1_epi8(0);
+            let v_plus = _mm_set1_epi8(b'+' as i8);
+            let v_hash = _mm_set1_epi8(b'#' as i8);
+            let v_bslash = _mm_set1_epi8(b'\\' as i8);
+            let v_space = _mm_set1_epi8(b' ' as i8);
+            let v_dash = _mm_set1_epi8(b'-' as i8);
+            let v_slash = _mm_set1_epi8(b'/' as i8);
+            let v_star = _mm_set1_epi8(b'*' as i8);
+            let v_8 = _mm_set1_epi8(8);
+            let v_14 = _mm_set1_epi8(14);
+
+            let mut p_sp = 0u32;
+            let mut p_da = 0u32;
+            let mut p_sl = 0u32;
+
+            while i + 16 <= bytes.len() {
+                let v = _mm_loadu_si128(bytes.as_ptr().add(i).cast::<__m128i>());
+                let mut dec = _mm_or_si128(_mm_cmpeq_epi8(v, v_pct), _mm_cmpeq_epi8(v, v_zero));
+                if convert_plus {
+                    dec = _mm_or_si128(dec, _mm_cmpeq_epi8(v, v_plus));
+                }
+                if _mm_movemask_epi8(dec) != 0 {
+                    return FLAG_DECODE;
+                }
+
+                if flags == 0 {
+                    let ctrl_ws = _mm_and_si128(_mm_cmpgt_epi8(v, v_8), _mm_cmpgt_epi8(v_14, v));
+                    let mut cmp = _mm_or_si128(ctrl_ws, _mm_cmpeq_epi8(v, v_hash));
+                    if norm_backslash {
+                        cmp = _mm_or_si128(cmp, _mm_cmpeq_epi8(v, v_bslash));
+                    }
+                    if _mm_movemask_epi8(cmp) != 0 {
+                        flags = FLAG_COMPACT;
+                    } else {
+                        let sp = _mm_movemask_epi8(_mm_cmpeq_epi8(v, v_space)) as u32;
+                        let da = _mm_movemask_epi8(_mm_cmpeq_epi8(v, v_dash)) as u32;
+                        let sl = _mm_movemask_epi8(_mm_cmpeq_epi8(v, v_slash)) as u32;
+                        let st = _mm_movemask_epi8(_mm_cmpeq_epi8(v, v_star)) as u32;
+                        if (sp & ((sp << 1) | p_sp)) != 0
+                            || (da & ((da << 1) | p_da)) != 0
+                            || (st & ((sl << 1) | p_sl)) != 0
+                        {
+                            flags = FLAG_COMPACT;
+                        }
+                        p_sp = (sp >> 15) & 1;
+                        p_da = (da >> 15) & 1;
+                        p_sl = (sl >> 15) & 1;
+                    }
+                }
+                i += 16;
+            }
+            (p_sp != 0, p_da != 0, p_sl != 0)
+        }
+    };
+
+    #[cfg(not(target_arch = "x86_64"))]
+    let (mut prev_space, mut prev_dash, mut prev_slash) = (false, false, false);
 
     while i < bytes.len() {
         let b = bytes[i];
-        if b == b'%'
-            || b == 0
-            || matches!(b, b'\t' | b'\r' | b'\n' | 0x0b | 0x0c | b'#')
-            || (convert_plus && b == b'+')
-            || (norm_backslash && b == b'\\')
-        {
-            return true;
+        if b == b'%' || b == 0 || (convert_plus && b == b'+') {
+            return FLAG_DECODE;
         }
-        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
-            return true;
-        }
-        if b == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
-            return true;
-        }
-        if b == b' ' {
-            if prev_space {
-                return true;
+        if flags == 0 {
+            if matches!(b, b'\t' | b'\r' | b'\n' | 0x0b | 0x0c | b'#')
+                || (norm_backslash && b == b'\\')
+                || (b == b' ' && prev_space)
+                || (b == b'-' && prev_dash)
+                || (b == b'*' && prev_slash)
+            {
+                flags = FLAG_COMPACT;
             }
-            prev_space = true;
-        } else {
-            prev_space = false;
+            prev_space = b == b' ';
+            prev_dash = b == b'-';
+            prev_slash = b == b'/';
         }
         i += 1;
     }
-    false
+
+    flags
 }
 
 #[inline(always)]
@@ -310,12 +399,57 @@ fn find_line_comment_end(
     Err(len)
 }
 
-fn compact_evasions(buf: &mut [u8], len: usize, ctx: ScanContext) -> usize {
+fn find_first_compaction_offset(src: &[u8], ctx: ScanContext) -> Option<usize> {
+    let len = src.len();
     let stop_at_amp = ctx.is_query_like();
     let norm_backslash = ctx.normalize_backslash();
-    let mut r = 0;
-    let mut w = 0;
+    let mut r = 0usize;
     let mut last_was_space = false;
+    let mut no_close_comment_until = 0usize;
+    let mut no_newline_until = 0usize;
+
+    while r < len {
+        let b = src[r];
+        if b == b'/' && r + 1 < len && src[r + 1] == b'*' {
+            if r + 2 < len && src[r + 2] == b'!' {
+                return Some(r);
+            }
+            if r >= no_close_comment_until {
+                match find_block_comment_end(src, r + 2, len, stop_at_amp) {
+                    Ok(_) => return Some(r),
+                    Err(limit) => no_close_comment_until = limit,
+                }
+            }
+        } else if b == b'-' && r + 1 < len && src[r + 1] == b'-' && r >= no_newline_until {
+            match find_line_comment_end(src, r + 2, len, stop_at_amp) {
+                Ok(_) => return Some(r),
+                Err(limit) => no_newline_until = limit,
+            }
+        } else if b == b'#' && r >= no_newline_until {
+            match find_line_comment_end(src, r + 1, len, stop_at_amp) {
+                Ok(_) => return Some(r),
+                Err(limit) => no_newline_until = limit,
+            }
+        } else if (norm_backslash && b == b'\\')
+            || matches!(b, b'\t' | b'\r' | b'\n' | 0x0b | 0x0c)
+            || (b == b' ' && last_was_space)
+        {
+            return Some(r);
+        }
+
+        last_was_space = b == b' ';
+        r += 1;
+    }
+
+    None
+}
+
+fn compact_evasions_at(buf: &mut [u8], len: usize, start: usize, ctx: ScanContext) -> usize {
+    let stop_at_amp = ctx.is_query_like();
+    let norm_backslash = ctx.normalize_backslash();
+    let mut r = start;
+    let mut w = start;
+    let mut last_was_space = start > 0 && buf[start - 1] == b' ';
     let mut in_mysql_versioned = false;
     let mut no_close_comment_until = 0usize;
     let mut no_newline_until = 0usize;
