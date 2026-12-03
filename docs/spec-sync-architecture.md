@@ -4,7 +4,7 @@
 
 The control plane compiles database authority into spec releases through [SpecScheduler](../control-plane/internal/provider/spec_scheduler.go). Extension instances are resolved against the versioned [manifest catalog](../control-plane/internal/extensionmanifest/catalog.go).
 
-The agent performs periodic gRPC `SyncSpec` calls and reports results through `ReportSpec`. This is not a server-pushed, bidirectional spec stream. Its interval comes from agent configuration. Compose explicitly sets the gRPC endpoint to `controller:9099`; the standalone default is port `9090`.
+The control worker performs periodic HTTP(S)/JSON `GET /api/v1/sync/spec` calls with `If-None-Match` (`ETag`) and `Accept-Encoding: br` (served from the controller's cached level-9 Brotli snapshot), and reports activation results via `POST /api/v1/sync/spec/report`. This is not a server-pushed, bidirectional spec stream; its interval comes from worker configuration (`SYNC_INTERVAL`). Both Compose and standalone deployments serve sync over the controller HTTP address (`:8080`).
 
 ## Wire document
 

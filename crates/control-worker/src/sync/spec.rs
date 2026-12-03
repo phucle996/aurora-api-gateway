@@ -1,10 +1,22 @@
+//! Declarative Spec Synchronization & Atomic NGINX/SHM Activation Pipeline:
+//!   WorkerMode::Local        --> watch local JSON file --> apply_spec_content()
+//!   WorkerMode::ControlPlane --> HttpSyncClient::sync_spec(current_hash)
+//!                                  |-- InSync  --> no-op
+//!                                  '-- Updated --> apply_spec_content() --> report_spec()
+//!
+//!   apply_spec_content(body, expected_hash):
+//!     1. SHA-256 + JSON parse + compile_validated_bundle_bytes()
+//!     2. DiskConfigBackup::capture() --> materialize_nginx_configs() --> nginx -t
+//!     3. publish_compiled_payload(SHM) --> nginx -s reload (rollback disk + SHM on error)
+//!     4. Persist node-spec.json (control-plane warm restart cache)
+
 use crate::config::{Config, WorkerMode};
 use crate::gateway_process::GatewayProcessManager;
-use crate::grpc::GrpcClient;
 use crate::spec::materialize::{
     compile_validated_bundle_bytes, materialize_nginx_configs, publish_compiled_payload,
 };
 use crate::spec::schema::{Spec, compute_sha256};
+use crate::sync::http_client::{HttpSyncClient, SpecPollResponse};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -102,7 +114,7 @@ impl DiskConfigBackup {
 pub struct SpecSyncRunner {
     cfg: Config,
     gateway: Arc<GatewayProcessManager>,
-    grpc: Option<GrpcClient>,
+    http_client: Option<HttpSyncClient>,
     spec_path: PathBuf,
     shm_path: PathBuf,
     current_hash: Arc<Mutex<String>>,
@@ -113,13 +125,13 @@ impl SpecSyncRunner {
     pub fn new(
         cfg: Config,
         gateway: Arc<GatewayProcessManager>,
-        grpc: Option<GrpcClient>,
+        http_client: Option<HttpSyncClient>,
     ) -> Self {
         let spec_path = cfg.effective_spec_file();
         Self {
             cfg,
             gateway,
-            grpc,
+            http_client,
             spec_path,
             shm_path: PathBuf::from(aurora_engine::BUNDLE_SHM_PATH),
             current_hash: Arc::new(Mutex::new(String::new())),
@@ -131,14 +143,14 @@ impl SpecSyncRunner {
     pub(crate) fn new_with_shm_path(
         cfg: Config,
         gateway: Arc<GatewayProcessManager>,
-        grpc: Option<GrpcClient>,
+        http_client: Option<HttpSyncClient>,
         shm_path: PathBuf,
     ) -> Self {
         let spec_path = cfg.effective_spec_file();
         Self {
             cfg,
             gateway,
-            grpc,
+            http_client,
             spec_path,
             shm_path,
             current_hash: Arc::new(Mutex::new(String::new())),
@@ -252,32 +264,39 @@ impl SpecSyncRunner {
     }
 
     pub async fn sync_once_control_plane(&self) {
-        let Some(ref grpc) = self.grpc else {
+        let Some(ref http_client) = self.http_client else {
             return;
         };
         let local_hash = self.current_hash.lock().await.clone();
-        let handler = grpc.spec_handler();
-        match handler.sync_spec(&local_hash).await {
-            Ok(res) => {
-                if res.in_sync {
-                    debug!(hash = %local_hash, "NodeSpec is in sync via gRPC");
-                    return;
-                }
-                match self.apply_spec_content(&res.spec_json, &res.hash).await {
-                    Ok(generation) => {
-                        info!(generation = generation, hash = %res.hash, "Applied v5 JSON bundle from Control Plane");
-                        let _ = handler
-                            .report_spec(generation as i64, &res.hash, "applied", "ok")
-                            .await;
-                    }
-                    Err(err) => {
-                        error!(error = %err, "Failed to apply NodeSpec from gRPC");
-                        let _ = handler.report_spec(0, &res.hash, "failed", &err).await;
-                    }
-                }
+        match http_client.sync_spec(&local_hash).await {
+            Ok(SpecPollResponse::InSync) => {
+                debug!(hash = %local_hash, "NodeSpec is in sync via HTTP");
             }
+            Ok(SpecPollResponse::Updated {
+                release_id,
+                hash,
+                spec_json,
+            }) => match self.apply_spec_content(&spec_json, &hash).await {
+                Ok(generation) => {
+                    info!(
+                        generation = generation,
+                        release_id = release_id,
+                        hash = %hash,
+                        "Applied v5 JSON bundle from Control Plane"
+                    );
+                    let _ = http_client
+                        .report_spec(release_id, &hash, "applied", "ok")
+                        .await;
+                }
+                Err(err) => {
+                    error!(error = %err, "Failed to apply NodeSpec from HTTP sync");
+                    let _ = http_client
+                        .report_spec(release_id, &hash, "failed", &err)
+                        .await;
+                }
+            },
             Err(e) => {
-                debug!(error = %e, "gRPC sync_spec failed (offline / retrying)");
+                debug!(error = %e, "HTTP sync_spec failed (offline / retrying)");
             }
         }
     }
@@ -427,7 +446,7 @@ mod tests {
                     {"id":"hm","kind":"header_mutation","config":{"set_headers":{"x-local":"1"}}}
                 ],
                 "routes": [
-                    {"host":"*","path_prefix":"/api","ingress":["hm"],"egress":[]}
+                    {"name":"api-route","host":"*","path_prefix":"/api","ingress":["hm"],"egress":[]}
                 ]
             }"#,
         )

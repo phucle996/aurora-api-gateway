@@ -48,7 +48,7 @@
 
 - 🛡️ **Microsecond Security Enforcement**: Zero-copy Rust FFI integration brings Aho-Corasick multi-pattern attack detection and anomaly scoring directly into the NGINX access phase.
 - ⚡ **High-Throughput Data Plane**: Leverages event-driven NGINX workers with full HTTP/1.1, HTTP/2, and HTTP/3 (QUIC) termination, SNI routing, and zero-downtime graceful reloads.
-- 🔄 **Resilient Spec Synchronization**: Node agents poll the control plane over gRPC, verify SHA-256 checksums, validate syntax pre-flight, and atomically apply changes with offline cache fallback.
+- 🔄 **Resilient Spec Synchronization**: Control workers poll the control plane over HTTP(S)/JSON with `ETag`/`If-None-Match` conditional checks and Brotli compression, verify SHA-256 checksums, validate syntax pre-flight, and atomically apply changes with offline cache fallback.
 - 🧩 **Declarative Extension System**: 20+ built-in, versioned extension manifests for rate limiting, JWT verification, traffic splitting, canary rollouts, and request shaping.
 - 📊 **Multi-Channel Observability**: High-efficiency shared memory metrics for Prometheus, native OTLP telemetry exporter, and streaming structured access logs (`std-log`).
 - 📦 **Single-Binary Control Plane**: Self-contained Go controller embedding SQLite storage and the React management console—zero external database dependencies required.
@@ -67,13 +67,13 @@ Aurora follows a decoupled two-plane architecture: the **Control Plane** (centra
 │                                                                                                   │
 │   ┌───────────────────────────┐         ┌─────────────────────────┐      ┌────────────────────┐   │
 │   │  Management Console (UI)  │────────▶│  Aurora Controller (Go) │◀────▶│   SQLite Storage   │   │
-│   │    (React 19 / Vite)      │  REST   │   (REST & gRPC Server)  │      │ (Authority & State)│   │
+│   │    (React 19 / Vite)      │  REST   │   (HTTP/JSON & Brotli)  │      │ (Authority & State)│   │
 │   └───────────────────────────┘   API   └────────────┬────────────┘      └────────────────────┘   │
 └──────────────────────────────────────────────────────┼────────────────────────────────────────────┘
                                                        │
-                                        gRPC SyncSpec  │  gRPC ReportSpec
-                                        (Spec releases)│  (Node status & sync hash)
-                                                       │  [Port :9099]
+                                        GET /sync/spec │  POST /sync/spec/report
+                                        (ETag + Brotli)│  (Release status)
+                                                       │  [Port :8080]
                                                        ▼
 ┌───────────────────────────────────────────────────────────────────────────────────────────────────┐
 │                                   GATEWAY NODE (DATA PLANE)                                       │
@@ -141,8 +141,8 @@ Aurora follows a decoupled two-plane architecture: the **Control Plane** (centra
 | **Security Engine** | [`crates/engine`](crates/engine) | Rust | Policy compilation, Aho-Corasick string matching, rule evaluation, and anomaly scoring. |
 | **FFI Bridge** | [`crates/ffi`](crates/ffi) | Rust / C ABI | Low-overhead C-compatible interfaces connecting the Rust engine to foreign runtimes. |
 | **NGINX Adapter** | [`adapters/nginx`](adapters/nginx) | C / NGINX Module | Integrates security checks into NGINX request phases, writes SHM counters, and pipes access logs. |
-| **Node Agent** | [`crates/agent`](crates/agent) | Rust (Tokio) | Spec reconciliation over gRPC, config materialization, NGINX process management, and telemetry workers. |
-| **Control Plane** | [`control-plane`](control-plane) | Go 1.27 / SQLite | REST & gRPC APIs, spec scheduling, manifest validation, audit history, and release authority. |
+| **Control Worker** | [`crates/control-worker`](crates/control-worker) | Rust (Tokio) | Spec reconciliation over HTTP(S)/JSON (`ETag` + Brotli), config materialization, and NGINX process management. |
+| **Control Plane** | [`control-plane`](control-plane) | Go 1.27 / SQLite | HTTP/JSON REST & spec sync APIs, spec scheduling, manifest validation, audit history, and release authority. |
 | **Management Console** | [`ui`](ui) | React 19 / TypeScript / Vite | Single-page management dashboard for routes, policies, certificates, and extension configuration. |
 
 ---
@@ -272,9 +272,8 @@ aurora-api-gateway/
 ├── adapters/
 │   └── nginx/              # NGINX dynamic C module and lifecycle pipeline
 ├── control-plane/
-│   ├── cmd/controller/     # Control plane entrypoint (HTTP + gRPC server)
-│   ├── internal/           # Spec scheduling, extensions, SQLite repository
-│   └── proto/              # Protobuf definitions for node-control communication
+│   ├── cmd/                # Control plane entrypoint (HTTP server)
+│   └── internal/           # Spec scheduling, extensions, SQLite repository, HTTP transport
 ├── crates/
 │   ├── engine/             # Rust security & rule engine (Aho-Corasick, policies, scoring)
 │   ├── ffi/                # C ABI bindings and memory-safe bridge

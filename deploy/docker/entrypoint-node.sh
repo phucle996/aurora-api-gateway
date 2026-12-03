@@ -95,8 +95,17 @@ if [ "${WORKER_MODE}" = "local" ]; then
     /usr/local/bin/aurora-control-worker "${EXEC_ARGS[@]}" --once
 else
     EXEC_ARGS+=(--controller-url "${CONTROLLER_URL}" --auth-token "${AUTH_TOKEN}")
-    if [ -n "${GRPC_URL:-}" ]; then
-        EXEC_ARGS+=(--grpc-url "${GRPC_URL}")
+    if [ -n "${TLS_CA_CERT:-}" ]; then
+        EXEC_ARGS+=(--ca-cert "${TLS_CA_CERT}")
+    fi
+    if [ -n "${TLS_CLIENT_CERT:-}" ]; then
+        EXEC_ARGS+=(--client-cert "${TLS_CLIENT_CERT}")
+    fi
+    if [ -n "${TLS_CLIENT_KEY:-}" ]; then
+        EXEC_ARGS+=(--client-key "${TLS_CLIENT_KEY}")
+    fi
+    if [ -n "${TLS_DOMAIN:-}" ]; then
+        EXEC_ARGS+=(--tls-domain "${TLS_DOMAIN}")
     fi
 fi
 

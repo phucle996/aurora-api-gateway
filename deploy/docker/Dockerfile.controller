@@ -32,11 +32,9 @@ COPY deploy/docker/entrypoint-controller.sh /entrypoint.sh
 RUN chmod +x /entrypoint.sh /app/aurora-controller && mkdir -p /data
 
 ENV AURORA_HTTP_ADDR="0.0.0.0:8080"
-ENV AURORA_GRPC_ADDR="0.0.0.0:9099"
 ENV AURORA_SQLITE_PATH="/data/aurora.db"
 ENV AURORA_ADMIN_TOKEN_FILE="/data/admin.token"
 
 EXPOSE 8080
-EXPOSE 9099
 
 ENTRYPOINT ["/entrypoint.sh"]

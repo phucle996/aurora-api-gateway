@@ -1,25 +1,22 @@
+//! Control Worker CLI/env configuration and validation:
+//!   clap/env --> Config::load()
+//!                  |-- WorkerMode::Local        --> spec_file / policy_dir/node-spec.json
+//!                  '-- WorkerMode::ControlPlane --> controller_url + auth_token
+//!                                                     '-- optional TLS/mTLS (ca_cert, client_cert+key, tls_domain)
+
 use clap::{Parser, ValueEnum};
 use std::path::PathBuf;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
 #[value(rename_all = "lowercase")]
 pub enum WorkerMode {
-    /// Sync bundle JSON from Go Control Plane via gRPC.
+    /// Sync bundle JSON from Go Control Plane via HTTP(S)/JSON.
     #[default]
     #[value(name = "control-plane")]
     ControlPlane,
     /// Run standalone without Control Plane by watching a local JSON spec file.
     #[value(name = "local")]
     Local,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
-#[value(rename_all = "lowercase")]
-pub enum GrpcTlsMode {
-    #[default]
-    Plaintext,
-    Tls,
-    Mtls,
 }
 
 #[derive(Parser, Debug, Clone)]
@@ -67,23 +64,17 @@ pub struct Config {
     #[arg(long, env = "SYNC_INTERVAL", default_value_t = 3)]
     pub sync_interval_secs: u64,
 
-    #[arg(long, env = "GRPC_URL")]
-    pub grpc_url: Option<String>,
+    #[arg(long, env = "TLS_CA_CERT")]
+    pub ca_cert: Option<PathBuf>,
 
-    #[arg(long, env = "GRPC_TLS_MODE", default_value = "plaintext")]
-    pub grpc_tls_mode: GrpcTlsMode,
+    #[arg(long, env = "TLS_CLIENT_CERT")]
+    pub client_cert: Option<PathBuf>,
 
-    #[arg(long, env = "GRPC_CA_CERT")]
-    pub grpc_ca_cert: Option<PathBuf>,
+    #[arg(long, env = "TLS_CLIENT_KEY")]
+    pub client_key: Option<PathBuf>,
 
-    #[arg(long, env = "GRPC_CLIENT_CERT")]
-    pub grpc_client_cert: Option<PathBuf>,
-
-    #[arg(long, env = "GRPC_CLIENT_KEY")]
-    pub grpc_client_key: Option<PathBuf>,
-
-    #[arg(long, env = "GRPC_TLS_DOMAIN")]
-    pub grpc_tls_domain: Option<String>,
+    #[arg(long, env = "TLS_DOMAIN")]
+    pub tls_domain: Option<String>,
 }
 
 impl Default for Config {
@@ -101,12 +92,10 @@ impl Default for Config {
             policy_dir: PathBuf::from("/var/lib/aurora-policy"),
             routing_dir: PathBuf::from("/var/lib/aurora-routing"),
             sync_interval_secs: 3,
-            grpc_url: None,
-            grpc_tls_mode: GrpcTlsMode::Plaintext,
-            grpc_ca_cert: None,
-            grpc_client_cert: None,
-            grpc_client_key: None,
-            grpc_tls_domain: None,
+            ca_cert: None,
+            client_cert: None,
+            client_key: None,
+            tls_domain: None,
         }
     }
 }
@@ -162,26 +151,6 @@ impl Config {
         &self.hostname
     }
 
-    pub fn grpc_endpoint(&self) -> String {
-        let mut ep = if let Some(ref url) = self.grpc_url
-            && !url.trim().is_empty()
-        {
-            url.trim().to_string()
-        } else {
-            replace_controller_port(self.controller_url.trim().trim_end_matches('/'), 9090)
-        };
-
-        if self.grpc_tls_mode != GrpcTlsMode::Plaintext {
-            if let Some(rest) = ep.strip_prefix("http://") {
-                ep = format!("https://{rest}");
-            } else if !ep.starts_with("https://") {
-                ep = format!("https://{ep}");
-            }
-        }
-
-        ep
-    }
-
     pub fn validate(&self) {
         if self.hostname.trim().is_empty() {
             panic!("FATAL: HOSTNAME is missing or empty.");
@@ -194,67 +163,40 @@ impl Config {
         }
 
         if self.mode == WorkerMode::ControlPlane {
-            if self.controller_url.trim().is_empty() && self.grpc_url.as_deref().unwrap_or("").trim().is_empty() {
-                panic!(
-                    "FATAL: CONTROLLER_URL or GRPC_URL is required in control-plane mode."
-                );
+            if self.controller_url.trim().is_empty() {
+                panic!("FATAL: CONTROLLER_URL is required in control-plane mode.");
             }
             if self.auth_token.trim().is_empty() {
                 panic!("FATAL: AUTH_TOKEN is required in control-plane mode.");
             }
         }
 
-        match self.grpc_tls_mode {
-            GrpcTlsMode::Plaintext => {}
-            GrpcTlsMode::Tls => {
-                if let Some(ref ca) = self.grpc_ca_cert {
-                    assert!(
-                        ca.exists(),
-                        "FATAL: GRPC_CA_CERT file does not exist: {}",
-                        ca.display()
-                    );
-                }
-            }
-            GrpcTlsMode::Mtls => {
-                let cert = self.grpc_client_cert.as_ref().unwrap_or_else(|| {
-                    panic!("FATAL: GRPC_CLIENT_CERT is required when GRPC_TLS_MODE is mtls");
-                });
-                assert!(cert.exists(), "FATAL: GRPC_CLIENT_CERT does not exist");
-                let key = self.grpc_client_key.as_ref().unwrap_or_else(|| {
-                    panic!("FATAL: GRPC_CLIENT_KEY is required when GRPC_TLS_MODE is mtls");
-                });
-                assert!(key.exists(), "FATAL: GRPC_CLIENT_KEY does not exist");
-            }
+        if let Some(ref ca) = self.ca_cert {
+            assert!(
+                ca.exists(),
+                "FATAL: TLS_CA_CERT file does not exist: {}",
+                ca.display()
+            );
         }
-    }
-}
 
-fn replace_controller_port(base: &str, port: u16) -> String {
-    let (scheme, authority) = match base.split_once("://") {
-        Some((s, rest)) => (Some(s), rest),
-        None => (None, base),
-    };
-    let host_without_port = if authority.starts_with('[') {
-        if let Some(close) = authority.find(']') {
-            &authority[..=close]
-        } else {
-            authority
+        match (&self.client_cert, &self.client_key) {
+            (Some(cert), Some(key)) => {
+                assert!(
+                    cert.exists(),
+                    "FATAL: TLS_CLIENT_CERT file does not exist: {}",
+                    cert.display()
+                );
+                assert!(
+                    key.exists(),
+                    "FATAL: TLS_CLIENT_KEY file does not exist: {}",
+                    key.display()
+                );
+            }
+            (Some(_), None) | (None, Some(_)) => {
+                panic!("FATAL: TLS_CLIENT_CERT and TLS_CLIENT_KEY must both be provided.");
+            }
+            (None, None) => {}
         }
-    } else if authority.parse::<std::net::Ipv6Addr>().is_ok() {
-        return match scheme {
-            Some(s) => format!("{s}://[{authority}]:{port}"),
-            None => format!("[{authority}]:{port}"),
-        };
-    } else if let Some(colon) = authority.rfind(':')
-        && authority[colon + 1..].chars().all(|c| c.is_ascii_digit())
-    {
-        &authority[..colon]
-    } else {
-        authority
-    };
-    match scheme {
-        Some(s) => format!("{s}://{host_without_port}:{port}"),
-        None => format!("{host_without_port}:{port}"),
     }
 }
 
@@ -286,12 +228,24 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "CONTROLLER_URL or GRPC_URL is required")]
+    #[should_panic(expected = "CONTROLLER_URL is required")]
     fn test_control_plane_mode_requires_controller_endpoint() {
         let cfg = Config {
             mode: WorkerMode::ControlPlane,
             hostname: "gateway-01".to_string(),
             auth_token: "token".to_string(),
+            ..Default::default()
+        };
+        cfg.validate();
+    }
+
+    #[test]
+    #[should_panic(expected = "TLS_CLIENT_CERT and TLS_CLIENT_KEY must both be provided")]
+    fn test_unpaired_client_cert_panics() {
+        let cfg = Config {
+            mode: WorkerMode::Local,
+            hostname: "gateway-01".to_string(),
+            client_cert: Some(PathBuf::from("/tmp/nonexistent-cert.pem")),
             ..Default::default()
         };
         cfg.validate();

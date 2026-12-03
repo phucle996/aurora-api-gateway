@@ -3,7 +3,6 @@
 pub mod app;
 pub mod config;
 pub mod gateway_process;
-pub mod grpc;
 pub mod spec;
 pub mod sync;
 

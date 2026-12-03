@@ -12,11 +12,9 @@ RUN go install github.com/air-verse/air@latest
 WORKDIR /app
 
 ENV AURORA_HTTP_ADDR="0.0.0.0:8080"
-ENV AURORA_GRPC_ADDR="0.0.0.0:9099"
 ENV AURORA_SQLITE_PATH="/data/aurora.db"
 ENV AURORA_ADMIN_TOKEN_FILE="/data/admin.token"
 
 EXPOSE 8080
-EXPOSE 9099
 
 ENTRYPOINT ["deploy/docker/entrypoint-controller-dev.sh"]

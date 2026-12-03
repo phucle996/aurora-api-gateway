@@ -33,9 +33,11 @@ sha2 = "0.11"
 hex = "0.4"
 ipnet = "2"
 anyhow = "1.0"
-tonic = { version = "0.14", features = ["tls-ring", "tls-webpki-roots"] }
-tonic-prost = "0.14"
-prost = "0.14"
+brotli = "9.1"
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "logging", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "logging", "tls12"] }
+rustls-pemfile = "2.2"
+webpki-roots = "1.0"
 tokio-util = "0.7"
 libc = "0.2"
 uuid = { version = "1", features = ["v4"] }
@@ -43,6 +45,3 @@ aurora-engine = { path = "../engine" }
 aurora-etp = { path = "../etp" }
 aurora-plugin = { path = "../plugin" }
 x509-parser = "0.18"
-
-[build-dependencies]
-tonic-prost-build = "0.14"

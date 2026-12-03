@@ -1,7 +1,15 @@
+//! Control Worker application lifecycle:
+//!   App::new(cfg)
+//!     |-- create policy_dir & routing_dir + initial active-upstreams.conf
+//!     |-- WorkerMode::Local        --> http_client = None
+//!     '-- WorkerMode::ControlPlane --> HttpSyncClient::new(&cfg) (HTTP/HTTPS + TLS/mTLS)
+//!   App::run(shutdown)
+//!     '-- SpecSyncRunner::run(shutdown) --> [--once | background poll loop]
+
 use crate::config::{Config, WorkerMode};
 use crate::gateway_process::GatewayProcessManager;
-use crate::grpc::GrpcClient;
 use crate::sync;
+use crate::sync::http_client::HttpSyncClient;
 use anyhow::Result;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
@@ -10,7 +18,7 @@ use tracing::info;
 pub struct App {
     pub cfg: Arc<Config>,
     pub gateway: Arc<GatewayProcessManager>,
-    pub grpc_client: Option<GrpcClient>,
+    pub http_client: Option<HttpSyncClient>,
 }
 
 impl App {
@@ -36,19 +44,18 @@ impl App {
 
         let gateway = GatewayProcessManager::new(cfg.gateway_bin.clone(), cfg.gateway_conf.clone());
 
-        let grpc_client = match cfg.mode {
+        let http_client = match cfg.mode {
             WorkerMode::Local => None,
             WorkerMode::ControlPlane => {
-                let ep = cfg.grpc_endpoint();
-                info!(grpc_endpoint = %ep, "Connecting to Control Plane via gRPC");
-                Some(GrpcClient::new(&cfg)?)
+                info!(controller_url = %cfg.controller_url, "Configuring Control Plane HTTP(S) sync client");
+                Some(HttpSyncClient::new(&cfg)?)
             }
         };
 
         Ok(Self {
             cfg,
             gateway,
-            grpc_client,
+            http_client,
         })
     }
 
@@ -56,7 +63,7 @@ impl App {
         let runner = Arc::new(sync::spec::SpecSyncRunner::new(
             (*self.cfg).clone(),
             self.gateway.clone(),
-            self.grpc_client.clone(),
+            self.http_client.clone(),
         ));
 
         if self.cfg.once {

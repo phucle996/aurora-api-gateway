@@ -339,7 +339,6 @@ if [ ! -f /etc/aurora/controller.env ]; then
   cat > /etc/aurora/controller.env << ENV_EOF
 # Aurora API Gateway Controller Environment
 AURORA_HTTP_ADDR=0.0.0.0:8080
-AURORA_GRPC_ADDR=0.0.0.0:9099
 AURORA_SQLITE_PATH=/var/lib/aurora/data/aurora.db
 AURORA_ADMIN_TOKEN_FILE=/etc/aurora/admin.token
 AURORA_JWT_SECRET=${JWT_SECRET}
@@ -363,7 +362,6 @@ if [ ! -f /etc/aurora/control-worker.env ]; then
 WORKER_MODE=control-plane
 # LOCAL_SPEC_FILE=/etc/aurora/dataplane.json
 CONTROLLER_URL=http://127.0.0.1:8080
-GRPC_URL=http://127.0.0.1:9099
 AUTH_TOKEN=
 GATEWAY_BIN=/usr/local/bin/aurora-gateway
 GATEWAY_CONF=/etc/nginx/nginx.conf
@@ -457,7 +455,6 @@ RuntimeDirectory=aurora
 RuntimeDirectoryMode=0750
 
 Environment="AURORA_HTTP_ADDR=0.0.0.0:8080"
-Environment="AURORA_GRPC_ADDR=0.0.0.0:9099"
 Environment="AURORA_SQLITE_PATH=/var/lib/aurora/data/aurora.db"
 Environment="AURORA_ADMIN_TOKEN_FILE=/etc/aurora/admin.token"
 EnvironmentFile=-/etc/aurora/controller.env
@@ -529,7 +526,6 @@ Type=simple
 User=root
 Environment="WORKER_MODE=control-plane"
 Environment="CONTROLLER_URL=http://127.0.0.1:8080"
-Environment="GRPC_URL=http://127.0.0.1:9099"
 Environment="GATEWAY_BIN=/usr/local/bin/aurora-gateway"
 Environment="GATEWAY_CONF=/etc/nginx/nginx.conf"
 Environment="POLICY_DIR=/var/lib/aurora-policy"

@@ -4,7 +4,7 @@ Aurora API Gateway features a manifest-driven extension system. Extensions are d
 
 ## Overview
 
-Extensions are compiled by the control plane into the node spec wire format and delivered to gateway nodes via gRPC. Depending on their type, extensions are either:
+Extensions are compiled by the control plane into the declarative node spec JSON and delivered to gateway nodes over HTTP(S)/JSON (`ETag` + Brotli). Depending on their type, extensions are either:
 - **Rendered into NGINX directives** by the agent's template engine.
 - **Executed by Rust FFI phase handlers** inside NGINX workers.
 - **Run as background workers** inside the Aurora Node Agent (e.g., telemetry exporters).
