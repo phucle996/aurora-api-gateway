@@ -80,13 +80,18 @@ impl WafEngine {
             return scan_normalized(ac, input, ctx, &mut buf[..input.len()]);
         }
 
-        TLS_SCRATCH.with(|cell| {
-            let mut scratch = cell.borrow_mut();
-            if scratch.len() < input.len() {
-                scratch.resize(input.len(), 0);
-            }
-            scan_normalized(ac, input, ctx, &mut scratch[..input.len()])
-        })
+        if input.len() <= MAX_BODY_SCAN_BYTES {
+            return TLS_SCRATCH.with(|cell| {
+                let mut scratch = cell.borrow_mut();
+                if scratch.len() < input.len() {
+                    scratch.resize(input.len(), 0);
+                }
+                scan_normalized(ac, input, ctx, &mut scratch[..input.len()])
+            });
+        }
+
+        let mut heap_buf = vec![0u8; input.len()];
+        scan_normalized(ac, input, ctx, &mut heap_buf)
     }
 }
 
@@ -261,23 +266,48 @@ fn decode_percent_passes(input: &[u8], ctx: ScanContext, buf: &mut [u8]) -> (usi
 }
 
 #[inline]
-fn find_line_comment_end(buf: &[u8], start: usize, len: usize, stop_at_amp: bool) -> Option<usize> {
+fn find_block_comment_end(
+    buf: &[u8],
+    start: usize,
+    len: usize,
+    stop_at_amp: bool,
+) -> Result<usize, usize> {
+    let mut end = start;
+    while end + 1 < len {
+        if stop_at_amp && buf[end] == b'&' {
+            return Err(end);
+        }
+        if buf[end] == b'*' && buf[end + 1] == b'/' {
+            return Ok(end + 2);
+        }
+        end += 1;
+    }
+    Err(len)
+}
+
+#[inline]
+fn find_line_comment_end(
+    buf: &[u8],
+    start: usize,
+    len: usize,
+    stop_at_amp: bool,
+) -> Result<usize, usize> {
     let mut end = start;
     while end < len {
         let b = buf[end];
         if stop_at_amp && b == b'&' {
-            return None;
+            return Err(end);
         }
         if b == b'\n' || b == b'\r' {
             let mut next = end + 1;
             while next < len && (buf[next] == b'\n' || buf[next] == b'\r') {
                 next += 1;
             }
-            return Some(next);
+            return Ok(next);
         }
         end += 1;
     }
-    None
+    Err(len)
 }
 
 fn compact_evasions(buf: &mut [u8], len: usize, ctx: ScanContext) -> usize {
@@ -287,6 +317,8 @@ fn compact_evasions(buf: &mut [u8], len: usize, ctx: ScanContext) -> usize {
     let mut w = 0;
     let mut last_was_space = false;
     let mut in_mysql_versioned = false;
+    let mut no_close_comment_until = 0usize;
+    let mut no_newline_until = 0usize;
 
     while r < len {
         if in_mysql_versioned && buf[r] == b'*' && r + 1 < len && buf[r + 1] == b'/' {
@@ -315,56 +347,56 @@ fn compact_evasions(buf: &mut [u8], len: usize, ctx: ScanContext) -> usize {
                 continue;
             }
 
-            let mut end = r + 2;
-            let mut found = false;
-            while end + 1 < len {
-                if stop_at_amp && buf[end] == b'&' {
-                    break;
+            if r >= no_close_comment_until {
+                match find_block_comment_end(buf, r + 2, len, stop_at_amp) {
+                    Ok(next) => {
+                        r = next;
+                        if !last_was_space {
+                            buf[w] = b' ';
+                            w += 1;
+                            last_was_space = true;
+                        }
+                        continue;
+                    }
+                    Err(limit) => no_close_comment_until = limit,
                 }
-                if buf[end] == b'*' && buf[end + 1] == b'/' {
-                    found = true;
-                    break;
-                }
-                end += 1;
-            }
-            if found {
-                r = end + 2;
-                if !last_was_space {
-                    buf[w] = b' ';
-                    w += 1;
-                    last_was_space = true;
-                }
-                continue;
             }
         }
 
-        if buf[r] == b'-'
-            && r + 1 < len
-            && buf[r + 1] == b'-'
-            && let Some(next) = find_line_comment_end(buf, r + 2, len, stop_at_amp)
-        {
-            r = next;
-            if !last_was_space {
-                buf[w] = b' ';
-                w += 1;
-                last_was_space = true;
+        if buf[r] == b'-' && r + 1 < len && buf[r + 1] == b'-' && r >= no_newline_until {
+            match find_line_comment_end(buf, r + 2, len, stop_at_amp) {
+                Ok(next) => {
+                    r = next;
+                    if !last_was_space {
+                        buf[w] = b' ';
+                        w += 1;
+                        last_was_space = true;
+                    }
+                    continue;
+                }
+                Err(limit) => no_newline_until = limit,
             }
-            continue;
         }
 
-        if buf[r] == b'#'
-            && let Some(next) = find_line_comment_end(buf, r + 1, len, stop_at_amp)
-        {
-            r = next;
-            if !last_was_space {
-                buf[w] = b' ';
-                w += 1;
-                last_was_space = true;
+        if buf[r] == b'#' && r >= no_newline_until {
+            match find_line_comment_end(buf, r + 1, len, stop_at_amp) {
+                Ok(next) => {
+                    r = next;
+                    if !last_was_space {
+                        buf[w] = b' ';
+                        w += 1;
+                        last_was_space = true;
+                    }
+                    continue;
+                }
+                Err(limit) => no_newline_until = limit,
             }
-            continue;
         }
 
         let mut b = buf[r];
+        if stop_at_amp && b == b'&' {
+            in_mysql_versioned = false;
+        }
         if norm_backslash && b == b'\\' {
             b = b'/';
         }
@@ -421,5 +453,6 @@ mod tests {
 
         assert!(engine.matches(b"user=1+UNION+SELECT+1", ScanContext::FormBody));
         assert!(!engine.matches(b"{\"userId\":\"Alice\",\"ok\":true}", ScanContext::RawBody));
+        assert!(!engine.matches(b"a=/*!50000&b=union*/+select", ScanContext::Query));
     }
 }
