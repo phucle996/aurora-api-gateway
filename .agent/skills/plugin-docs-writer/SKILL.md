@@ -23,6 +23,7 @@ This skill guides authoring cohesive, factual, first-principles documentation fo
 3. **`ARCHITECTURE.md`** — Deep internals: C↔Rust ABI / cacheline / struct layouts, mathematical proofs of bounds & invariants, anti-smuggling / fail-open mechanics, and proven hazard/trap analyses.
 4. **`BENCHMARK.md`** — Performance & ASM verification (use `.agent/skills/aurora-benchmark/SKILL.md`): real C/Rust microbenchmark metrics or pinned-core delta tests, verified `.s` / `.o` ASM audit via `audit_asm.py`, pending multi-node specs marked `*[TBD]*`.
 5. **`TEST.md`** — Verification ledger: exact commands (`cargo test`, `cargo clippy`, `bash scripts/test-nginx-live.sh`, `ffi_smoke`) actually executed and observed passing after the final edit.
+6. **`COMPARE.md` (component or provider-scoped)**: Neutral cross-gateway empirical comparison generated deterministically from isolated Linux-native KVM JSON using transposed metric-row tables, primary-dataplane vs domain-workload separation, Phase 1 baseline `(±%)` deltas, and explicit measurement-variance notes with zero commentary; tailor Phase 2/3 workloads and domain metrics dynamically per component/provider (follow `aurora-benchmark` [COMPARE_BENCHMARK_STANDARD.md](../aurora-benchmark/references/COMPARE_BENCHMARK_STANDARD.md)).
 
 ---
 

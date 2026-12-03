@@ -3,7 +3,8 @@ name: aurora-benchmark
 description: >-
   First-principles benchmark engineering, ASM inspection, and micro-architectural
   evaluation skill for Aurora API Gateway. Use when designing performance specs,
-  writing local C/FFI microbenchmarks or pinned-core NGINX delta tests, auditing
+  writing local C/FFI microbenchmarks, pinned-core NGINX delta tests, or multi-gateway
+  provider comparisons (`COMPARE.md`), auditing
   x86-64/aarch64 emitted assembly (.s / .o), or analyzing Linux perf symbol profiles.
 ---
 
@@ -19,7 +20,8 @@ This skill guides benchmark design, machine-code verification, and performance d
   [2. Choose Right Microscope]
         |-- Subsystem / C Adapter  --> Direct C/Rust microbenchmark (ns, cycles, mallinfo2)
         |-- NGINX Integration      --> Pinned-core single-host delta (vanilla vs gateway off/on)
-        '-- Full Cluster Throughput --> Dual-node isolated 1:1 pinned testbed (wrk / oha / perf)
+        |-- Dual-VM Proxy A/B      --> Dual-node isolated 1:1 pinned testbed (wrk / oha / perf)
+        '-- Provider / Component COMPARE.md --> domain-parameterized 3-phase native-peak + 4-pass kernel/syscall matrix
                  |
                  v
   [3. Audit Compiler Output (ASM)]
@@ -56,6 +58,15 @@ When comparing **Aurora** (`Proxy A`) against other gateways (`Vanilla NGINX`, `
   4. Clear VM1 `tc` qdisc and revert VM2 back to `clean-baseline` when the suite finishes.
 
 See [references/KERNEL_TUNING_GUIDE.md](references/KERNEL_TUNING_GUIDE.md) and [references/PMU_HARDWARE_COUNTERS.md](references/PMU_HARDWARE_COUNTERS.md) for host/guest tuning (`performance` governor, 1:1 `vcpupin` without SMT overlap, IRQ isolation).
+
+### 1.4 Multi-Gateway Empirical Comparison (`COMPARE.md`)
+When authoring empirical cross-gateway comparisons (`COMPARE.md`) for any module, plugin, or provider:
+- **Parameterize the domain workload**: Tailor Phase 2 (steady-state), Phase 3 (feature-specific bottleneck stress), and domain telemetry to the specific feature under test — never hardcode another domain's workload or metrics.
+- **Isolate cleanly & run 100% Linux-native peak**: Benchmark one feature/provider per file (disable unrelated plugins/aux services), run all gateways natively on `VM_SUT` at newest verified releases with peak settings, and revert all KVMs cleanly to baseline snapshots (`shut off`).
+- **Run the 4-pass telemetry protocol**: Separate macro + `/proc` kernel counters (`Pass 1`), domain probe, `:u/:k` PMU (`Pass 2`), and syscall/softirq tracepoints (`Pass 3`), plus optional concurrent secondary load.
+- **Format strictly**: Use **1 transposed table per domain** (columns = proxies, rows = metrics), separate primary dataplane traffic from secondary/domain metrics, report `(±X.X%)` / `(±X.XX pp)` vs each proxy's Phase 1 baseline, and include zero commentary/rankings (variance bullets only).
+
+See [references/COMPARE_BENCHMARK_STANDARD.md](references/COMPARE_BENCHMARK_STANDARD.md) for the full 4-pass event taxonomy, native proxy/KVM operational guardrails, and `COMPARE.md` validation contract.
 
 ---
 
