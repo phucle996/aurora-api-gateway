@@ -14,6 +14,37 @@ pub use dogstatsd::DogStatsdTemplate;
 pub use standard::StandardTemplate;
 use aurora_observability::MetricsSnapshot;
 
+/// Branchlessly detects whether any delta counter, status bitmask, or histogram has non-zero activity.
+#[inline(always)]
+pub(crate) fn has_delta_activity(snapshot: &MetricsSnapshot) -> bool {
+    let gw = &snapshot.gateway;
+    let gl = &snapshot.global;
+
+    let mut mask_bits = 0u64;
+    for (&gm, &um) in gw.gateway_status_mask.iter().zip(gw.upstream_status_mask.iter()) {
+        mask_bits |= gm | um;
+    }
+
+    let scalar_bits = gw.bytes_in
+        | gw.bytes_out
+        | gw.compression_bytes_saved
+        | gw.upstream_retries
+        | gw.request_duration.total()
+        | gw.gateway_duration.total()
+        | gw.upstream_duration.total()
+        | gl.ingress_rejected_total
+        | gl.cache_hits_total
+        | gl.ffi_errors_total
+        | gl.config_reloads_total
+        | gl.config_reload_errors;
+
+    let sum_bits = gw.request_duration.sum_ns
+        | gw.gateway_duration.sum_ns
+        | gw.upstream_duration.sum_ns;
+
+    (mask_bits | scalar_bits | (sum_bits as u64) | ((sum_bits >> 64) as u64)) != 0
+}
+
 use aurora_engine::lut::decimal::{
     fast_format_u128_into, fast_write_i64, fast_write_i64_slice, fast_write_u64,
     fast_write_u64_slice, fast_write_u128,

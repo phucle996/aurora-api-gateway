@@ -87,7 +87,7 @@ mod tests {
         let raw = json!({
             "targets": [{
                 "etp_id": "otlp-main",
-                "service_name": "velda-edge",
+                "service_name": "aurora-edge",
                 "flush_interval_ms": 500,
                 "max_batch_size": 256,
                 "request_timeout_ms": 5000
@@ -96,6 +96,15 @@ mod tests {
         let cfg = validate_trace_exporter_config("trace_exporter", &raw).unwrap();
         assert_eq!(cfg.targets.len(), 1);
         assert_eq!(cfg.targets[0].etp_id, "otlp-main");
+        assert_eq!(cfg.targets[0].service_name, "aurora-edge");
+
+        let default_raw = json!({
+            "targets": [{
+                "etp_id": "otlp-default"
+            }]
+        });
+        let default_cfg = validate_trace_exporter_config("trace_exporter", &default_raw).unwrap();
+        assert_eq!(default_cfg.targets[0].service_name, "aurora-edge");
     }
 
     #[test]

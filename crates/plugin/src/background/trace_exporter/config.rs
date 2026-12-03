@@ -40,7 +40,7 @@ pub struct TraceTargetConfig {
 }
 
 fn default_service_name() -> String {
-    "velda-edge".to_string()
+    "aurora-edge".to_string()
 }
 
 fn default_flush_interval() -> u64 {

@@ -6,7 +6,8 @@
 //!         ResponseSource, bytes, compression savings, upstream retries, 3 latency histograms, and 7 globals.
 //!
 //!   [Runtime: format_with_writer(snapshot, writer)]
-//!     '-- Single-pass direct-to-MTU-packet write via StatsdBatchWriter (0 heap allocs)
+//!     |-- !has_delta_activity(snapshot) --> #[cold] format_idle_gauges (2 gauges only, skips 33 zero counters)
+//!     '-- active delta --> Single-pass direct-to-MTU-packet write via StatsdBatchWriter (0 extra branches)
 //! ```
 
 use aurora_observability::{
@@ -14,7 +15,7 @@ use aurora_observability::{
     http_status_to_slot, slot_to_http_status,
 };
 
-use super::StatsdBatchWriter;
+use super::{StatsdBatchWriter, has_delta_activity};
 
 fn build_http_heads(pfx: &str, source: ResponseSource) -> Box<[Box<[u8]>]> {
     let source_str = source.as_str();
@@ -173,6 +174,26 @@ impl StandardTemplate {
         }
     }
 
+    /// Emits only instantaneous gauges on idle zero-delta ticks so active traffic formatting stays branchless.
+    #[cold]
+    #[inline(never)]
+    fn format_idle_gauges<F: FnMut(&[u8])>(
+        &self,
+        snapshot: &MetricsSnapshot,
+        writer: &mut StatsdBatchWriter<'_, F>,
+    ) {
+        writer.append_metric_u64(
+            &self.requests_in_flight_head,
+            snapshot.global.requests_in_flight,
+            b"|g\n",
+        );
+        writer.append_metric_u64(
+            &self.active_generation_head,
+            snapshot.global.active_generation,
+            b"|g\n",
+        );
+    }
+
     /// Formats all metrics from a [`MetricsSnapshot`] directly into the batch writer.
     #[inline(always)]
     pub fn format_with_writer<F: FnMut(&[u8])>(
@@ -180,6 +201,11 @@ impl StandardTemplate {
         snapshot: &MetricsSnapshot,
         writer: &mut StatsdBatchWriter<'_, F>,
     ) {
+        if !has_delta_activity(snapshot) {
+            self.format_idle_gauges(snapshot, writer);
+            return;
+        }
+
         let gw = &snapshot.gateway;
 
         // 1. Global Metrics
@@ -329,5 +355,43 @@ mod tests {
         assert!(out.contains("aurora.gateway_duration_ns.sum:200000|c\n"));
         assert!(out.contains("aurora.upstream_duration_ns.1000000:1|c\n"));
         assert!(out.contains("aurora.upstream_duration_ns.sum:800000|c\n"));
+    }
+
+    #[test]
+    fn test_standard_statsd_idle_cold_path_emits_only_gauges() {
+        let mut snap = MetricsSnapshot::zero();
+        snap.global.requests_in_flight = 3;
+        snap.global.active_generation = 7;
+
+        let tpl = StandardTemplate::new("aurora");
+        let mut buf = Vec::with_capacity(256);
+        let mut out = String::new();
+        let (pkts, metrics) = tpl.format(&snap, &mut buf, 1432, |pkt| {
+            out.push_str(std::str::from_utf8(pkt).unwrap());
+        });
+
+        assert_eq!(pkts, 1);
+        assert_eq!(metrics, 2);
+        assert_eq!(
+            out,
+            "aurora.requests.in_flight:3|g\naurora.config.active_generation:7|g\n"
+        );
+    }
+
+    #[test]
+    fn test_standard_statsd_single_global_counter_activates_full_emit() {
+        let mut snap = MetricsSnapshot::zero();
+        snap.global.ffi_errors_total = 1;
+
+        let tpl = StandardTemplate::new("aurora");
+        let mut buf = Vec::with_capacity(2048);
+        let mut out = String::new();
+        let (_pkts, metrics) = tpl.format(&snap, &mut buf, 1432, |pkt| {
+            out.push_str(std::str::from_utf8(pkt).unwrap());
+        });
+
+        assert_eq!(metrics, 35);
+        assert!(out.contains("aurora.ffi.errors:1|c\n"));
+        assert!(out.contains("aurora.bytes.in:0|c\n"));
     }
 }

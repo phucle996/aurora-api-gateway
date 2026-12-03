@@ -96,7 +96,7 @@ pub fn bake_wire_template(etp_cfg: &OtlpEtpConfig) -> Result<OtlpTracesWireTempl
             headers.insert(http::header::TE, HeaderValue::from_static("trailers"));
             headers.insert(
                 http::header::USER_AGENT,
-                HeaderValue::from_static("velda-edge/0.1.0"),
+                HeaderValue::from_static("aurora-edge/0.1.0"),
             );
             for (k, v) in &etp_cfg.headers {
                 let name = HeaderName::from_bytes(k.as_bytes()).map_err(|e| {

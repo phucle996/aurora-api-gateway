@@ -21,7 +21,7 @@ pub struct StatsdMetricsProvider {
     pub dialect: StatsdDialect,
     pub interval: Duration,
     pub max_packet_size: usize,
-    packet_buffer: Vec<u8>,
+    buffers: wire::StatsdFlushBuffers,
     prev_snapshot: MetricsSnapshot,
 }
 
@@ -47,13 +47,13 @@ impl StatsdMetricsProvider {
             },
         };
 
-        let mut packet_buffer = Vec::with_capacity(cfg.max_packet_size + 256);
+        let mut buffers = wire::StatsdFlushBuffers::with_max_packet_size(cfg.max_packet_size);
         let prev_snapshot = MetricsSnapshot::zero();
         let _ = format_statsd_snapshot(
             &prev_snapshot,
             &prefix,
             dialect,
-            &mut packet_buffer,
+            &mut buffers.packet,
             cfg.max_packet_size,
             &mut |_| {},
         );
@@ -64,7 +64,7 @@ impl StatsdMetricsProvider {
             dialect,
             interval: Duration::from_secs(cfg.interval_secs),
             max_packet_size: cfg.max_packet_size,
-            packet_buffer,
+            buffers,
             prev_snapshot,
         }
     }
@@ -79,7 +79,7 @@ impl StatsdMetricsProvider {
             self.dialect,
             self.max_packet_size,
             &delta,
-            &mut self.packet_buffer,
+            &mut self.buffers,
         )
         .await?;
 

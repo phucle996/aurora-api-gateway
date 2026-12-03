@@ -98,6 +98,34 @@ fn write_histogram_dp(
     buf.extend_from_slice(bounds_tail);
 }
 
+#[inline]
+fn write_json_escaped(out: &mut Vec<u8>, s: &[u8]) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut start = 0;
+    for (i, &b) in s.iter().enumerate() {
+        let escaped = match b {
+            b'"' | b'\\' => {
+                out.extend_from_slice(&s[start..i]);
+                out.push(b'\\');
+                out.push(b);
+                true
+            }
+            0x00..=0x1F => {
+                out.extend_from_slice(&s[start..i]);
+                out.extend_from_slice(b"\\u00");
+                out.push(HEX[(b >> 4) as usize]);
+                out.push(HEX[(b & 0x0f) as usize]);
+                true
+            }
+            _ => false,
+        };
+        if escaped {
+            start = i + 1;
+        }
+    }
+    out.extend_from_slice(&s[start..]);
+}
+
 /// Pre-baked static chunk interleaving template for OpenTelemetry ResourceMetrics JSON.
 pub struct OtlpJsonTemplate {
     temporality: OtlpTemporality,
@@ -113,7 +141,7 @@ impl OtlpJsonTemplate {
         };
         let mut root_header = Vec::with_capacity(512);
         root_header.extend_from_slice(b"{\"resourceMetrics\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"");
-        root_header.extend_from_slice(service_name.as_bytes());
+        write_json_escaped(&mut root_header, service_name.as_bytes());
         root_header.extend_from_slice(b"\"}},{\"key\":\"telemetry.sdk.name\",\"value\":{\"stringValue\":\"aurora-edge\"}},{\"key\":\"telemetry.sdk.language\",\"value\":{\"stringValue\":\"rust\"}}]},\"scopeMetrics\":[{\"scope\":{\"name\":\"aurora-edge\",\"version\":\"");
         root_header.extend_from_slice(env!("CARGO_PKG_VERSION").as_bytes());
         root_header.extend_from_slice(b"\"},\"metrics\":[{\"name\":\"aurora.http_requests_total\",\"description\":\"Total HTTP requests served partitioned by response source and status code\",\"unit\":\"1\",\"sum\":{\"aggregationTemporality\":");
@@ -479,5 +507,32 @@ mod tests {
         let mut buf2 = Vec::new();
         template.format_into(&snapshot, snapshot.captured_at_nanos, &mut buf2);
         assert_eq!(buf1.len(), buf2.len());
+    }
+
+    #[test]
+    fn test_otlp_json_service_name_escaping() {
+        let store = Arc::new(MetricsStore::new());
+        let snapshot = store.snapshot();
+        let service_name = "aurora-\"gw\"\\prod\x07";
+        let json_str = format_otlp_metrics_json(
+            &snapshot,
+            snapshot.captured_at_nanos,
+            service_name,
+            OtlpTemporality::Delta,
+        );
+
+        let official: opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest =
+            serde_json::from_str(&json_str)
+                .expect("Escaped service_name must deserialize into ExportMetricsServiceRequest");
+        let attr = &official.resource_metrics[0].resource.as_ref().unwrap().attributes[0];
+        assert_eq!(attr.key, "service.name");
+        assert_eq!(
+            attr.value.as_ref().unwrap().value,
+            Some(
+                opentelemetry_proto::tonic::common::v1::any_value::Value::StringValue(
+                    service_name.to_string()
+                )
+            )
+        );
     }
 }

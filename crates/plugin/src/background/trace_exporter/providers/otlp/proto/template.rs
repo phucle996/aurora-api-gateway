@@ -31,9 +31,9 @@ pub const fn varint_len(mut val: u64) -> usize {
     len
 }
 
-/// Serializes a `KeyValue { key, value: AnyValue::StringValue(val) }` as Span attribute tag 9.
+/// Serializes a `KeyValue { key, value: AnyValue::StringValue(val) }` with the given outer `field_tag`.
 #[inline(always)]
-fn write_str_attribute(buf: &mut Vec<u8>, key: &[u8], val: &[u8]) {
+fn write_str_kv(buf: &mut Vec<u8>, field_tag: u8, key: &[u8], val: &[u8]) {
     let str_val_len = 1 + varint_len(val.len() as u64) + val.len();
     let kv_len = 1
         + varint_len(key.len() as u64)
@@ -42,7 +42,7 @@ fn write_str_attribute(buf: &mut Vec<u8>, key: &[u8], val: &[u8]) {
         + varint_len(str_val_len as u64)
         + str_val_len;
 
-    buf.push(0x4A); // Span.attributes tag 9 -> (9 << 3) | 2 = 0x4A
+    buf.push(field_tag);
     write_varint(buf, kv_len as u64);
 
     buf.push(0x0A); // KeyValue.key tag 1
@@ -89,33 +89,30 @@ pub struct OtlpTraceProtoEnvelope {
 }
 
 impl OtlpTraceProtoEnvelope {
-    /// Pre-bakes static Resource (`service.name`) and InstrumentationScope wire fragments.
+    /// Pre-bakes static Resource (`service.name`, `telemetry.sdk.*`) and InstrumentationScope wire fragments.
     pub fn new(service_name: impl Into<String>) -> Self {
         let service_bytes = service_name.into().into_bytes();
 
-        let mut kv = Vec::new();
-        kv.push(0x0A);
-        write_varint(&mut kv, b"service.name".len() as u64);
-        kv.extend_from_slice(b"service.name");
-
-        let mut any_val = Vec::new();
-        any_val.push(0x0A);
-        write_varint(&mut any_val, service_bytes.len() as u64);
-        any_val.extend_from_slice(&service_bytes);
-
-        kv.push(0x12);
-        write_varint(&mut kv, any_val.len() as u64);
-        kv.extend_from_slice(&any_val);
-
         let mut resource_wire = Vec::new();
-        resource_wire.push(0x0A);
-        write_varint(&mut resource_wire, kv.len() as u64);
-        resource_wire.extend_from_slice(&kv);
+        write_str_kv(&mut resource_wire, 0x0A, b"service.name", &service_bytes);
+        write_str_kv(
+            &mut resource_wire,
+            0x0A,
+            b"telemetry.sdk.name",
+            b"aurora-edge",
+        );
+        write_str_kv(
+            &mut resource_wire,
+            0x0A,
+            b"telemetry.sdk.language",
+            b"rust",
+        );
 
         let mut scope_wire = Vec::new();
+        let scope_name = b"aurora-edge";
         scope_wire.push(0x0A);
-        write_varint(&mut scope_wire, b"velda.edge.router".len() as u64);
-        scope_wire.extend_from_slice(b"velda.edge.router");
+        write_varint(&mut scope_wire, scope_name.len() as u64);
+        scope_wire.extend_from_slice(scope_name);
 
         let version_bytes = env!("CARGO_PKG_VERSION").as_bytes();
         scope_wire.push(0x12);
@@ -234,33 +231,27 @@ impl OtlpTraceProtoEnvelope {
             b"http.response.status_code",
             record.http_status as i64,
         );
-        write_str_attribute(
+        write_str_kv(
             buf,
+            0x4A,
             b"aurora.response.source",
             record.response_source.as_str().as_bytes(),
         );
-        write_str_attribute(buf, b"http.method", method_bytes);
+        write_str_kv(buf, 0x4A, b"http.request.method", method_bytes);
 
         aurora_engine::catalog::with_route_bytes(record.route_id, |route_bytes| {
-            write_str_attribute(buf, b"http.target", route_bytes);
+            write_str_kv(buf, 0x4A, b"http.route", route_bytes);
         });
-
-        if record.route_id != aurora_engine::UNMATCHED_ROUTE_ID {
-            write_int_attribute(buf, b"velda.route_id", record.route_id as i64);
-        }
 
         if record.peer_ip != 0 {
             let (ip_buf, ip_len) = aurora_engine::lut::ip::format_ip_bytes(record.peer_ip);
-            write_str_attribute(buf, b"net.peer.ip", &ip_buf[..ip_len]);
+            write_str_kv(buf, 0x4A, b"client.address", &ip_buf[..ip_len]);
         }
 
-        // Tag 15: status (1 = OK, 2 = ERROR)
-        let status_code = if record.http_status >= 500 { 2 } else { 1 };
-        let status_len = 1 + varint_len(status_code);
-        buf.push(0x7A);
-        write_varint(buf, status_len as u64);
-        buf.push(0x18);
-        write_varint(buf, status_code);
+        // Tag 15: status (only emitted for ERROR = 2 when >= 500; omitted for UNSET = 0)
+        if record.http_status >= 500 {
+            buf.extend_from_slice(&[0x7A, 0x02, 0x18, 0x02]);
+        }
     }
 }
 
@@ -268,11 +259,19 @@ impl OtlpTraceProtoEnvelope {
 mod tests {
     use super::*;
     use aurora_observability::ResponseSource;
+    use opentelemetry_proto::tonic::common::v1::any_value::Value as AnyVal;
     use std::sync::Arc;
 
     #[test]
     fn wire_encode_decode() {
-        let route_cat = aurora_engine::catalog::RouteCatalog::build(["/api/health", "/api/orders"]);
+        let _lock = crate::background::log_exporter::providers::otlp::TEST_ROUTE_CATALOG_MUTEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let route_cat = aurora_engine::catalog::RouteCatalog::build([
+            "/api/health",
+            "/api/missing",
+            "/api/orders",
+        ]);
         aurora_engine::catalog::set_global_route_catalog(route_cat);
 
         let mut envelope = OtlpTraceProtoEnvelope::new("order-gateway");
@@ -282,28 +281,38 @@ mod tests {
         rec.request_id = 0x0a14_1e28_323c_4650;
         rec.http_status = 200;
         rec.response_source = ResponseSource::Upstream;
-        rec.route_id = 0; // first route: "/api/health"
+        rec.route_id = 0; // "/api/health"
         rec.method = aurora_engine::HttpMethod::Get;
         rec.peer_ip = aurora_engine::lut::ip::encode_ipv4_u128(u32::from_be_bytes([10, 20, 30, 40]));
 
+        let mut not_found_rec = TelemetryRecord::zeroed();
+        not_found_rec.ingress_time_nanos = 0x1798_09b1_5174_0001;
+        not_found_rec.duration_ns = 2_000_000;
+        not_found_rec.request_id = 0x0b14_1e28_323c_4650;
+        not_found_rec.http_status = 404;
+        not_found_rec.response_source = ResponseSource::Gateway;
+        not_found_rec.route_id = 1; // "/api/missing"
+        not_found_rec.method = aurora_engine::HttpMethod::Delete;
+
         let mut err_rec = TelemetryRecord::zeroed();
-        err_rec.ingress_time_nanos = 0x1798_09b1_5174_0001;
+        err_rec.ingress_time_nanos = 0x1798_09b1_5174_0002;
         err_rec.duration_ns = 5_000_000;
         err_rec.request_id = 0x1a14_1e28_323c_4650;
         err_rec.http_status = 503;
         err_rec.response_source = ResponseSource::Gateway;
-        err_rec.route_id = 1;
+        err_rec.route_id = 2; // "/api/orders"
         err_rec.method = aurora_engine::HttpMethod::Post;
 
         let expected_trace_id = rec.trace_id_bytes();
         let expected_span_id = rec.span_id_bytes();
 
-        let batch = TelemetryBatch::from_arc(Arc::from([rec, err_rec]));
+        let batch = TelemetryBatch::from_arc(Arc::from([rec, not_found_rec, err_rec]));
         let mut out_buf = Vec::new();
         let total = envelope.format_spans_wire(&[batch], &mut out_buf);
 
-        assert_eq!(total, 2);
+        assert_eq!(total, 3);
         assert!(!out_buf.is_empty());
+        assert!(!out_buf.windows(5).any(|w| w == b"velda"));
 
         let official = <opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest as prost_otlp::Message>::decode(&out_buf[..])
             .expect("Official opentelemetry-proto decode wire buffer");
@@ -311,11 +320,27 @@ mod tests {
         assert_eq!(official.resource_spans.len(), 1);
         let res_spans = &official.resource_spans[0];
         let resource = res_spans.resource.as_ref().unwrap();
+        assert_eq!(resource.attributes.len(), 3);
         assert_eq!(resource.attributes[0].key, "service.name");
+        assert_eq!(
+            resource.attributes[0].value.as_ref().unwrap().value,
+            Some(AnyVal::StringValue("order-gateway".to_string()))
+        );
+        assert_eq!(resource.attributes[1].key, "telemetry.sdk.name");
+        assert_eq!(
+            resource.attributes[1].value.as_ref().unwrap().value,
+            Some(AnyVal::StringValue("aurora-edge".to_string()))
+        );
+        assert_eq!(resource.attributes[2].key, "telemetry.sdk.language");
+        assert_eq!(
+            resource.attributes[2].value.as_ref().unwrap().value,
+            Some(AnyVal::StringValue("rust".to_string()))
+        );
 
         let scope_spans = &res_spans.scope_spans[0];
         let scope = scope_spans.scope.as_ref().unwrap();
-        assert_eq!(scope.name, "velda.edge.router");
+        assert_eq!(scope.name, "aurora-edge");
+        assert_eq!(scope.version, env!("CARGO_PKG_VERSION"));
 
         let os = &scope_spans.spans[0];
         assert_eq!(os.trace_id, &expected_trace_id);
@@ -324,17 +349,51 @@ mod tests {
         assert_eq!(os.kind, 2);
         assert_eq!(os.start_time_unix_nano, 0x1798_09b1_5174_0000);
         assert_eq!(os.end_time_unix_nano, 0x1798_09b1_5174_0000 + 15_000_000);
-        assert_eq!(os.status.as_ref().unwrap().code, 1);
+        assert!(os.status.as_ref().is_none_or(|s| s.code == 0));
 
         let keys: Vec<&str> = os.attributes.iter().map(|kv| kv.key.as_str()).collect();
-        assert!(keys.contains(&"http.response.status_code"));
-        assert!(keys.contains(&"aurora.response.source"));
-        assert!(keys.contains(&"http.method"));
-        assert!(keys.contains(&"http.target"));
-        assert!(keys.contains(&"velda.route_id"));
-        assert!(keys.contains(&"net.peer.ip"));
+        assert_eq!(
+            keys,
+            vec![
+                "http.response.status_code",
+                "aurora.response.source",
+                "http.request.method",
+                "http.route",
+                "client.address",
+            ]
+        );
+        assert_eq!(os.attributes[0].value.as_ref().unwrap().value, Some(AnyVal::IntValue(200)));
+        assert_eq!(
+            os.attributes[1].value.as_ref().unwrap().value,
+            Some(AnyVal::StringValue("upstream".to_string()))
+        );
+        assert_eq!(
+            os.attributes[2].value.as_ref().unwrap().value,
+            Some(AnyVal::StringValue("GET".to_string()))
+        );
+        assert_eq!(
+            os.attributes[3].value.as_ref().unwrap().value,
+            Some(AnyVal::StringValue("/api/health".to_string()))
+        );
+        assert_eq!(
+            os.attributes[4].value.as_ref().unwrap().value,
+            Some(AnyVal::StringValue("10.20.30.40".to_string()))
+        );
 
-        let os_err = &scope_spans.spans[1];
+        let os_404 = &scope_spans.spans[1];
+        assert!(os_404.status.as_ref().is_none_or(|s| s.code == 0));
+        let keys_404: Vec<&str> = os_404.attributes.iter().map(|kv| kv.key.as_str()).collect();
+        assert_eq!(
+            keys_404,
+            vec![
+                "http.response.status_code",
+                "aurora.response.source",
+                "http.request.method",
+                "http.route",
+            ]
+        );
+
+        let os_err = &scope_spans.spans[2];
         assert_eq!(os_err.status.as_ref().unwrap().code, 2);
     }
 }
