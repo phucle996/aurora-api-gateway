@@ -1,17 +1,15 @@
-//! Direct Pointer-Stamping NDJSON Formatter & Compressor for S3 Objects.
-
 use std::io::Write;
 
-use flate2::Compression;
-use flate2::write::GzEncoder;
 use aurora_engine::lut::decimal::{fast_write_u16_ptr, fast_write_u64_ptr};
 use aurora_engine::lut::ip::fast_write_ip_ptr;
-use aurora_observability::{TelemetryBatch, TelemetryRecord};
+use aurora_observability::TelemetryBatch;
+use flate2::Compression;
+use flate2::write::GzEncoder;
 
 use crate::background::log_exporter::config::S3Compression;
+use crate::background::wire::{prefetch_telemetry_record, write_json_escaped_ptr};
 
 const MAX_ROW_BYTES: usize = 512 + 184 * 6;
-const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
 
 const JSON_PREFIX: &[u8] = b"{\"timestamp\":";
 const JSON_REQ_ID: &[u8] = b",\"request_id\":";
@@ -28,36 +26,8 @@ const JSON_BYTES_RX: &[u8] = b"\",\"bytes_rx\":";
 const JSON_BYTES_TX: &[u8] = b",\"bytes_tx\":";
 const JSON_SUFFIX: &[u8] = b"}\n";
 
-#[inline]
-unsafe fn write_json_escaped_ptr(ptr: *mut u8, s: &[u8]) -> usize {
-    let mut p = ptr;
-    for &b in s {
-        unsafe {
-            match b {
-                b'"' | b'\\' => {
-                    *p = b'\\';
-                    *p.add(1) = b;
-                    p = p.add(2);
-                }
-                0x00..=0x1F => {
-                    core::ptr::copy_nonoverlapping(b"\\u00".as_ptr(), p, 4);
-                    *p.add(4) = HEX_DIGITS[(b >> 4) as usize];
-                    *p.add(5) = HEX_DIGITS[(b & 0x0f) as usize];
-                    p = p.add(6);
-                }
-                _ => {
-                    *p = b;
-                    p = p.add(1);
-                }
-            }
-        }
-    }
-    p as usize - ptr as usize
-}
-
-/// Encodes telemetry batches as NDJSON directly into `out` via pointer stamping.
 #[inline(never)]
-pub fn format_ndjson(batches: &[TelemetryBatch], out: &mut Vec<u8>) -> usize {
+pub(super) fn format_ndjson(batches: &[TelemetryBatch], out: &mut Vec<u8>) -> usize {
     let total_recs: usize = batches.iter().map(|b| b.len()).sum();
     out.reserve(total_recs * 384);
     let mut count = 0;
@@ -65,20 +35,12 @@ pub fn format_ndjson(batches: &[TelemetryBatch], out: &mut Vec<u8>) -> usize {
     for batch in batches {
         let recs = batch.as_ref();
         for (idx, rec) in recs.iter().enumerate() {
-            #[cfg(target_arch = "x86_64")]
-            if idx + 4 < recs.len() {
-                unsafe {
-                    use core::arch::x86_64::*;
-                    let next_rec =
-                        recs.get_unchecked(idx + 4) as *const TelemetryRecord as *const i8;
-                    _mm_prefetch(next_rec, _MM_HINT_T1);
-                    _mm_prefetch(next_rec.add(64), _MM_HINT_T1);
-                }
-            }
+            prefetch_telemetry_record(recs, idx + 4);
 
             count += 1;
             out.reserve(MAX_ROW_BYTES);
 
+            // SAFETY: MAX_ROW_BYTES exceeds worst-case escaped TelemetryRecord JSON line length.
             unsafe {
                 let base_ptr = out.as_mut_ptr();
                 let mut ptr = base_ptr.add(out.len());
@@ -162,17 +124,25 @@ pub fn format_ndjson(batches: &[TelemetryBatch], out: &mut Vec<u8>) -> usize {
     count
 }
 
-/// Compresses `raw` according to `compression` into `out` (returns object file extension).
-pub fn compress_object<'a>(
+pub(super) fn compress_object<'a>(
     raw: &'a [u8],
     compression: S3Compression,
+    zstd_comp: &mut Option<zstd::bulk::Compressor<'static>>,
     out: &'a mut Vec<u8>,
 ) -> std::io::Result<(&'a [u8], &'static str)> {
     match compression {
         S3Compression::Zstd => {
-            out.clear();
-            let compressed = zstd::bulk::compress(raw, 3)?;
-            *out = compressed;
+            if zstd_comp.is_none() {
+                *zstd_comp = Some(zstd::bulk::Compressor::new(3)?);
+            }
+            let comp = match zstd_comp.as_mut() {
+                Some(comp) => comp,
+                None => return Ok((raw, "jsonl")),
+            };
+            let bound = zstd::zstd_safe::compress_bound(raw.len());
+            out.resize(bound, 0);
+            let written = comp.compress_to_buffer(raw, out)?;
+            out.truncate(written);
             Ok((out.as_slice(), "jsonl.zst"))
         }
         S3Compression::Gzip => {
@@ -191,10 +161,10 @@ mod tests {
     use super::*;
     use std::sync::Arc;
     use aurora_engine::HttpMethod;
-    use aurora_observability::ResponseSource;
+    use aurora_observability::{ResponseSource, TelemetryRecord};
 
     #[test]
-    fn test_s3_ndjson_formatting() {
+    fn format_ndjson_test() {
         let mut rec = TelemetryRecord::zeroed();
         rec.ingress_time_nanos = 1_732_011_000_123_456_789;
         rec.request_id = 42;

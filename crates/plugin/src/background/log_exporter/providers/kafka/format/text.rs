@@ -137,7 +137,7 @@ mod tests {
 
     #[test]
     fn test_format_single_record_text_upstream() {
-        let _lock = crate::background::log_exporter::providers::otlp::TEST_ROUTE_CATALOG_MUTEX
+        let _lock = crate::background::TEST_ROUTE_CATALOG_MUTEX
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         set_global_route_catalog(RouteCatalog::build(["route-upstream"]));
@@ -172,7 +172,7 @@ mod tests {
 
     #[test]
     fn test_format_single_record_text_gateway_and_empty_url() {
-        let _lock = crate::background::log_exporter::providers::otlp::TEST_ROUTE_CATALOG_MUTEX
+        let _lock = crate::background::TEST_ROUTE_CATALOG_MUTEX
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         set_global_route_catalog(RouteCatalog::build(["route-gw"]));

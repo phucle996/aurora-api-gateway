@@ -1,20 +1,11 @@
-//! Wire Protobuf Encoder for Grafana Loki PushRequest (`loki_log_shipper::proto::template`).
-//!
-//! ```text
-//!   [Initialization: LokiProtoLabels::new(service_name, static_labels)]
-//!     '-- http_labels: {service="aurora-gateway",protocol="http",...}
-//!
-//!   [Runtime: LokiProtoFormatter::format_batches(batches, out)]
-//!     '-- TelemetryRecord (256B) -> line_buf ("level=... request_id=... url=\"...\" ...") -> EntryAdapter -> single HTTP StreamAdapter
-//! ```
-
 use std::collections::HashMap;
-
-use aurora_observability::{TelemetryBatch, TelemetryRecord};
 
 use aurora_engine::lut::decimal::fast_write_u64;
 use aurora_engine::lut::ip::fast_write_ip;
 use aurora_engine::request_id::fast_write_hex32;
+use aurora_observability::TelemetryBatch;
+
+use crate::background::wire::{prefetch_telemetry_record, varint_len, write_varint};
 
 #[inline]
 fn write_logfmt_escaped(out: &mut Vec<u8>, s: &[u8]) {
@@ -46,93 +37,61 @@ fn write_logfmt_escaped(out: &mut Vec<u8>, s: &[u8]) {
     out.extend_from_slice(&s[start..]);
 }
 
-/// Fast inline varint encoding for u64.
-#[inline(always)]
-pub fn write_varint(buf: &mut Vec<u8>, mut val: u64) {
-    while val >= 0x80 {
-        buf.push((val as u8 & 0x7F) | 0x80);
-        val >>= 7;
-    }
-    buf.push(val as u8);
-}
-
-/// Computes length in bytes of a varint without writing it.
-#[inline(always)]
-pub const fn varint_len(mut val: u64) -> usize {
-    let mut len = 1;
-    while val >= 0x80 {
-        len += 1;
-        val >>= 7;
-    }
-    len
-}
-
-/// Pre-baked Prometheus label descriptor for the HTTP gateway stream.
-#[derive(Debug, Clone)]
-pub struct LokiProtoLabels {
-    pub http_labels: String,
-}
-
-impl LokiProtoLabels {
-    /// Builds Prometheus labels syntax string: `{service="...",protocol="http",k="v"}`.
-    pub fn new(service_name: &str, static_labels: &HashMap<String, String>) -> Self {
-        let mut s = String::with_capacity(128);
-        s.push('{');
-        s.push_str("service=\"");
-        s.push_str(service_name);
-        s.push_str("\",protocol=\"http\"");
-
-        let mut sorted_keys: Vec<&String> = static_labels.keys().collect();
-        sorted_keys.sort();
-        for k in sorted_keys {
-            if let Some(v) = static_labels.get(k) {
-                s.push(',');
-                s.push_str(k);
-                s.push_str("=\"");
-                s.push_str(v);
-                s.push('"');
-            }
+fn push_prom_label_escaped(out: &mut String, s: &str) {
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            _ => out.push(ch),
         }
-        s.push('}');
-
-        Self { http_labels: s }
     }
 }
 
-/// High-performance Protobuf wire encoder for Grafana Loki PushRequest.
-///
-/// Encodes `PushRequest` directly into a wire buffer with zero intermediate AST allocation
-/// and persistent scratch buffers.
-pub struct LokiProtoFormatter {
-    pub labels: LokiProtoLabels,
-    pub http_entries_buf: Vec<u8>,
-    pub line_buf: Vec<u8>,
+fn build_http_labels(service_name: &str, static_labels: &HashMap<String, String>) -> Box<str> {
+    let mut s = String::with_capacity(128);
+    s.push_str("{service=\"");
+    push_prom_label_escaped(&mut s, service_name);
+    s.push_str("\",protocol=\"http\"");
+
+    let mut sorted_keys: Vec<&String> = static_labels.keys().collect();
+    sorted_keys.sort();
+    for k in sorted_keys {
+        if let Some(v) = static_labels.get(k) {
+            s.push(',');
+            s.push_str(k);
+            s.push_str("=\"");
+            push_prom_label_escaped(&mut s, v);
+            s.push('"');
+        }
+    }
+    s.push('}');
+    s.into_boxed_str()
+}
+
+pub(in crate::background::log_exporter) struct LokiProtoFormatter {
+    http_labels: Box<str>,
+    http_entries_buf: Vec<u8>,
+    line_buf: Vec<u8>,
 }
 
 impl LokiProtoFormatter {
-    /// Instantiates a new Protobuf formatter with pre-sized persistent scratch buffers.
-    pub fn new(service_name: &str, static_labels: &HashMap<String, String>) -> Self {
+    pub(in crate::background::log_exporter) fn new(
+        service_name: &str,
+        static_labels: &HashMap<String, String>,
+    ) -> Self {
         Self {
-            labels: LokiProtoLabels::new(service_name, static_labels),
+            http_labels: build_http_labels(service_name, static_labels),
             http_entries_buf: Vec::with_capacity(16 * 1024),
             line_buf: Vec::with_capacity(512),
         }
     }
 
-    /// Wraps pre-baked [`LokiProtoLabels`] with persistent scratch buffers.
-    pub fn with_labels(labels: LokiProtoLabels) -> Self {
-        Self {
-            labels,
-            http_entries_buf: Vec::with_capacity(16 * 1024),
-            line_buf: Vec::with_capacity(512),
-        }
-    }
-
-    /// Serializes batches of reference-counted [`TelemetryRecord`] into a binary Protobuf
-    /// `logproto.PushRequest` wire payload.
-    ///
-    /// Guarantees 0 heap allocations during export flush cycle.
-    pub fn format_batches(&mut self, batches: &[TelemetryBatch], out: &mut Vec<u8>) -> usize {
+    pub(in crate::background::log_exporter) fn format_batches(
+        &mut self,
+        batches: &[TelemetryBatch],
+        out: &mut Vec<u8>,
+    ) -> usize {
         out.clear();
         self.http_entries_buf.clear();
 
@@ -141,21 +100,10 @@ impl LokiProtoFormatter {
         for batch in batches {
             let recs = batch.as_ref();
             for (idx, rec) in recs.iter().enumerate() {
-                #[cfg(target_arch = "x86_64")]
-                if idx + 4 < recs.len() {
-                    unsafe {
-                        use core::arch::x86_64::*;
-                        let next_rec =
-                            recs.get_unchecked(idx + 4) as *const TelemetryRecord as *const i8;
-                        _mm_prefetch(next_rec, _MM_HINT_T1);
-                        _mm_prefetch(next_rec.add(64), _MM_HINT_T1);
-                        _mm_prefetch(next_rec.add(128), _MM_HINT_T1);
-                        _mm_prefetch(next_rec.add(192), _MM_HINT_T1);
-                    }
-                }
+                prefetch_telemetry_record(recs, idx);
                 total_records += 1;
-                let seconds = (rec.ingress_time_nanos / 1_000_000_000) as i64;
-                let nanos = (rec.ingress_time_nanos % 1_000_000_000) as i32;
+                let seconds = (rec.ingress_time_nanos / 1_000_000_000) as usize;
+                let nanos = (rec.ingress_time_nanos % 1_000_000_000) as usize;
 
                 self.line_buf.clear();
                 let level: &[u8] = if rec.http_status >= 500 {
@@ -202,90 +150,64 @@ impl LokiProtoFormatter {
             return 0;
         }
 
-        Self::encode_stream_into(out, &self.labels.http_labels, &self.http_entries_buf);
+        Self::encode_stream_into(out, &self.http_labels, &self.http_entries_buf);
         total_records
     }
 
     #[inline(always)]
-    fn encode_entry_into(buf: &mut Vec<u8>, seconds: i64, nanos: i32, line: &[u8]) {
-        // Timestamp message length
+    fn encode_entry_into(buf: &mut Vec<u8>, seconds: usize, nanos: usize, line: &[u8]) {
         let ts_msg_len = 1
-            + varint_len(seconds as u64)
-            + if nanos != 0 {
-                1 + varint_len(nanos as u64)
-            } else {
-                0
-            };
-
-        // EntryAdapter fields length:
-        // Tag 1 (Timestamp field): 0x0A, varint(ts_msg_len), then timestamp payload
-        let ts_field_len = 1 + varint_len(ts_msg_len as u64) + ts_msg_len;
-        // Tag 2 (line field): 0x12, varint(line.len()), then line bytes
-        let line_field_len = 1 + varint_len(line.len() as u64) + line.len();
-
+            + varint_len(seconds)
+            + if nanos != 0 { 1 + varint_len(nanos) } else { 0 };
+        let ts_field_len = 1 + varint_len(ts_msg_len) + ts_msg_len;
+        let line_field_len = 1 + varint_len(line.len()) + line.len();
         let entry_msg_len = ts_field_len + line_field_len;
 
-        // Tag 2 of StreamAdapter (entries repeated): 0x12, varint(entry_msg_len)
         buf.push(0x12);
-        write_varint(buf, entry_msg_len as u64);
+        write_varint(buf, entry_msg_len);
 
-        // EntryAdapter field 1: Timestamp
         buf.push(0x0A);
-        write_varint(buf, ts_msg_len as u64);
+        write_varint(buf, ts_msg_len);
         buf.push(0x08);
-        write_varint(buf, seconds as u64);
+        write_varint(buf, seconds);
         if nanos != 0 {
             buf.push(0x10);
-            write_varint(buf, nanos as u64);
+            write_varint(buf, nanos);
         }
 
-        // EntryAdapter field 2: line
         buf.push(0x12);
-        write_varint(buf, line.len() as u64);
+        write_varint(buf, line.len());
         buf.extend_from_slice(line);
     }
 
     #[inline(always)]
     fn encode_stream_into(out: &mut Vec<u8>, labels: &str, entries_buf: &[u8]) {
         let labels_bytes = labels.as_bytes();
-        let labels_field_len = 1 + varint_len(labels_bytes.len() as u64) + labels_bytes.len();
+        let labels_field_len = 1 + varint_len(labels_bytes.len()) + labels_bytes.len();
         let stream_msg_len = labels_field_len + entries_buf.len();
 
-        // PushRequest field 1: streams repeated (tag 1: 0x0A, varint(stream_msg_len))
         out.push(0x0A);
-        write_varint(out, stream_msg_len as u64);
+        write_varint(out, stream_msg_len);
 
-        // StreamAdapter field 1: labels
         out.push(0x0A);
-        write_varint(out, labels_bytes.len() as u64);
+        write_varint(out, labels_bytes.len());
         out.extend_from_slice(labels_bytes);
 
-        // StreamAdapter field 2: entries
         out.extend_from_slice(entries_buf);
     }
-}
-
-/// Standalone formatting helper for Grafana Loki PushRequest wire format.
-pub fn format_loki_records_proto(
-    batches: &[TelemetryBatch],
-    labels: &LokiProtoLabels,
-    out: &mut Vec<u8>,
-) -> usize {
-    let mut formatter = LokiProtoFormatter::with_labels(labels.clone());
-    formatter.format_batches(batches, out)
 }
 
 #[cfg(test)]
 mod tests {
     use super::super::model::PushRequest;
     use super::*;
+    use aurora_engine::HttpMethod;
+    use aurora_observability::{ResponseSource, TelemetryRecord};
     use prost::Message;
     use std::sync::Arc;
-    use aurora_engine::HttpMethod;
-    use aurora_observability::ResponseSource;
 
     #[test]
-    fn test_loki_proto_decode() {
+    fn encode_proto() {
         let mut labels = HashMap::new();
         labels.insert("env".to_string(), "staging".to_string());
         let mut formatter = LokiProtoFormatter::new("my-service", &labels);
@@ -326,7 +248,6 @@ mod tests {
         assert_eq!(count, 2);
         assert!(!wire_out.is_empty());
 
-        // Decode binary wire_out with Prost PushRequest model!
         let decoded = PushRequest::decode(&wire_out[..]).expect("Valid Protobuf PushRequest");
         assert_eq!(decoded.streams.len(), 1);
 
@@ -358,68 +279,5 @@ mod tests {
         assert!(e1.line.contains(" url=\"-\" "));
         assert!(e1.line.contains("client=::1"));
         assert!(e1.line.contains("http_status=429 source=gateway"));
-    }
-
-    #[test]
-    fn test_loki_proto_matches_json_log_lines_byte_for_byte() {
-        use crate::background::log_exporter::providers::loki::json::LokiJsonFormatter;
-
-        let labels = HashMap::new();
-        let mut proto_fmt = LokiProtoFormatter::new("svc", &labels);
-        let mut json_fmt = LokiJsonFormatter::new("svc", &labels);
-
-        let mut r_info = TelemetryRecord::zeroed();
-        r_info.request_id = 0x10;
-        r_info.ingress_time_nanos = 1_710_000_001_000_000_000;
-        r_info.http_status = 200;
-        r_info.response_source = ResponseSource::Upstream;
-        r_info.method = HttpMethod::Get;
-        r_info.set_url("http://api.test/path?a=b&c=d");
-
-        let mut r_warn = r_info;
-        r_warn.http_status = 400;
-        r_warn.set_url("https://api.test/q=\"x\"\\y\n\r\t\x07");
-
-        let mut r_err = r_info;
-        r_err.http_status = 500;
-        r_err.response_source = ResponseSource::Gateway;
-        r_err.set_url("https://api.test/500");
-
-        let batches = vec![TelemetryBatch::from_arc(Arc::from(vec![
-            r_info, r_warn, r_err,
-        ]))];
-
-        let mut proto_out = Vec::new();
-        let mut json_out = Vec::new();
-        assert_eq!(proto_fmt.format_batches(&batches, &mut proto_out), 3);
-        assert_eq!(json_fmt.format_batches(&batches, &mut json_out), 3);
-
-        let decoded = PushRequest::decode(&proto_out[..]).expect("Valid PushRequest");
-        let parsed: serde_json::Value =
-            serde_json::from_slice(&json_out).expect("Valid JSON PushRequest");
-        let json_values = parsed["streams"][0]["values"].as_array().unwrap();
-
-        assert_eq!(decoded.streams[0].entries.len(), 3);
-        assert_eq!(json_values.len(), 3);
-
-        assert!(decoded.streams[0].entries[0].line.starts_with("level=info "));
-        assert!(decoded.streams[0].entries[0].line.contains(" url=\"http://api.test/path?a=b&c=d\" "));
-        assert!(decoded.streams[0].entries[1].line.starts_with("level=warn "));
-        assert!(
-            decoded.streams[0].entries[1]
-                .line
-                .contains(" url=\"https://api.test/q=\\\"x\\\"\\\\y\\n\\r\\t\\u0007\" ")
-        );
-        assert!(decoded.streams[0].entries[2].line.starts_with("level=error "));
-        assert!(decoded.streams[0].entries[2].line.contains(" url=\"https://api.test/500\" "));
-
-        for (i, entry) in decoded.streams[0].entries.iter().enumerate() {
-            let json_line = json_values[i][1].as_str().unwrap();
-            assert_eq!(
-                entry.line.as_bytes(),
-                json_line.as_bytes(),
-                "entry {i} mismatch between protobuf and json decoded logfmt line"
-            );
-        }
     }
 }

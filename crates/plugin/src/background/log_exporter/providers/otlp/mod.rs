@@ -1,15 +1,14 @@
-//! OpenTelemetry OTLP Access Log Provider (`log_exporter::providers::otlp`).
-
-pub mod json;
-pub mod proto;
-pub mod wire;
+mod json;
+mod proto;
+mod wire;
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use aurora_etp::EtpInstance;
-use aurora_etp::otlp::{OtlpProtocol};
+use aurora_etp::otlp::OtlpProtocol;
 use aurora_observability::TelemetryBatch;
+use bytes::BytesMut;
 
 use crate::background::log_exporter::config::OtlpLogTargetConfig;
 use crate::error::PluginError;
@@ -18,31 +17,42 @@ use self::json::{OtlpJsonEnvelope, format_otlp_records_json};
 use self::proto::OtlpProtoWireEnvelope;
 use self::wire::OtlpLogsWireTemplate;
 
+pub(super) const OTLP_SCHEMA_URL: &[u8] = b"https://opentelemetry.io/schemas/1.26.0";
+
 enum OtlpLogFormatter {
     Json(OtlpJsonEnvelope),
-    Proto(OtlpProtoWireEnvelope),
+    Proto {
+        envelope: OtlpProtoWireEnvelope,
+        records_buf: Vec<u8>,
+    },
 }
 
-pub struct OtlpLogProvider {
-    pub etp: Arc<EtpInstance>,
-    pub flush_interval_ms: u64,
-    pub request_timeout: Duration,
+pub(in crate::background::log_exporter) struct OtlpLogProvider {
+    etp: Arc<EtpInstance>,
+    pub(in crate::background::log_exporter) flush_interval_ms: u64,
+    request_timeout: Duration,
     wire_template: OtlpLogsWireTemplate,
     formatter: OtlpLogFormatter,
     head_buf: Vec<u8>,
     payload_buf: Vec<u8>,
-    proto_records_buf: Vec<u8>,
     resp_buf: Vec<u8>,
+    grpc_buf: BytesMut,
 }
 
 impl OtlpLogProvider {
-    pub fn new(etp: Arc<EtpInstance>, cfg: &OtlpLogTargetConfig) -> Result<Self, PluginError> {
+    pub(in crate::background::log_exporter) fn new(
+        etp: Arc<EtpInstance>,
+        cfg: &OtlpLogTargetConfig,
+    ) -> Result<Self, PluginError> {
         let etp_cfg = etp.otlp_config()?;
-        let wire_template = wire::bake_wire_template(&etp_cfg)?;
+        let wire_template = wire::bake_wire_template(etp_cfg)?;
         let formatter = if matches!(etp_cfg.protocol, OtlpProtocol::HttpJson) {
             OtlpLogFormatter::Json(OtlpJsonEnvelope::new(&cfg.service_name))
         } else {
-            OtlpLogFormatter::Proto(OtlpProtoWireEnvelope::new(&cfg.service_name))
+            OtlpLogFormatter::Proto {
+                envelope: OtlpProtoWireEnvelope::new(&cfg.service_name),
+                records_buf: Vec::with_capacity(32 * 1024),
+            }
         };
         Ok(Self {
             etp,
@@ -52,26 +62,27 @@ impl OtlpLogProvider {
             formatter,
             head_buf: Vec::with_capacity(512),
             payload_buf: Vec::with_capacity(32 * 1024),
-            proto_records_buf: Vec::with_capacity(32 * 1024),
             resp_buf: Vec::with_capacity(1024),
+            grpc_buf: BytesMut::with_capacity(32 * 1024),
         })
     }
 
-    pub fn name(&self) -> &'static str {
+    pub(in crate::background::log_exporter) fn name(&self) -> &'static str {
         "otlp"
     }
 
-    pub async fn flush_batches(
+    pub(in crate::background::log_exporter) async fn flush_batches(
         &mut self,
         batches: &[TelemetryBatch],
     ) -> Result<usize, PluginError> {
-        let record_count = match &self.formatter {
+        let record_count = match &mut self.formatter {
             OtlpLogFormatter::Json(env) => {
                 format_otlp_records_json(batches, env, &mut self.payload_buf)
             }
-            OtlpLogFormatter::Proto(env) => {
-                env.format_records_wire(batches, &mut self.proto_records_buf, &mut self.payload_buf)
-            }
+            OtlpLogFormatter::Proto {
+                envelope,
+                records_buf,
+            } => envelope.format_records_wire(batches, records_buf, &mut self.payload_buf),
         };
         if record_count == 0 {
             return Ok(0);
@@ -83,6 +94,7 @@ impl OtlpLogProvider {
             &mut self.head_buf,
             &self.payload_buf,
             &mut self.resp_buf,
+            &mut self.grpc_buf,
             self.request_timeout,
         )
         .await?;
@@ -90,6 +102,3 @@ impl OtlpLogProvider {
         Ok(record_count)
     }
 }
-
-#[cfg(test)]
-pub(crate) static TEST_ROUTE_CATALOG_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());

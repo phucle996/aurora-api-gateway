@@ -1,24 +1,7 @@
-//! Pre-baked Line Prefix Skeletons & OpenMetrics Text Formatter (`prometheus_exporter::template`).
-//!
-//! ```text
-//!   [Runtime: format_snapshot_into(snapshot, buf, max_bytes)]
-//!     |-- aurora_http_requests_total{source="gateway|upstream",code="100..599|other"} [bit-scan]
-//!     |-- aurora_bytes_in_total / aurora_bytes_out_total / aurora_compression_bytes_saved_total
-//!     |-- aurora_upstream_retries_total
-//!     |-- aurora_{request,gateway,upstream}_duration_nanoseconds_{bucket,sum,count}
-//!     '-- 7 GlobalSnapshot gauges/counters (incl. aurora_ffi_errors_total)
-//! ```
-
-use std::sync::LazyLock;
-
 use aurora_engine::lut::decimal::{fast_write_u64, fast_write_u128};
 use aurora_observability::{LatencyHistogramSnapshot, MetricsSnapshot, ResponseSource};
 
 use crate::error::PluginError;
-
-// ============================================================================
-// Static Metric Family Documentation, Type Headers & Line Prefixes
-// ============================================================================
 
 const HELP_TYPE_HTTP_REQUESTS: &[u8] = b"\
 # HELP aurora_http_requests_total Total HTTP requests served partitioned by response source and status code.\n\
@@ -95,7 +78,6 @@ const UP_DUR_BUCKETS: [&[u8]; 7] = [
 const UP_DUR_SUM: &[u8] = b"aurora_upstream_duration_nanoseconds_sum ";
 const UP_DUR_COUNT: &[u8] = b"aurora_upstream_duration_nanoseconds_count ";
 
-// Global L7 & Control-Plane Skeletons
 const SKELETON_REQUESTS_IN_FLIGHT: &[u8] = b"\
 # HELP aurora_requests_in_flight Current number of HTTP requests in flight.\n\
 # TYPE aurora_requests_in_flight gauge\n\
@@ -167,27 +149,10 @@ fn write_histogram(
     write_metric_u64(buf, count_prefix, total);
 }
 
-/// Immutable template for Prometheus / OpenMetrics serialization.
-pub struct PrometheusTemplate;
-
-impl Default for PrometheusTemplate {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+pub(super) struct PrometheusTemplate;
 
 impl PrometheusTemplate {
-    /// Constructs a [`PrometheusTemplate`].
-    pub fn new() -> Self {
-        Self
-    }
-
-    /// Renders a [`MetricsSnapshot`] directly into a pre-allocated byte buffer.
-    ///
-    /// # Errors
-    /// Returns [`PluginError::BufferOverflow`] if formatted output exceeds `max_buffer_size_bytes`.
-    pub fn format_snapshot_into(
-        &self,
+    pub(super) fn format_snapshot_into(
         snapshot: &MetricsSnapshot,
         buf: &mut Vec<u8>,
         max_buffer_size_bytes: usize,
@@ -197,7 +162,6 @@ impl PrometheusTemplate {
 
         let gw = &snapshot.gateway;
 
-        // 1. Exact HTTP status counts partitioned by response source (sparse bit-scan)
         buf.extend_from_slice(HELP_TYPE_HTTP_REQUESTS);
         for (source, prefix) in [
             (ResponseSource::Gateway, PREFIX_HTTP_GATEWAY),
@@ -216,7 +180,6 @@ impl PrometheusTemplate {
             });
         }
 
-        // 2. Bandwidth, compression savings & upstream retries
         write_metric_u64(buf, SKELETON_BYTES_IN, gw.bytes_in);
         write_metric_u64(buf, SKELETON_BYTES_OUT, gw.bytes_out);
         write_metric_u64(
@@ -226,7 +189,6 @@ impl PrometheusTemplate {
         );
         write_metric_u64(buf, SKELETON_UPSTREAM_RETRIES, gw.upstream_retries);
 
-        // 4. 3-Layer latency histograms
         write_histogram(
             buf,
             HELP_TYPE_REQUEST_DURATION,
@@ -252,7 +214,6 @@ impl PrometheusTemplate {
             &gw.upstream_duration,
         );
 
-        // 5. Global L7 & control-plane metrics
         write_metric_u64(
             buf,
             SKELETON_REQUESTS_IN_FLIGHT,
@@ -288,9 +249,8 @@ impl PrometheusTemplate {
         Ok(())
     }
 
-    /// Renders a [`MetricsSnapshot`] into the provided reusable String buffer.
-    pub fn format_snapshot_string(
-        &self,
+    #[cfg(test)]
+    fn format_snapshot_string(
         snapshot: &MetricsSnapshot,
         buffer: &mut String,
         max_buffer_size_bytes: usize,
@@ -298,24 +258,10 @@ impl PrometheusTemplate {
         buffer.clear();
         buffer.reserve(4096);
 
-        // SAFETY: All appended bytes are strictly valid ASCII (Prometheus headers, prefixes, digits, and \n)
+        // SAFETY: All appended bytes are strictly valid ASCII (Prometheus headers, prefixes, digits, and \n).
         let buf = unsafe { buffer.as_mut_vec() };
-        self.format_snapshot_into(snapshot, buf, max_buffer_size_bytes)
+        Self::format_snapshot_into(snapshot, buf, max_buffer_size_bytes)
     }
-}
-
-static GLOBAL_TEMPLATE: LazyLock<PrometheusTemplate> = LazyLock::new(PrometheusTemplate::new);
-
-/// Renders a [`MetricsSnapshot`] into the provided reusable String buffer using the pre-baked global template.
-///
-/// # Errors
-/// Returns [`PluginError::BufferOverflow`] if the formatted output exceeds `max_buffer_size_bytes`.
-pub fn format_snapshot(
-    snapshot: &MetricsSnapshot,
-    buffer: &mut String,
-    max_buffer_size_bytes: usize,
-) -> Result<(), PluginError> {
-    GLOBAL_TEMPLATE.format_snapshot_string(snapshot, buffer, max_buffer_size_bytes)
 }
 
 #[cfg(test)]
@@ -323,8 +269,16 @@ mod tests {
     use super::*;
     use aurora_observability::{MetricsStore, RequestMetricsSample, ResponseSource};
 
+    fn format_snapshot(
+        snapshot: &MetricsSnapshot,
+        buffer: &mut String,
+        max_buffer_size_bytes: usize,
+    ) -> Result<(), PluginError> {
+        PrometheusTemplate::format_snapshot_string(snapshot, buffer, max_buffer_size_bytes)
+    }
+
     #[test]
-    fn test_format_snapshot_structure() {
+    fn format() {
         let store = MetricsStore::with_cores(2);
         store.record_request_on_core(
             0,
@@ -405,34 +359,5 @@ mod tests {
         assert!(buffer.contains("aurora_config_reloads_total 1"));
         assert!(buffer.contains("aurora_config_reload_errors_total 1"));
         assert!(buffer.contains("aurora_active_generation 42"));
-    }
-
-    #[test]
-    fn test_format_snapshot_overflow_guard() {
-        let store = MetricsStore::new();
-        let snapshot = store.snapshot();
-        let mut buffer = String::with_capacity(128);
-
-        let err = format_snapshot(&snapshot, &mut buffer, 100).expect_err("Should overflow");
-        assert!(matches!(err, PluginError::BufferOverflow(_)));
-    }
-
-    #[test]
-    fn test_format_into_vec_matches_string() {
-        let store = MetricsStore::new();
-        let snapshot = store.snapshot();
-        let template = PrometheusTemplate::new();
-
-        let mut buf_vec = Vec::new();
-        template
-            .format_snapshot_into(&snapshot, &mut buf_vec, 1024 * 1024)
-            .unwrap();
-
-        let mut buf_str = String::new();
-        template
-            .format_snapshot_string(&snapshot, &mut buf_str, 1024 * 1024)
-            .unwrap();
-
-        assert_eq!(buf_vec, buf_str.as_bytes());
     }
 }

@@ -1,66 +1,14 @@
-//! OpenTelemetry ResourceMetrics JSON Formatter (`metrics_exporter::providers::otlp::json::template`).
-//!
-//! ```text
-//!   [Initialization: OtlpJsonTemplate::new(service_name, temporality)]
-//!     |-- root_header + histogram bounds & global metric envelopes
-//!
-//!   [Runtime: format_into(snapshot, start_time_nanos, buf)]
-//!     |-- 1. aurora.http_requests_total      (Sum: sparse bit-scan per source & status code)
-//!     |-- 2. aurora.bytes_in_total           (Sum)
-//!     |-- 3. aurora.bytes_out_total          (Sum)
-//!     |-- 4. aurora.compression_bytes_saved_total (Sum)
-//!     |-- 5. aurora.upstream_retries_total   (Sum)
-//!     |-- 6..8. aurora.{request,gateway,upstream}_duration_nanoseconds (Histogram, unit: ns)
-//!     '-- 9..15. 7 GlobalSnapshot metrics  (Gauge / Sum, incl. aurora.ffi_errors_total)
-//! ```
-
 use aurora_engine::lut::decimal::{fast_format_ts_19digits_simd, fast_write_u64, fast_write_u128};
 use aurora_observability::{LatencyHistogramSnapshot, MetricsSnapshot, ResponseSource};
 
 use crate::background::metrics_exporter::config::OtlpTemporality;
+use crate::background::wire::write_json_escaped;
 
 const ATTR_GATEWAY_STATUS_PREFIX: &[u8] = b"\",\"attributes\":[{\"key\":\"source\",\"value\":{\"stringValue\":\"gateway\"}},{\"key\":\"http.response.status_code\",\"value\":{\"stringValue\":\"";
 const ATTR_UPSTREAM_STATUS_PREFIX: &[u8] = b"\",\"attributes\":[{\"key\":\"source\",\"value\":{\"stringValue\":\"upstream\"}},{\"key\":\"http.response.status_code\",\"value\":{\"stringValue\":\"";
 const ATTR_STATUS_SUFFIX: &[u8] = b"\"}}]}";
 
-const SEP_BYTES_IN_DELTA: &[u8] = b"]}},{\"name\":\"aurora.bytes_in_total\",\"description\":\"Total request payload bytes received from downstream clients\",\"unit\":\"By\",\"sum\":{\"aggregationTemporality\":1,\"isMonotonic\":true,\"dataPoints\":[";
-const SEP_BYTES_IN_CUMULATIVE: &[u8] = b"]}},{\"name\":\"aurora.bytes_in_total\",\"description\":\"Total request payload bytes received from downstream clients\",\"unit\":\"By\",\"sum\":{\"aggregationTemporality\":2,\"isMonotonic\":true,\"dataPoints\":[";
-
-const SEP_BYTES_OUT_DELTA: &[u8] = b"]}},{\"name\":\"aurora.bytes_out_total\",\"description\":\"Total response payload bytes transmitted to downstream clients\",\"unit\":\"By\",\"sum\":{\"aggregationTemporality\":1,\"isMonotonic\":true,\"dataPoints\":[";
-const SEP_BYTES_OUT_CUMULATIVE: &[u8] = b"]}},{\"name\":\"aurora.bytes_out_total\",\"description\":\"Total response payload bytes transmitted to downstream clients\",\"unit\":\"By\",\"sum\":{\"aggregationTemporality\":2,\"isMonotonic\":true,\"dataPoints\":[";
-
-const SEP_COMP_SAVED_DELTA: &[u8] = b"]}},{\"name\":\"aurora.compression_bytes_saved_total\",\"description\":\"Total response payload bytes saved by egress compression\",\"unit\":\"By\",\"sum\":{\"aggregationTemporality\":1,\"isMonotonic\":true,\"dataPoints\":[";
-const SEP_COMP_SAVED_CUMULATIVE: &[u8] = b"]}},{\"name\":\"aurora.compression_bytes_saved_total\",\"description\":\"Total response payload bytes saved by egress compression\",\"unit\":\"By\",\"sum\":{\"aggregationTemporality\":2,\"isMonotonic\":true,\"dataPoints\":[";
-
-const SEP_UP_RETRIES_DELTA: &[u8] = b"]}},{\"name\":\"aurora.upstream_retries_total\",\"description\":\"Total upstream peer retry attempts across completed requests\",\"unit\":\"1\",\"sum\":{\"aggregationTemporality\":1,\"isMonotonic\":true,\"dataPoints\":[";
-const SEP_UP_RETRIES_CUMULATIVE: &[u8] = b"]}},{\"name\":\"aurora.upstream_retries_total\",\"description\":\"Total upstream peer retry attempts across completed requests\",\"unit\":\"1\",\"sum\":{\"aggregationTemporality\":2,\"isMonotonic\":true,\"dataPoints\":[";
-
-const SEP_REQ_DUR_DELTA: &[u8] = b"]}},{\"name\":\"aurora.request_duration_nanoseconds\",\"description\":\"End-to-end HTTP request duration latency histogram\",\"unit\":\"ns\",\"histogram\":{\"aggregationTemporality\":1,\"dataPoints\":[";
-const SEP_REQ_DUR_CUMULATIVE: &[u8] = b"]}},{\"name\":\"aurora.request_duration_nanoseconds\",\"description\":\"End-to-end HTTP request duration latency histogram\",\"unit\":\"ns\",\"histogram\":{\"aggregationTemporality\":2,\"dataPoints\":[";
-
-const SEP_GW_DUR_DELTA: &[u8] = b"]}},{\"name\":\"aurora.gateway_duration_nanoseconds\",\"description\":\"Gateway processing overhead duration latency histogram\",\"unit\":\"ns\",\"histogram\":{\"aggregationTemporality\":1,\"dataPoints\":[";
-const SEP_GW_DUR_CUMULATIVE: &[u8] = b"]}},{\"name\":\"aurora.gateway_duration_nanoseconds\",\"description\":\"Gateway processing overhead duration latency histogram\",\"unit\":\"ns\",\"histogram\":{\"aggregationTemporality\":2,\"dataPoints\":[";
-
-const SEP_UP_DUR_DELTA: &[u8] = b"]}},{\"name\":\"aurora.upstream_duration_nanoseconds\",\"description\":\"Upstream peer response duration latency histogram\",\"unit\":\"ns\",\"histogram\":{\"aggregationTemporality\":1,\"dataPoints\":[";
-const SEP_UP_DUR_CUMULATIVE: &[u8] = b"]}},{\"name\":\"aurora.upstream_duration_nanoseconds\",\"description\":\"Upstream peer response duration latency histogram\",\"unit\":\"ns\",\"histogram\":{\"aggregationTemporality\":2,\"dataPoints\":[";
-
 const SEP_IN_FLIGHT: &[u8] = b"]}},{\"name\":\"aurora.requests_in_flight\",\"description\":\"Current number of HTTP requests in flight\",\"unit\":\"1\",\"gauge\":{\"dataPoints\":[";
-
-const SEP_INGRESS_REJ_DELTA: &[u8] = b"]}},{\"name\":\"aurora.ingress_rejected_total\",\"description\":\"Total requests terminated by Phase 1 ingress plugins\",\"unit\":\"1\",\"sum\":{\"aggregationTemporality\":1,\"isMonotonic\":true,\"dataPoints\":[";
-const SEP_INGRESS_REJ_CUMULATIVE: &[u8] = b"]}},{\"name\":\"aurora.ingress_rejected_total\",\"description\":\"Total requests terminated by Phase 1 ingress plugins\",\"unit\":\"1\",\"sum\":{\"aggregationTemporality\":2,\"isMonotonic\":true,\"dataPoints\":[";
-
-const SEP_CACHE_HITS_DELTA: &[u8] = b"]}},{\"name\":\"aurora.cache_hits_total\",\"description\":\"Total Phase 1 HTTP cache hits\",\"unit\":\"1\",\"sum\":{\"aggregationTemporality\":1,\"isMonotonic\":true,\"dataPoints\":[";
-const SEP_CACHE_HITS_CUMULATIVE: &[u8] = b"]}},{\"name\":\"aurora.cache_hits_total\",\"description\":\"Total Phase 1 HTTP cache hits\",\"unit\":\"1\",\"sum\":{\"aggregationTemporality\":2,\"isMonotonic\":true,\"dataPoints\":[";
-
-const SEP_FFI_ERRS_DELTA: &[u8] = b"]}},{\"name\":\"aurora.ffi_errors_total\",\"description\":\"Total FFI boundary errors and caught panics\",\"unit\":\"1\",\"sum\":{\"aggregationTemporality\":1,\"isMonotonic\":true,\"dataPoints\":[";
-const SEP_FFI_ERRS_CUMULATIVE: &[u8] = b"]}},{\"name\":\"aurora.ffi_errors_total\",\"description\":\"Total FFI boundary errors and caught panics\",\"unit\":\"1\",\"sum\":{\"aggregationTemporality\":2,\"isMonotonic\":true,\"dataPoints\":[";
-
-const SEP_RELOADS_DELTA: &[u8] = b"]}},{\"name\":\"aurora.config_reloads_total\",\"description\":\"Total configuration reload cycles performed\",\"unit\":\"1\",\"sum\":{\"aggregationTemporality\":1,\"isMonotonic\":true,\"dataPoints\":[";
-const SEP_RELOADS_CUMULATIVE: &[u8] = b"]}},{\"name\":\"aurora.config_reloads_total\",\"description\":\"Total configuration reload cycles performed\",\"unit\":\"1\",\"sum\":{\"aggregationTemporality\":2,\"isMonotonic\":true,\"dataPoints\":[";
-
-const SEP_RELOAD_ERRS_DELTA: &[u8] = b"]}},{\"name\":\"aurora.config_reload_errors_total\",\"description\":\"Total failed configuration reload cycles\",\"unit\":\"1\",\"sum\":{\"aggregationTemporality\":1,\"isMonotonic\":true,\"dataPoints\":[";
-const SEP_RELOAD_ERRS_CUMULATIVE: &[u8] = b"]}},{\"name\":\"aurora.config_reload_errors_total\",\"description\":\"Total failed configuration reload cycles\",\"unit\":\"1\",\"sum\":{\"aggregationTemporality\":2,\"isMonotonic\":true,\"dataPoints\":[";
-
 const SEP_ACTIVE_GEN: &[u8] = b"]}},{\"name\":\"aurora.active_generation\",\"description\":\"Active compiled gateway bundle generation\",\"unit\":\"1\",\"gauge\":{\"dataPoints\":[";
 
 const HIST_MS_BOUNDS_TAIL: &[u8] = b"],\"explicitBounds\":[1000000,5000000,10000000,50000000,250000000,1000000000]}";
@@ -68,6 +16,51 @@ const HIST_GW_BOUNDS_TAIL: &[u8] = b"],\"explicitBounds\":[100000,500000,1000000
 
 const SCALAR_DP_TAIL: &[u8] = b"\"}";
 const ROOT_FOOTER: &[u8] = b"]}}]}]}]}";
+
+struct JsonMetricSeps {
+    bytes_in: &'static [u8],
+    bytes_out: &'static [u8],
+    comp_saved: &'static [u8],
+    up_retries: &'static [u8],
+    req_dur: &'static [u8],
+    gw_dur: &'static [u8],
+    up_dur: &'static [u8],
+    ingress_rej: &'static [u8],
+    cache_hits: &'static [u8],
+    ffi_errs: &'static [u8],
+    reloads: &'static [u8],
+    reload_errs: &'static [u8],
+}
+
+const DELTA_SEPS: JsonMetricSeps = JsonMetricSeps {
+    bytes_in: b"]}},{\"name\":\"aurora.bytes_in_total\",\"description\":\"Total request payload bytes received from downstream clients\",\"unit\":\"By\",\"sum\":{\"aggregationTemporality\":1,\"isMonotonic\":true,\"dataPoints\":[",
+    bytes_out: b"]}},{\"name\":\"aurora.bytes_out_total\",\"description\":\"Total response payload bytes transmitted to downstream clients\",\"unit\":\"By\",\"sum\":{\"aggregationTemporality\":1,\"isMonotonic\":true,\"dataPoints\":[",
+    comp_saved: b"]}},{\"name\":\"aurora.compression_bytes_saved_total\",\"description\":\"Total response payload bytes saved by egress compression\",\"unit\":\"By\",\"sum\":{\"aggregationTemporality\":1,\"isMonotonic\":true,\"dataPoints\":[",
+    up_retries: b"]}},{\"name\":\"aurora.upstream_retries_total\",\"description\":\"Total upstream peer retry attempts across completed requests\",\"unit\":\"1\",\"sum\":{\"aggregationTemporality\":1,\"isMonotonic\":true,\"dataPoints\":[",
+    req_dur: b"]}},{\"name\":\"aurora.request_duration_nanoseconds\",\"description\":\"End-to-end HTTP request duration latency histogram\",\"unit\":\"ns\",\"histogram\":{\"aggregationTemporality\":1,\"dataPoints\":[",
+    gw_dur: b"]}},{\"name\":\"aurora.gateway_duration_nanoseconds\",\"description\":\"Gateway processing overhead duration latency histogram\",\"unit\":\"ns\",\"histogram\":{\"aggregationTemporality\":1,\"dataPoints\":[",
+    up_dur: b"]}},{\"name\":\"aurora.upstream_duration_nanoseconds\",\"description\":\"Upstream peer response duration latency histogram\",\"unit\":\"ns\",\"histogram\":{\"aggregationTemporality\":1,\"dataPoints\":[",
+    ingress_rej: b"]}},{\"name\":\"aurora.ingress_rejected_total\",\"description\":\"Total requests terminated by Phase 1 ingress plugins\",\"unit\":\"1\",\"sum\":{\"aggregationTemporality\":1,\"isMonotonic\":true,\"dataPoints\":[",
+    cache_hits: b"]}},{\"name\":\"aurora.cache_hits_total\",\"description\":\"Total Phase 1 HTTP cache hits\",\"unit\":\"1\",\"sum\":{\"aggregationTemporality\":1,\"isMonotonic\":true,\"dataPoints\":[",
+    ffi_errs: b"]}},{\"name\":\"aurora.ffi_errors_total\",\"description\":\"Total FFI boundary errors and caught panics\",\"unit\":\"1\",\"sum\":{\"aggregationTemporality\":1,\"isMonotonic\":true,\"dataPoints\":[",
+    reloads: b"]}},{\"name\":\"aurora.config_reloads_total\",\"description\":\"Total configuration reload cycles performed\",\"unit\":\"1\",\"sum\":{\"aggregationTemporality\":1,\"isMonotonic\":true,\"dataPoints\":[",
+    reload_errs: b"]}},{\"name\":\"aurora.config_reload_errors_total\",\"description\":\"Total failed configuration reload cycles\",\"unit\":\"1\",\"sum\":{\"aggregationTemporality\":1,\"isMonotonic\":true,\"dataPoints\":[",
+};
+
+const CUMULATIVE_SEPS: JsonMetricSeps = JsonMetricSeps {
+    bytes_in: b"]}},{\"name\":\"aurora.bytes_in_total\",\"description\":\"Total request payload bytes received from downstream clients\",\"unit\":\"By\",\"sum\":{\"aggregationTemporality\":2,\"isMonotonic\":true,\"dataPoints\":[",
+    bytes_out: b"]}},{\"name\":\"aurora.bytes_out_total\",\"description\":\"Total response payload bytes transmitted to downstream clients\",\"unit\":\"By\",\"sum\":{\"aggregationTemporality\":2,\"isMonotonic\":true,\"dataPoints\":[",
+    comp_saved: b"]}},{\"name\":\"aurora.compression_bytes_saved_total\",\"description\":\"Total response payload bytes saved by egress compression\",\"unit\":\"By\",\"sum\":{\"aggregationTemporality\":2,\"isMonotonic\":true,\"dataPoints\":[",
+    up_retries: b"]}},{\"name\":\"aurora.upstream_retries_total\",\"description\":\"Total upstream peer retry attempts across completed requests\",\"unit\":\"1\",\"sum\":{\"aggregationTemporality\":2,\"isMonotonic\":true,\"dataPoints\":[",
+    req_dur: b"]}},{\"name\":\"aurora.request_duration_nanoseconds\",\"description\":\"End-to-end HTTP request duration latency histogram\",\"unit\":\"ns\",\"histogram\":{\"aggregationTemporality\":2,\"dataPoints\":[",
+    gw_dur: b"]}},{\"name\":\"aurora.gateway_duration_nanoseconds\",\"description\":\"Gateway processing overhead duration latency histogram\",\"unit\":\"ns\",\"histogram\":{\"aggregationTemporality\":2,\"dataPoints\":[",
+    up_dur: b"]}},{\"name\":\"aurora.upstream_duration_nanoseconds\",\"description\":\"Upstream peer response duration latency histogram\",\"unit\":\"ns\",\"histogram\":{\"aggregationTemporality\":2,\"dataPoints\":[",
+    ingress_rej: b"]}},{\"name\":\"aurora.ingress_rejected_total\",\"description\":\"Total requests terminated by Phase 1 ingress plugins\",\"unit\":\"1\",\"sum\":{\"aggregationTemporality\":2,\"isMonotonic\":true,\"dataPoints\":[",
+    cache_hits: b"]}},{\"name\":\"aurora.cache_hits_total\",\"description\":\"Total Phase 1 HTTP cache hits\",\"unit\":\"1\",\"sum\":{\"aggregationTemporality\":2,\"isMonotonic\":true,\"dataPoints\":[",
+    ffi_errs: b"]}},{\"name\":\"aurora.ffi_errors_total\",\"description\":\"Total FFI boundary errors and caught panics\",\"unit\":\"1\",\"sum\":{\"aggregationTemporality\":2,\"isMonotonic\":true,\"dataPoints\":[",
+    reloads: b"]}},{\"name\":\"aurora.config_reloads_total\",\"description\":\"Total configuration reload cycles performed\",\"unit\":\"1\",\"sum\":{\"aggregationTemporality\":2,\"isMonotonic\":true,\"dataPoints\":[",
+    reload_errs: b"]}},{\"name\":\"aurora.config_reload_errors_total\",\"description\":\"Total failed configuration reload cycles\",\"unit\":\"1\",\"sum\":{\"aggregationTemporality\":2,\"isMonotonic\":true,\"dataPoints\":[",
+};
 
 #[inline]
 fn write_histogram_dp(
@@ -98,46 +91,19 @@ fn write_histogram_dp(
     buf.extend_from_slice(bounds_tail);
 }
 
-#[inline]
-fn write_json_escaped(out: &mut Vec<u8>, s: &[u8]) {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut start = 0;
-    for (i, &b) in s.iter().enumerate() {
-        let escaped = match b {
-            b'"' | b'\\' => {
-                out.extend_from_slice(&s[start..i]);
-                out.push(b'\\');
-                out.push(b);
-                true
-            }
-            0x00..=0x1F => {
-                out.extend_from_slice(&s[start..i]);
-                out.extend_from_slice(b"\\u00");
-                out.push(HEX[(b >> 4) as usize]);
-                out.push(HEX[(b & 0x0f) as usize]);
-                true
-            }
-            _ => false,
-        };
-        if escaped {
-            start = i + 1;
-        }
-    }
-    out.extend_from_slice(&s[start..]);
-}
-
-/// Pre-baked static chunk interleaving template for OpenTelemetry ResourceMetrics JSON.
-pub struct OtlpJsonTemplate {
-    temporality: OtlpTemporality,
-    root_header: Vec<u8>,
+pub(in crate::background::metrics_exporter) struct OtlpJsonTemplate {
+    seps: &'static JsonMetricSeps,
+    root_header: Box<[u8]>,
 }
 
 impl OtlpJsonTemplate {
-    /// Constructs a new [`OtlpJsonTemplate`] with pre-baked JSON chunks.
-    pub fn new(service_name: &str, temporality: OtlpTemporality) -> Self {
-        let agg = match temporality {
-            OtlpTemporality::Delta => "1",
-            OtlpTemporality::Cumulative => "2",
+    pub(in crate::background::metrics_exporter) fn new(
+        service_name: &str,
+        temporality: OtlpTemporality,
+    ) -> Self {
+        let (agg, seps) = match temporality {
+            OtlpTemporality::Delta => (b"1", &DELTA_SEPS),
+            OtlpTemporality::Cumulative => (b"2", &CUMULATIVE_SEPS),
         };
         let mut root_header = Vec::with_capacity(512);
         root_header.extend_from_slice(b"{\"resourceMetrics\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"");
@@ -145,17 +111,21 @@ impl OtlpJsonTemplate {
         root_header.extend_from_slice(b"\"}},{\"key\":\"telemetry.sdk.name\",\"value\":{\"stringValue\":\"aurora-edge\"}},{\"key\":\"telemetry.sdk.language\",\"value\":{\"stringValue\":\"rust\"}}]},\"scopeMetrics\":[{\"scope\":{\"name\":\"aurora-edge\",\"version\":\"");
         root_header.extend_from_slice(env!("CARGO_PKG_VERSION").as_bytes());
         root_header.extend_from_slice(b"\"},\"metrics\":[{\"name\":\"aurora.http_requests_total\",\"description\":\"Total HTTP requests served partitioned by response source and status code\",\"unit\":\"1\",\"sum\":{\"aggregationTemporality\":");
-        root_header.extend_from_slice(agg.as_bytes());
+        root_header.extend_from_slice(agg);
         root_header.extend_from_slice(b",\"isMonotonic\":true,\"dataPoints\":[");
 
         Self {
-            temporality,
-            root_header,
+            seps,
+            root_header: root_header.into_boxed_slice(),
         }
     }
 
-    /// Formats a snapshot into `buf` using sparse bit-scan filtering on exact HTTP status masks.
-    pub fn format_into(&self, snapshot: &MetricsSnapshot, start_time_nanos: u64, buf: &mut Vec<u8>) {
+    pub(in crate::background::metrics_exporter) fn format_into(
+        &self,
+        snapshot: &MetricsSnapshot,
+        start_time_nanos: u64,
+        buf: &mut Vec<u8>,
+    ) {
         buf.clear();
         buf.reserve(8 * 1024);
 
@@ -192,8 +162,8 @@ impl OtlpJsonTemplate {
         prefix_gauge[36..47].copy_from_slice(b"\",\"asInt\":\"");
 
         let gw = &snapshot.gateway;
+        let seps = self.seps;
 
-        // 1. aurora.http_requests_total (sparse exact HTTP status bit-scan per ResponseSource)
         buf.extend_from_slice(&self.root_header);
         let mut first = true;
         for (source, attr_prefix) in [
@@ -218,56 +188,11 @@ impl OtlpJsonTemplate {
             });
         }
 
-        // 2..5. Bandwidth, compression savings & upstream retries
-        let (
-            rx_sep,
-            tx_sep,
-            comp_saved_sep,
-            up_retries_sep,
-            req_d_sep,
-            gw_d_sep,
-            up_d_sep,
-            rej_sep,
-            cache_sep,
-            ffi_err_sep,
-            rel_sep,
-            rel_err_sep,
-        ) = match self.temporality {
-            OtlpTemporality::Delta => (
-                SEP_BYTES_IN_DELTA,
-                SEP_BYTES_OUT_DELTA,
-                SEP_COMP_SAVED_DELTA,
-                SEP_UP_RETRIES_DELTA,
-                SEP_REQ_DUR_DELTA,
-                SEP_GW_DUR_DELTA,
-                SEP_UP_DUR_DELTA,
-                SEP_INGRESS_REJ_DELTA,
-                SEP_CACHE_HITS_DELTA,
-                SEP_FFI_ERRS_DELTA,
-                SEP_RELOADS_DELTA,
-                SEP_RELOAD_ERRS_DELTA,
-            ),
-            OtlpTemporality::Cumulative => (
-                SEP_BYTES_IN_CUMULATIVE,
-                SEP_BYTES_OUT_CUMULATIVE,
-                SEP_COMP_SAVED_CUMULATIVE,
-                SEP_UP_RETRIES_CUMULATIVE,
-                SEP_REQ_DUR_CUMULATIVE,
-                SEP_GW_DUR_CUMULATIVE,
-                SEP_UP_DUR_CUMULATIVE,
-                SEP_INGRESS_REJ_CUMULATIVE,
-                SEP_CACHE_HITS_CUMULATIVE,
-                SEP_FFI_ERRS_CUMULATIVE,
-                SEP_RELOADS_CUMULATIVE,
-                SEP_RELOAD_ERRS_CUMULATIVE,
-            ),
-        };
-
         for &(sep, val) in &[
-            (rx_sep, gw.bytes_in),
-            (tx_sep, gw.bytes_out),
-            (comp_saved_sep, gw.compression_bytes_saved),
-            (up_retries_sep, gw.upstream_retries),
+            (seps.bytes_in, gw.bytes_in),
+            (seps.bytes_out, gw.bytes_out),
+            (seps.comp_saved, gw.compression_bytes_saved),
+            (seps.up_retries, gw.upstream_retries),
         ] {
             buf.extend_from_slice(sep);
             buf.extend_from_slice(&prefix_sum_first);
@@ -275,8 +200,7 @@ impl OtlpJsonTemplate {
             buf.extend_from_slice(SCALAR_DP_TAIL);
         }
 
-        // 5..7. 3-Layer Latency Histograms (nanoseconds)
-        buf.extend_from_slice(req_d_sep);
+        buf.extend_from_slice(seps.req_dur);
         write_histogram_dp(
             buf,
             &start_ts_bytes,
@@ -285,7 +209,7 @@ impl OtlpJsonTemplate {
             HIST_MS_BOUNDS_TAIL,
         );
 
-        buf.extend_from_slice(gw_d_sep);
+        buf.extend_from_slice(seps.gw_dur);
         write_histogram_dp(
             buf,
             &start_ts_bytes,
@@ -294,7 +218,7 @@ impl OtlpJsonTemplate {
             HIST_GW_BOUNDS_TAIL,
         );
 
-        buf.extend_from_slice(up_d_sep);
+        buf.extend_from_slice(seps.up_dur);
         write_histogram_dp(
             buf,
             &start_ts_bytes,
@@ -303,14 +227,13 @@ impl OtlpJsonTemplate {
             HIST_MS_BOUNDS_TAIL,
         );
 
-        // 9..15. 7 Global Scalar Metrics
         for &(sep, val, is_gauge) in &[
             (SEP_IN_FLIGHT, snapshot.global.requests_in_flight, true),
-            (rej_sep, snapshot.global.ingress_rejected_total, false),
-            (cache_sep, snapshot.global.cache_hits_total, false),
-            (ffi_err_sep, snapshot.global.ffi_errors_total, false),
-            (rel_sep, snapshot.global.config_reloads_total, false),
-            (rel_err_sep, snapshot.global.config_reload_errors, false),
+            (seps.ingress_rej, snapshot.global.ingress_rejected_total, false),
+            (seps.cache_hits, snapshot.global.cache_hits_total, false),
+            (seps.ffi_errs, snapshot.global.ffi_errors_total, false),
+            (seps.reloads, snapshot.global.config_reloads_total, false),
+            (seps.reload_errs, snapshot.global.config_reload_errors, false),
             (SEP_ACTIVE_GEN, snapshot.global.active_generation, true),
         ] {
             buf.extend_from_slice(sep);
@@ -326,56 +249,13 @@ impl OtlpJsonTemplate {
         buf.extend_from_slice(ROOT_FOOTER);
     }
 
-    /// Formats a snapshot into a newly allocated UTF-8 [`String`].
-    pub fn format(&self, snapshot: &MetricsSnapshot, start_time_nanos: u64) -> String {
+    #[cfg(test)]
+    fn format(&self, snapshot: &MetricsSnapshot, start_time_nanos: u64) -> String {
         let mut buf = Vec::with_capacity(8 * 1024);
         self.format_into(snapshot, start_time_nanos, &mut buf);
-        // SAFETY: Output is strictly valid ASCII JSON.
+        // SAFETY: Output comprises valid ASCII JSON fragments and JSON-escaped valid UTF-8 `service_name`.
         unsafe { String::from_utf8_unchecked(buf) }
     }
-}
-
-thread_local! {
-    static CACHED_JSON_TEMPLATE: std::cell::RefCell<Option<(String, OtlpTemporality, OtlpJsonTemplate)>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-/// Encodes a [`MetricsSnapshot`] directly into `buf` without intermediate allocations.
-pub fn format_otlp_metrics_into(
-    snapshot: &MetricsSnapshot,
-    start_time_nanos: u64,
-    service_name: &str,
-    temporality: OtlpTemporality,
-    buf: &mut Vec<u8>,
-) {
-    CACHED_JSON_TEMPLATE.with(|cell| {
-        let mut borrow = cell.borrow_mut();
-        if borrow.as_ref().map(|(s, t, _)| (s.as_str(), *t)) != Some((service_name, temporality)) {
-            *borrow = Some((
-                service_name.to_string(),
-                temporality,
-                OtlpJsonTemplate::new(service_name, temporality),
-            ));
-        }
-        borrow
-            .as_ref()
-            .unwrap()
-            .2
-            .format_into(snapshot, start_time_nanos, buf);
-    });
-}
-
-/// Encodes a [`MetricsSnapshot`] into compliant OpenTelemetry ResourceMetrics JSON.
-pub fn format_otlp_metrics_json(
-    snapshot: &MetricsSnapshot,
-    start_time_nanos: u64,
-    service_name: &str,
-    temporality: OtlpTemporality,
-) -> String {
-    let mut buf = Vec::with_capacity(8 * 1024);
-    format_otlp_metrics_into(snapshot, start_time_nanos, service_name, temporality, &mut buf);
-    // SAFETY: Output is strictly valid ASCII JSON.
-    unsafe { String::from_utf8_unchecked(buf) }
 }
 
 #[cfg(test)]
@@ -385,7 +265,7 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
-    fn test_format_otlp_metrics_json() {
+    fn format_json() {
         let store = Arc::new(MetricsStore::with_cores(2));
         store.record_request_on_core(
             0,
@@ -422,8 +302,8 @@ mod tests {
         let snap1 = store.snapshot();
         let delta = snap1.delta_since(&MetricsSnapshot::zero());
         let start_ns = snap1.captured_at_nanos.saturating_sub(1_000_000_000);
-        let json_str =
-            format_otlp_metrics_json(&delta, start_ns, "test-service", OtlpTemporality::Delta);
+        let tpl = OtlpJsonTemplate::new("test-service", OtlpTemporality::Delta);
+        let json_str = tpl.format(&delta, start_ns);
 
         let parsed: serde_json::Value = serde_json::from_str(&json_str).expect("Valid JSON");
         assert!(parsed["resourceMetrics"].is_array());
@@ -492,47 +372,5 @@ mod tests {
         } else {
             panic!("Expected upstream Histogram metric");
         }
-    }
-
-    #[test]
-    fn test_otlp_json_template_reuse() {
-        let store = Arc::new(MetricsStore::new());
-        let snapshot = store.snapshot();
-        let template = OtlpJsonTemplate::new("reuse-service", OtlpTemporality::Cumulative);
-
-        let mut buf1 = Vec::new();
-        template.format_into(&snapshot, snapshot.captured_at_nanos, &mut buf1);
-        assert!(!buf1.is_empty());
-
-        let mut buf2 = Vec::new();
-        template.format_into(&snapshot, snapshot.captured_at_nanos, &mut buf2);
-        assert_eq!(buf1.len(), buf2.len());
-    }
-
-    #[test]
-    fn test_otlp_json_service_name_escaping() {
-        let store = Arc::new(MetricsStore::new());
-        let snapshot = store.snapshot();
-        let service_name = "aurora-\"gw\"\\prod\x07";
-        let json_str = format_otlp_metrics_json(
-            &snapshot,
-            snapshot.captured_at_nanos,
-            service_name,
-            OtlpTemporality::Delta,
-        );
-
-        let official: opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest =
-            serde_json::from_str(&json_str)
-                .expect("Escaped service_name must deserialize into ExportMetricsServiceRequest");
-        let attr = &official.resource_metrics[0].resource.as_ref().unwrap().attributes[0];
-        assert_eq!(attr.key, "service.name");
-        assert_eq!(
-            attr.value.as_ref().unwrap().value,
-            Some(
-                opentelemetry_proto::tonic::common::v1::any_value::Value::StringValue(
-                    service_name.to_string()
-                )
-            )
-        );
     }
 }

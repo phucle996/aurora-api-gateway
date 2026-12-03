@@ -1,17 +1,13 @@
-//! OpenTelemetry ResourceMetrics Protobuf Message Models (`otlp_metrics_exporter::proto::model`).
-//!
-//! Compliant OpenTelemetry binary Protocol Buffers definitions matching:
-//! `opentelemetry.proto.collector.metrics.v1.ExportMetricsServiceRequest`
-
 use prost::Message;
 
-/// Root export request for OpenTelemetry Metrics Service.
+#[cfg(test)]
 #[derive(Clone, PartialEq, Message)]
 pub struct ExportMetricsServiceRequest {
     #[prost(message, repeated, tag = "1")]
     pub resource_metrics: Vec<ResourceMetrics>,
 }
 
+#[cfg(test)]
 #[derive(Clone, PartialEq, Message)]
 pub struct ResourceMetrics {
     #[prost(message, optional, tag = "1")]
@@ -135,13 +131,13 @@ pub mod any_value {
     #[derive(Clone, PartialEq, Oneof)]
     pub enum Value {
         #[prost(string, tag = "1")]
-        StringValue(String),
+        String(String),
         #[prost(bool, tag = "2")]
-        BoolValue(bool),
+        Bool(bool),
         #[prost(int64, tag = "3")]
-        IntValue(i64),
+        Int(i64),
         #[prost(double, tag = "4")]
-        DoubleValue(f64),
+        Double(f64),
     }
 }
 
@@ -151,7 +147,7 @@ impl KeyValue {
         Self {
             key: key.into(),
             value: Some(AnyValue {
-                value: Some(any_value::Value::StringValue(val.into())),
+                value: Some(any_value::Value::String(val.into())),
             }),
         }
     }

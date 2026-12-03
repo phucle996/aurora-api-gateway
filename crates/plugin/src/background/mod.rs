@@ -1,21 +1,3 @@
-//! Background Execution Stage Plugins (`BackgroundPlugin`).
-//!
-//! ```text
-//!   Scheduling Planes:
-//!   ├── BackgroundPlane::Shadow      ──► aurora-shadow-{i} (SCHED_IDLE)
-//!   │     ├── log_exporter           ──► local streams + ETP log targets
-//!   │     ├── metrics_exporter       ──► Prometheus pull scrape + ETP push targets
-//!   │     └── trace_exporter         ──► ETP distributed span targets (OTLP)
-//!   └── BackgroundPlane::Management  ──► aurora-supervisor (SCHED_OTHER, unpinned)
-//!         └── health_probe           ──► local liveness / readiness HTTP endpoint + watchdog
-//! ```
-//!
-//! # Strict Architectural Invariants
-//! - **Background-Only**: Background plugins MUST NEVER bind or poll client traffic sockets.
-//! - **Non-blocking Telemetry**: Telemetry is extracted via lock-free atomic snapshots
-//!   (`MetricsStore::snapshot`) and SPSC record rings (`TelemetryStore`), guaranteeing zero write
-//!   contention on Data Plane worker hot paths.
-
 use std::sync::Arc;
 use tokio::sync::watch;
 
@@ -27,6 +9,10 @@ pub mod health_probe;
 pub mod log_exporter;
 pub mod metrics_exporter;
 pub mod trace_exporter;
+mod wire;
+
+#[cfg(test)]
+pub(super) static TEST_ROUTE_CATALOG_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 pub use crate::config::OutboundTlsConfig;
 pub use health_probe::{HealthProbeConfig, HealthProbePlugin, HealthState};

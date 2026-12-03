@@ -49,3 +49,8 @@ Apply Linux kernel and NGINX systems engineering discipline across all compiled 
   - `SAFETY:` — mandatory on unsafe operations, proving the exact preconditions preventing undefined behavior.
   - `HOTFIX:` — mandatory on deferred non-native workarounds, stating why a native fix is deferred and the exact condition to remove it.
   - `QUIRK:` — external protocol, kernel, library, or hardware oddities where seemingly redundant or unusual code must not be removed or reordered.
+
+## 10. Lean Function-Proof Tests & Zero Test Bloat
+- Unit tests exist strictly to prove the core contract of a function; write concise tests focused on the function itself rather than proliferating per-edge-case or per-scenario tests.
+- Keep test function names short and direct (e.g., `format_json`, `encode_proto`, `sign_put`, `validate_config`), never long sentence-style descriptions.
+- Tests written to reproduce or verify a bug fix are temporary: write them to confirm the fix, then delete them afterward instead of letting regression tests accumulate and bloat the codebase.

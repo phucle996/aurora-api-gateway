@@ -1,28 +1,26 @@
-//! Elasticsearch / OpenSearch Access Log Provider (`log_exporter::providers::elasticsearch`).
-
-pub mod format;
-pub mod wire;
+mod format;
+mod wire;
 
 use std::io::Write;
 use std::sync::Arc;
 use std::time::Duration;
 
-use flate2::Compression;
-use flate2::write::GzEncoder;
 use aurora_etp::EtpInstance;
 use aurora_observability::TelemetryBatch;
+use flate2::Compression;
+use flate2::write::GzEncoder;
 
 use crate::background::log_exporter::config::{ElasticsearchTargetConfig, EsCompression};
 use crate::error::PluginError;
 
 use self::format::{format_bulk_ndjson, prebake_bulk_action_line};
 
-pub struct ElasticsearchLogProvider {
-    pub etp: Arc<EtpInstance>,
-    pub compression: EsCompression,
-    pub max_drain_batches: usize,
-    pub flush_interval_ms: u64,
-    pub request_timeout: Duration,
+pub(in crate::background::log_exporter) struct ElasticsearchLogProvider {
+    etp: Arc<EtpInstance>,
+    compression: EsCompression,
+    pub(in crate::background::log_exporter) max_drain_batches: usize,
+    pub(in crate::background::log_exporter) flush_interval_ms: u64,
+    request_timeout: Duration,
     prebaked_head_prefix: Vec<u8>,
     prebaked_action: Vec<u8>,
     head_buf: Vec<u8>,
@@ -32,7 +30,10 @@ pub struct ElasticsearchLogProvider {
 }
 
 impl ElasticsearchLogProvider {
-    pub fn new(etp: Arc<EtpInstance>, cfg: &ElasticsearchTargetConfig) -> Result<Self, PluginError> {
+    pub(in crate::background::log_exporter) fn new(
+        etp: Arc<EtpInstance>,
+        cfg: &ElasticsearchTargetConfig,
+    ) -> Result<Self, PluginError> {
         let etp_cfg = etp.elasticsearch_config()?;
         let index = match cfg.index.trim() {
             "" => etp_cfg
@@ -43,7 +44,7 @@ impl ElasticsearchLogProvider {
                 .unwrap_or("velda-logs"),
             explicit => explicit,
         };
-        let prebaked_head_prefix = wire::bake_bulk_prefix(&etp_cfg, cfg);
+        let prebaked_head_prefix = wire::bake_bulk_prefix(etp_cfg, cfg)?;
         let prebaked_action = prebake_bulk_action_line(cfg.op_type, index);
         let head_cap = prebaked_head_prefix.len() + 32;
 
@@ -57,16 +58,16 @@ impl ElasticsearchLogProvider {
             prebaked_action,
             head_buf: Vec::with_capacity(head_cap),
             payload_buf: Vec::with_capacity(128 * 1024),
-            compress_buf: Vec::with_capacity(64 * 1024),
+            compress_buf: Vec::new(),
             resp_buf: Vec::with_capacity(1024),
         })
     }
 
-    pub fn name(&self) -> &'static str {
+    pub(in crate::background::log_exporter) fn name(&self) -> &'static str {
         "elasticsearch"
     }
 
-    pub async fn flush_batches(
+    pub(in crate::background::log_exporter) async fn flush_batches(
         &mut self,
         batches: &[TelemetryBatch],
     ) -> Result<usize, PluginError> {

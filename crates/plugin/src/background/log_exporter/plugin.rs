@@ -1,30 +1,10 @@
-//! Access Log Exporter Shadow Worker Coordinator (`log_exporter::plugin`).
-//!
-//! ```text
-//!   LogExporterPlugin (targets: [Local | Etp])
-//!         │
-//!         ├─► etp_ids()    ──► collects every target's etp_id (mode == "etp")
-//!         ├─► attach_etp() ──► resolves matching targets by instance.id + EtpBackend
-//!         │
-//!         └─► run(shutdown) ──► spawns JoinSet of run_target_loop per target
-//!               │
-//!               └─► run_target_loop(mut provider):
-//!                     ├─► provider.prepare().await
-//!                     └─► tick / shutdown select loop:
-//!                           ├─ in 30s cooldown? ──► drain & discard batches (RAM guard)
-//!                           └─ drain_batches() -> provider.flush_batches(&batches)
-//!                                 ├─ Ok(n)  ──► ++shipped_records, reset failures
-//!                                 └─ Err(e) ──► ++failed_pushes -> 30s cooldown (> 10)
-//! ```
-
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use tokio::sync::watch;
-use tokio::task::JoinSet;
 use aurora_etp::EtpInstance;
 use aurora_observability::{TelemetryStore, global_telemetry_store};
+use tokio::sync::watch;
+use tokio::task::JoinSet;
 
 use super::config::{EtpLogTargetConfig, LocalLogTargetConfig, LogExporterConfig, LogTargetConfig};
 use super::providers::{EtpLogAttachment, LogProvider};
@@ -41,23 +21,17 @@ enum TargetSlot {
     },
 }
 
-/// Consolidated Access Log Exporter Background Plugin (`log_exporter`).
 pub struct LogExporterPlugin {
     pub id: String,
-    pub config: LogExporterConfig,
     slots: Vec<TargetSlot>,
     pub telemetry_store: Arc<TelemetryStore>,
-    pub shipped_records: Arc<AtomicU64>,
-    pub failed_pushes: Arc<AtomicU64>,
 }
 
 impl LogExporterPlugin {
-    /// Constructs a new `log_exporter` bound to the global [`TelemetryStore`].
     pub fn new(id: impl Into<String>, config: LogExporterConfig) -> Result<Self, PluginError> {
         Self::with_store(id, config, Arc::clone(global_telemetry_store()))
     }
 
-    /// Constructs a new `log_exporter` bound to an explicit [`TelemetryStore`].
     pub fn with_store(
         id: impl Into<String>,
         config: LogExporterConfig,
@@ -65,11 +39,11 @@ impl LogExporterPlugin {
     ) -> Result<Self, PluginError> {
         let slots = config
             .targets
-            .iter()
+            .into_iter()
             .map(|t| match t {
-                LogTargetConfig::Local(local) => TargetSlot::Local(local.clone()),
+                LogTargetConfig::Local(local) => TargetSlot::Local(local),
                 LogTargetConfig::Etp(etp) => TargetSlot::Etp {
-                    config: etp.clone(),
+                    config: etp,
                     attachment: OnceLock::new(),
                 },
             })
@@ -77,15 +51,11 @@ impl LogExporterPlugin {
 
         Ok(Self {
             id: id.into(),
-            config,
             slots,
             telemetry_store,
-            shipped_records: Arc::new(AtomicU64::new(0)),
-            failed_pushes: Arc::new(AtomicU64::new(0)),
         })
     }
 
-    /// Deserializes and validates `log_exporter` from [`PluginConfig`].
     pub fn from_config(config: &PluginConfig) -> Result<Self, PluginError> {
         let validated =
             super::validation::validate_log_exporter_config(&config.id, &config.config)?;
@@ -176,7 +146,6 @@ impl BackgroundPlugin for LogExporterPlugin {
 }
 
 impl LogExporterPlugin {
-    /// Concrete monomorphized log export service loop.
     pub async fn execute(
         self: Arc<Self>,
         shutdown: watch::Receiver<bool>,
@@ -198,14 +167,13 @@ impl LogExporterPlugin {
             providers.push(provider);
         }
 
-        if providers.len() == 1 {
-            let provider = providers.into_iter().next().unwrap();
+        if providers.len() == 1
+            && let Some(provider) = providers.pop()
+        {
             return run_target_loop(
                 self.id.clone(),
                 provider,
                 Arc::clone(&self.telemetry_store),
-                Arc::clone(&self.shipped_records),
-                Arc::clone(&self.failed_pushes),
                 shutdown,
             )
             .await;
@@ -215,12 +183,8 @@ impl LogExporterPlugin {
         for provider in providers {
             let plugin_id = self.id.clone();
             let store = Arc::clone(&self.telemetry_store);
-            let shipped = Arc::clone(&self.shipped_records);
-            let failed = Arc::clone(&self.failed_pushes);
             let rx = shutdown.clone();
-            set.spawn(async move {
-                run_target_loop(plugin_id, provider, store, shipped, failed, rx).await
-            });
+            set.spawn(async move { run_target_loop(plugin_id, provider, store, rx).await });
         }
 
         while let Some(res) = set.join_next().await {
@@ -234,8 +198,6 @@ async fn run_target_loop(
     plugin_id: String,
     mut provider: LogProvider,
     telemetry_store: Arc<TelemetryStore>,
-    shipped_records: Arc<AtomicU64>,
-    failed_pushes: Arc<AtomicU64>,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<(), PluginError> {
     provider.prepare().await?;
@@ -276,19 +238,12 @@ async fn run_target_loop(
 
             let batches = subscriber.drain_batches(max_batches);
             if !batches.is_empty() {
-                let res = provider.flush_batches(&batches).await;
-                drop(batches);
-
-                match res {
-                    Ok(shipped) => {
+                match provider.flush_batches(&batches).await {
+                    Ok(_) => {
                         consecutive_failures = 0;
-                        if shipped > 0 {
-                            shipped_records.fetch_add(shipped as u64, Ordering::Relaxed);
-                        }
                     }
                     Err(e) => {
                         consecutive_failures += 1;
-                        failed_pushes.fetch_add(1, Ordering::Relaxed);
                         tracing::warn!(
                             plugin_id = %plugin_id,
                             provider = %target_name,

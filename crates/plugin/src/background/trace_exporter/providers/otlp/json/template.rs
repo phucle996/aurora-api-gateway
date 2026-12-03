@@ -173,7 +173,7 @@ mod tests {
 
     #[test]
     fn json_encode() {
-        let _lock = crate::background::log_exporter::providers::otlp::TEST_ROUTE_CATALOG_MUTEX
+        let _lock = crate::background::TEST_ROUTE_CATALOG_MUTEX
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let route_cat = aurora_engine::catalog::RouteCatalog::build([

@@ -1,82 +1,75 @@
-//! StatsD / DogStatsD Push Metrics Provider (`metrics_exporter::providers::statsd`).
-
-pub mod dialect;
-pub mod wire;
+pub(crate) mod dialect;
+mod wire;
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use aurora_etp::EtpInstance;
-use aurora_etp::statsd::{StatsdFlavor};
+use aurora_etp::statsd::StatsdFlavor;
 use aurora_observability::{MetricsSnapshot, MetricsStore};
 
-use crate::background::metrics_exporter::config::StatsdMetricsPushConfig;
+use crate::background::metrics_exporter::config::{StatsdDialect, StatsdMetricsPushConfig};
 use crate::error::PluginError;
 
-use self::dialect::{StatsdDialect, format_statsd_snapshot};
+use self::dialect::StatsdTemplate;
 
-pub struct StatsdMetricsProvider {
-    pub etp: Arc<EtpInstance>,
-    pub prefix: String,
-    pub dialect: StatsdDialect,
-    pub interval: Duration,
-    pub max_packet_size: usize,
+pub(in crate::background::metrics_exporter) struct StatsdMetricsProvider {
+    pub(in crate::background::metrics_exporter) etp: Arc<EtpInstance>,
+    pub(in crate::background::metrics_exporter) interval: Duration,
+    max_packet_size: usize,
+    template: StatsdTemplate,
     buffers: wire::StatsdFlushBuffers,
     prev_snapshot: MetricsSnapshot,
 }
 
 impl StatsdMetricsProvider {
-    pub fn new(etp: Arc<EtpInstance>, cfg: &StatsdMetricsPushConfig) -> Self {
-        let etp_cfg = etp.statsd_config();
+    pub(super) fn new(
+        etp: Arc<EtpInstance>,
+        cfg: &StatsdMetricsPushConfig,
+    ) -> Result<Self, PluginError> {
+        let etp_cfg = etp
+            .statsd_config()
+            .map_err(|e| PluginError::Config(format!("Invalid StatsD ETP config: {e}")))?;
         let prefix = match cfg.prefix.trim() {
             "" => etp_cfg
-                .as_ref()
-                .ok()
-                .and_then(|c| c.prefix.as_deref())
+                .prefix
+                .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .unwrap_or("aurora")
-                .to_string(),
-            explicit => explicit.to_string(),
+                .unwrap_or("aurora"),
+            explicit => explicit,
         };
         let dialect = match cfg.dialect {
             Some(d) => d,
-            None => match etp_cfg.as_ref().map(|c| c.flavor).unwrap_or(StatsdFlavor::Standard) {
+            None => match etp_cfg.flavor {
                 StatsdFlavor::Standard => StatsdDialect::Standard,
                 StatsdFlavor::DogStatsd => StatsdDialect::DogStatsd,
             },
         };
 
-        let mut buffers = wire::StatsdFlushBuffers::with_max_packet_size(cfg.max_packet_size);
-        let prev_snapshot = MetricsSnapshot::zero();
-        let _ = format_statsd_snapshot(
-            &prev_snapshot,
-            &prefix,
-            dialect,
-            &mut buffers.packet,
-            cfg.max_packet_size,
-            &mut |_| {},
-        );
+        let template = StatsdTemplate::new(dialect, prefix);
+        let buffers = wire::StatsdFlushBuffers::with_max_packet_size(cfg.max_packet_size);
 
-        Self {
+        Ok(Self {
             etp,
-            prefix,
-            dialect,
             interval: Duration::from_secs(cfg.interval_secs),
             max_packet_size: cfg.max_packet_size,
+            template,
             buffers,
-            prev_snapshot,
-        }
+            prev_snapshot: MetricsSnapshot::zero(),
+        })
     }
 
-    pub async fn push_tick(&mut self, store: &MetricsStore) -> Result<usize, PluginError> {
+    pub(in crate::background::metrics_exporter) async fn push_tick(
+        &mut self,
+        store: &MetricsStore,
+    ) -> Result<usize, PluginError> {
         let snapshot = store.snapshot();
         let delta = snapshot.delta_since(&self.prev_snapshot);
 
         let (_packets, metrics_sent) = wire::flush_snapshot(
             &self.etp,
-            &self.prefix,
-            self.dialect,
+            &self.template,
             self.max_packet_size,
             &delta,
             &mut self.buffers,

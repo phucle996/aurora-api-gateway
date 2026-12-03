@@ -1,7 +1,5 @@
-//! ClickHouse Access Log Provider (`log_exporter::providers::clickhouse`).
-
-pub mod format;
-pub mod wire;
+pub(in crate::background::log_exporter) mod format;
+mod wire;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -9,26 +7,30 @@ use std::time::Duration;
 use aurora_etp::EtpInstance;
 use aurora_observability::TelemetryBatch;
 
-use crate::background::log_exporter::config::{AURORA_ACCESS_LOGS_TABLE, ClickHouseTargetConfig};
+use crate::background::log_exporter::config::{
+    AURORA_ACCESS_LOGS_TABLE, ClickHouseFormat, ClickHouseTargetConfig,
+};
 use crate::error::PluginError;
 
-use self::format::{ClickHouseFormat, format_json_each_row, format_row_binary};
+use self::format::{format_json_each_row, format_row_binary};
 
-pub struct ClickHouseLogProvider {
-    pub etp: Arc<EtpInstance>,
-    pub database: String,
-    pub format: ClickHouseFormat,
-    pub flush_interval_ms: u64,
-    pub request_timeout: Duration,
-    prebaked_insert_prefix: Vec<u8>,
-    ddl_request: Vec<u8>,
+pub(in crate::background::log_exporter) struct ClickHouseLogProvider {
+    pub(in crate::background::log_exporter) etp: Arc<EtpInstance>,
+    database: String,
+    format: ClickHouseFormat,
+    flush_interval_ms: u64,
+    request_timeout: Duration,
+    prebaked_insert_prefix: Box<[u8]>,
     head_buf: Vec<u8>,
     payload_buf: Vec<u8>,
     resp_buf: Vec<u8>,
 }
 
 impl ClickHouseLogProvider {
-    pub fn new(etp: Arc<EtpInstance>, cfg: &ClickHouseTargetConfig) -> Result<Self, PluginError> {
+    pub(in crate::background::log_exporter) fn new(
+        etp: Arc<EtpInstance>,
+        cfg: &ClickHouseTargetConfig,
+    ) -> Result<Self, PluginError> {
         let etp_cfg = etp.clickhouse_config()?;
         let database = if cfg.database.trim().is_empty() {
             etp_cfg.database.clone()
@@ -45,32 +47,34 @@ impl ClickHouseLogProvider {
             )));
         }
 
-        let prebaked_insert_prefix = wire::bake_insert_prefix(etp_cfg, &database, cfg.format);
-        let ddl_request = wire::bake_ddl_request(etp_cfg, &database);
+        let prebaked_insert_prefix =
+            wire::bake_insert_prefix(etp_cfg, &database, cfg.format)?.into_boxed_slice();
         let head_cap = prebaked_insert_prefix.len() + 32;
 
         Ok(Self {
             etp,
             database,
             format: cfg.format,
-            flush_interval_ms: cfg.flush_interval_ms.max(100),
+            flush_interval_ms: cfg.flush_interval_ms,
             request_timeout: Duration::from_millis(cfg.request_timeout_ms),
             prebaked_insert_prefix,
-            ddl_request,
             head_buf: Vec::with_capacity(head_cap),
             payload_buf: Vec::with_capacity(64 * 1024),
             resp_buf: Vec::with_capacity(1024),
         })
     }
 
-    pub fn name(&self) -> &'static str {
-        "clickhouse"
+    pub(in crate::background::log_exporter) fn flush_interval_ms(&self) -> u64 {
+        self.flush_interval_ms
     }
 
-    pub async fn prepare(&mut self) -> Result<(), PluginError> {
-        match wire::ensure_table(
+    pub(in crate::background::log_exporter) async fn prepare(&mut self) -> Result<(), PluginError> {
+        let etp_cfg = self.etp.clickhouse_config()?;
+        let ddl_request = wire::bake_ddl_request(etp_cfg, &self.database)?;
+        match wire::send_clickhouse_request(
             &self.etp,
-            &self.ddl_request,
+            &ddl_request,
+            &[],
             &mut self.resp_buf,
             self.request_timeout,
         )
@@ -106,7 +110,7 @@ impl ClickHouseLogProvider {
         Ok(())
     }
 
-    pub async fn flush_batches(
+    pub(in crate::background::log_exporter) async fn flush_batches(
         &mut self,
         batches: &[TelemetryBatch],
     ) -> Result<usize, PluginError> {

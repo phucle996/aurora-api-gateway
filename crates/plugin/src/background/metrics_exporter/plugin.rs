@@ -1,25 +1,10 @@
-//! Consolidated Metrics Exporter Coordinator (`metrics_exporter::plugin`).
-//!
-//! ```text
-//!   MetricsExporterPlugin (targets: [Pull | Push])
-//!         │
-//!         ├─► etp_ids()    ──► collects every target's etp_id (mode == "push")
-//!         ├─► attach_etp() ──► resolves matching targets by instance.id + EtpBackend (Otlp | Statsd)
-//!         │
-//!         └─► run(shutdown) ──► JoinSet per target:
-//!               ├─► Pull   ──► PrometheusExporter::run_server() (GET /metrics + status_mask)
-//!               ├─► Otlp   ──► interval tick -> delta_since/cumulative -> status_mask -> OtlpEtp
-//!               └─► Statsd ──► interval tick -> delta_since -> status_mask -> StatsdEtp
-//! ```
-
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use tokio::sync::watch;
-use tokio::task::JoinSet;
 use aurora_etp::EtpInstance;
 use aurora_observability::{MetricsStore, global_metrics};
+use tokio::sync::watch;
+use tokio::task::JoinSet;
 
 use super::config::{
     MetricsExporterConfig, MetricsPushTargetConfig, MetricsTargetConfig, PrometheusPullConfig,
@@ -38,23 +23,17 @@ enum TargetSlot {
     },
 }
 
-/// Consolidated Metrics Exporter Background Plugin (`metrics_exporter`).
 pub struct MetricsExporterPlugin {
-    pub id: String,
-    pub config: MetricsExporterConfig,
+    id: String,
     slots: Vec<TargetSlot>,
-    pub metrics_store: Arc<MetricsStore>,
-    pub flushed_count: Arc<AtomicU64>,
-    pub failed_count: Arc<AtomicU64>,
+    metrics_store: Arc<MetricsStore>,
 }
 
 impl MetricsExporterPlugin {
-    /// Constructs a new `metrics_exporter` bound to the global [`MetricsStore`].
     pub fn new(id: impl Into<String>, config: MetricsExporterConfig) -> Result<Self, PluginError> {
         Self::with_store(id, config, global_metrics())
     }
 
-    /// Constructs a new `metrics_exporter` bound to an explicit [`MetricsStore`].
     pub fn with_store(
         id: impl Into<String>,
         config: MetricsExporterConfig,
@@ -62,11 +41,11 @@ impl MetricsExporterPlugin {
     ) -> Result<Self, PluginError> {
         let slots = config
             .targets
-            .iter()
+            .into_iter()
             .map(|t| match t {
-                MetricsTargetConfig::Pull(pull) => TargetSlot::Pull(pull.clone()),
+                MetricsTargetConfig::Pull(pull) => TargetSlot::Pull(pull),
                 MetricsTargetConfig::Push(push) => TargetSlot::Push {
-                    config: push.clone(),
+                    config: push,
                     attachment: OnceLock::new(),
                 },
             })
@@ -74,15 +53,11 @@ impl MetricsExporterPlugin {
 
         Ok(Self {
             id: id.into(),
-            config,
             slots,
             metrics_store,
-            flushed_count: Arc::new(AtomicU64::new(0)),
-            failed_count: Arc::new(AtomicU64::new(0)),
         })
     }
 
-    /// Deserializes and validates `metrics_exporter` from [`PluginConfig`].
     pub fn from_config(config: &PluginConfig) -> Result<Self, PluginError> {
         let validated =
             super::validation::validate_metrics_exporter_config(&config.id, &config.config)?;
@@ -173,7 +148,6 @@ impl BackgroundPlugin for MetricsExporterPlugin {
 }
 
 impl MetricsExporterPlugin {
-    /// Concrete monomorphized metrics export service loop.
     pub async fn execute(
         self: Arc<Self>,
         shutdown: watch::Receiver<bool>,
@@ -197,14 +171,13 @@ impl MetricsExporterPlugin {
             providers.push(provider);
         }
 
-        if providers.len() == 1 {
-            let provider = providers.into_iter().next().unwrap();
+        if providers.len() == 1
+            && let Some(provider) = providers.pop()
+        {
             return run_metrics_target(
                 self.id.clone(),
                 provider,
                 Arc::clone(&self.metrics_store),
-                Arc::clone(&self.flushed_count),
-                Arc::clone(&self.failed_count),
                 shutdown,
             )
             .await;
@@ -214,12 +187,8 @@ impl MetricsExporterPlugin {
         for provider in providers {
             let plugin_id = self.id.clone();
             let store = Arc::clone(&self.metrics_store);
-            let flushed = Arc::clone(&self.flushed_count);
-            let failed = Arc::clone(&self.failed_count);
             let rx = shutdown.clone();
-            set.spawn(async move {
-                run_metrics_target(plugin_id, provider, store, flushed, failed, rx).await
-            });
+            set.spawn(async move { run_metrics_target(plugin_id, provider, store, rx).await });
         }
 
         while let Some(res) = set.join_next().await {
@@ -233,8 +202,6 @@ async fn run_metrics_target(
     plugin_id: String,
     provider: MetricsProvider,
     store: Arc<MetricsStore>,
-    flushed_count: Arc<AtomicU64>,
-    failed_count: Arc<AtomicU64>,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<(), PluginError> {
     match provider {
@@ -265,11 +232,9 @@ async fn run_metrics_target(
                     match otlp.push_tick(&store).await {
                         Ok(()) => {
                             consecutive_failures = 0;
-                            flushed_count.fetch_add(1, Ordering::Relaxed);
                         }
                         Err(e) => {
                             consecutive_failures += 1;
-                            failed_count.fetch_add(1, Ordering::Relaxed);
                             tracing::warn!(
                                 plugin_id = %plugin_id,
                                 etp_id = %otlp.etp.id,
@@ -313,19 +278,13 @@ async fn run_metrics_target(
                         }
                     }
                     _ = interval.tick() => {
-                        match statsd.push_tick(&store).await {
-                            Ok(sent) => {
-                                flushed_count.fetch_add(sent as u64, Ordering::Relaxed);
-                            }
-                            Err(e) => {
-                                failed_count.fetch_add(1, Ordering::Relaxed);
-                                tracing::warn!(
-                                    plugin_id = %plugin_id,
-                                    etp_id = %statsd.etp.id,
-                                    error = %e,
-                                    "StatsD flush failed; retaining previous snapshot"
-                                );
-                            }
+                        if let Err(e) = statsd.push_tick(&store).await {
+                            tracing::warn!(
+                                plugin_id = %plugin_id,
+                                etp_id = %statsd.etp.id,
+                                error = %e,
+                                "StatsD flush failed; retaining previous snapshot"
+                            );
                         }
                     }
                 }

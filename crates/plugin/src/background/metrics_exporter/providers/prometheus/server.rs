@@ -1,21 +1,14 @@
-//! Prometheus Exporter HTTP/1.1 & HTTPS Server (`prometheus_exporter::server`).
-//!
-//! Exposes OpenMetrics / Prometheus scrape endpoints (`GET /metrics`) and liveness probes (`GET /healthz`)
-//! on a management network interface strictly separated from Data Plane traffic workers.
-//!
-//! # Microarchitectural Invariants
-//! 1. **Zero Heap Allocation on Hot Scrape Loop**: Uses pre-allocated [`BufferPool`] and pre-baked
-//!    [`PrometheusTemplate`] skeletons. Scrape bodies and headers require 0 dynamic heap allocations.
-//! 2. **Shadow Worker Execution**: Operates strictly on Shadow Worker runtimes under `SCHED_IDLE`,
-//!    never touching frontline traffic worker pins or causing cacheline invalidations.
-//! 3. **Non-blocking Telemetry**: Extracts point-in-time atomics via lock-free [`MetricsStore::snapshot`].
-//! 4. **Listener Isolation**: Binds directly to a dedicated management `TcpListener` on the Shadow runtime.
-
+use std::mem::ManuallyDrop;
+use std::net::SocketAddr;
+use std::ops::{Deref, DerefMut};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+use aurora_engine::lut::decimal::fast_write_u64_slice;
+use aurora_engine::tls::ServerTlsConfig;
+use aurora_observability::MetricsStore;
 use base64::prelude::*;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
@@ -24,85 +17,96 @@ use tokio_rustls::TlsAcceptor;
 use tokio_rustls::server::TlsStream;
 
 use crate::background::metrics_exporter::config::PrometheusPullConfig;
-use aurora_observability::MetricsStore;
-use aurora_engine::tls::ServerTlsConfig;
+use crate::error::PluginError;
 
 use super::template::PrometheusTemplate;
-use crate::error::PluginError;
-use aurora_engine::lut::decimal::fast_write_u64_slice;
 
-// ============================================================================
-// Zero-Allocation Scratch Buffer Pool
-// ============================================================================
+const UNAUTHORIZED_BEARER: &[u8] = b"HTTP/1.1 401 Unauthorized\r\n\
+WWW-Authenticate: Bearer realm=\"aurora-metrics\"\r\n\
+Content-Type: text/plain; charset=utf-8\r\n\
+Content-Length: 12\r\n\
+Connection: close\r\n\r\n\
+Unauthorized";
 
-/// Pre-allocated reusable scratch buffer pool for zero-allocation scrape processing.
-pub struct BufferPool {
+const UNAUTHORIZED_BASIC: &[u8] = b"HTTP/1.1 401 Unauthorized\r\n\
+WWW-Authenticate: Basic realm=\"aurora-metrics\"\r\n\
+Content-Type: text/plain; charset=utf-8\r\n\
+Content-Length: 12\r\n\
+Connection: close\r\n\r\n\
+Unauthorized";
+
+const METHOD_NOT_ALLOWED: &[u8] = b"HTTP/1.1 405 Method Not Allowed\r\n\
+Allow: GET, HEAD, OPTIONS\r\n\
+Content-Type: text/plain; charset=utf-8\r\n\
+Content-Length: 18\r\n\
+Connection: close\r\n\r\n\
+Method Not Allowed";
+
+const CORS_ALLOW_ANY: &[u8] = b"Access-Control-Allow-Origin: *\r\nVary: Origin\r\n";
+
+struct BufferPool {
     pool: std::sync::Mutex<Vec<Vec<u8>>>,
     initial_capacity: usize,
+    max_count: usize,
 }
 
 impl BufferPool {
-    /// Pre-allocates `capacity_count` buffers of `buffer_bytes` size each.
-    pub fn new(capacity_count: usize, buffer_bytes: usize) -> Self {
+    fn new(capacity_count: usize, buffer_bytes: usize) -> Self {
         let pool = (0..capacity_count)
             .map(|_| Vec::with_capacity(buffer_bytes))
             .collect();
         Self {
             pool: std::sync::Mutex::new(pool),
             initial_capacity: buffer_bytes,
+            max_count: capacity_count,
         }
     }
 
-    /// Acquires an exclusive scratch buffer from the pool, creating one if empty.
-    pub fn acquire(&self) -> PooledBuffer<'_> {
-        let mut guard = self.pool.lock().unwrap();
+    fn acquire(&self) -> PooledBuffer<'_> {
+        let mut guard = self.pool.lock().unwrap_or_else(|e| e.into_inner());
         let buf = guard
             .pop()
             .unwrap_or_else(|| Vec::with_capacity(self.initial_capacity));
         PooledBuffer {
-            buf: Some(buf),
+            buf: ManuallyDrop::new(buf),
             pool: self,
         }
     }
 }
 
-/// RAII handle that automatically clears and returns a buffer to its owning [`BufferPool`] on drop.
-pub struct PooledBuffer<'a> {
-    buf: Option<Vec<u8>>,
+struct PooledBuffer<'a> {
+    buf: ManuallyDrop<Vec<u8>>,
     pool: &'a BufferPool,
 }
 
-impl<'a> std::ops::Deref for PooledBuffer<'a> {
+impl<'a> Deref for PooledBuffer<'a> {
     type Target = Vec<u8>;
+
     #[inline(always)]
     fn deref(&self) -> &Self::Target {
-        self.buf.as_ref().unwrap()
+        &self.buf
     }
 }
 
-impl<'a> std::ops::DerefMut for PooledBuffer<'a> {
+impl<'a> DerefMut for PooledBuffer<'a> {
     #[inline(always)]
     fn deref_mut(&mut self) -> &mut Self::Target {
-        self.buf.as_mut().unwrap()
+        &mut self.buf
     }
 }
 
 impl<'a> Drop for PooledBuffer<'a> {
     fn drop(&mut self) {
-        if let Some(mut buf) = self.buf.take() {
-            buf.clear();
-            if let Ok(mut guard) = self.pool.pool.lock() {
-                guard.push(buf);
-            }
+        // SAFETY: `self.buf` is initialized and never accessed after `Drop`.
+        let mut buf = unsafe { ManuallyDrop::take(&mut self.buf) };
+        buf.clear();
+        let mut guard = self.pool.pool.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() < self.pool.max_count {
+            guard.push(buf);
         }
     }
 }
 
-// ============================================================================
-// Transport Stream Abstraction (Plaintext vs TLS)
-// ============================================================================
-
-/// Unified transport stream for plaintext TCP or TLS connections.
 enum ExporterStream {
     Plain(TcpStream),
     Tls(Box<TlsStream<TcpStream>>),
@@ -152,46 +156,53 @@ impl AsyncWrite for ExporterStream {
     }
 }
 
-// ============================================================================
-// Prometheus Exporter Server
-// ============================================================================
-
-/// Standalone Prometheus Exporter service.
-pub struct PrometheusExporter {
+pub(crate) struct PrometheusExporter {
     config: PrometheusPullConfig,
+    listen_addr: SocketAddr,
     metrics: Arc<MetricsStore>,
     tls_acceptor: Option<TlsAcceptor>,
     concurrency_limiter: Arc<Semaphore>,
-    expected_auth_header: Option<String>,
-    template: Arc<PrometheusTemplate>,
-    buffer_pool: Arc<BufferPool>,
+    expected_auth_header: Option<Box<[u8]>>,
+    unauthorized_resp: &'static [u8],
+    cors_allow_any: bool,
+    options_suffix: Box<[u8]>,
+    buffer_pool: BufferPool,
 }
 
 impl PrometheusExporter {
-    /// Constructs and initializes the Prometheus Exporter from validated configuration.
-    pub fn new(
+    pub(crate) fn new(
         config: PrometheusPullConfig,
         metrics: Arc<MetricsStore>,
     ) -> Result<Self, PluginError> {
+        let listen_addr = config
+            .listen
+            .trim()
+            .parse::<SocketAddr>()
+            .map_err(|e| PluginError::Config(format!("Invalid listen address '{}': {e}", config.listen)))?;
         let concurrency_limiter = Arc::new(Semaphore::new(config.scrape.max_concurrency));
 
-        // Precompute expected Authorization header to eliminate per-request string formatting/allocations
-        let expected_auth_header = match config.auth.mode.to_ascii_lowercase().as_str() {
-            "bearer" => {
-                let token = config.auth.token.as_deref().unwrap_or("").trim();
-                Some(format!("Bearer {token}"))
-            }
-            "basic" => {
-                let username = config.auth.username.as_deref().unwrap_or("").trim();
-                let password = config.auth.password.as_deref().unwrap_or("").trim();
-                let raw = format!("{username}:{password}");
-                let encoded = BASE64_STANDARD.encode(raw.as_bytes());
-                Some(format!("Basic {encoded}"))
-            }
-            _ => None,
-        };
+        let (expected_auth_header, unauthorized_resp) =
+            match config.auth.mode.trim().to_ascii_lowercase().as_str() {
+                "bearer" => {
+                    let token = config.auth.token.as_deref().unwrap_or("").trim();
+                    (
+                        Some(format!("Bearer {token}").into_bytes().into_boxed_slice()),
+                        UNAUTHORIZED_BEARER,
+                    )
+                }
+                "basic" => {
+                    let username = config.auth.username.as_deref().unwrap_or("").trim();
+                    let password = config.auth.password.as_deref().unwrap_or("").trim();
+                    let raw = format!("{username}:{password}");
+                    let encoded = BASE64_STANDARD.encode(raw.as_bytes());
+                    (
+                        Some(format!("Basic {encoded}").into_bytes().into_boxed_slice()),
+                        UNAUTHORIZED_BASIC,
+                    )
+                }
+                _ => (None, UNAUTHORIZED_BEARER),
+            };
 
-        // Initialize TLS engine if configured
         let tls_acceptor = if config.protocol.eq_ignore_ascii_case("https")
             || !config.tls.mode.eq_ignore_ascii_case("none")
         {
@@ -236,42 +247,55 @@ impl PrometheusExporter {
             None
         };
 
-        let template = Arc::new(PrometheusTemplate::new());
+        let cors_allow_any = config.cors.allow_origins.iter().any(|o| o == "*");
+        let options_suffix = if config.cors.enabled {
+            let allow_methods = if config.cors.allow_methods.is_empty() {
+                "GET, HEAD, OPTIONS".to_string()
+            } else {
+                config.cors.allow_methods.join(", ")
+            };
+            let allow_headers = config.cors.allow_headers.join(", ");
+            format!(
+                "Access-Control-Allow-Methods: {allow_methods}\r\n\
+                 Access-Control-Allow-Headers: {allow_headers}\r\n\
+                 Access-Control-Max-Age: 86400\r\n\r\n"
+            )
+            .into_bytes()
+            .into_boxed_slice()
+        } else {
+            Box::new([])
+        };
+
         let buffer_bytes = config.scrape.max_buffer_size_kb.max(32) * 1024;
-        let buffer_pool = Arc::new(BufferPool::new(config.scrape.max_concurrency, buffer_bytes));
+        let buffer_pool = BufferPool::new(config.scrape.max_concurrency, buffer_bytes);
 
         Ok(Self {
             config,
+            listen_addr,
             metrics,
             tls_acceptor,
             concurrency_limiter,
             expected_auth_header,
-            template,
+            unauthorized_resp,
+            cors_allow_any,
+            options_suffix,
             buffer_pool,
         })
     }
 
-    /// Spawns and drives the Exporter server accept loop until shutdown signal is received.
-    pub async fn run_server(
+    pub(in crate::background::metrics_exporter) async fn run_server(
         self: Arc<Self>,
         mut shutdown_rx: watch::Receiver<bool>,
     ) -> Result<(), PluginError> {
-        let addr = self
-            .config
-            .listen
-            .parse::<std::net::SocketAddr>()
-            .map_err(|e| {
-                PluginError::Config(format!(
-                    "Invalid listen address '{}': {e}",
-                    self.config.listen
-                ))
-            })?;
-        let listener = TcpListener::bind(addr).await.map_err(|e| {
-            PluginError::Config(format!("Failed to bind metrics exporter listener '{addr}': {e}"))
+        let listener = TcpListener::bind(self.listen_addr).await.map_err(|e| {
+            PluginError::Config(format!(
+                "Failed to bind metrics exporter listener '{}': {e}",
+                self.listen_addr
+            ))
         })?;
 
         tracing::info!(
-            listen = %self.config.listen,
+            listen = %self.listen_addr,
             path = %self.config.path,
             protocol = %self.config.protocol,
             auth_mode = %self.config.auth.mode,
@@ -290,8 +314,6 @@ impl PrometheusExporter {
                         }
                     };
 
-                    // Acquire concurrency permit BEFORE spawning task or performing TLS handshake.
-                    // This protects against Slowloris attacks, task queue exhaustion, and FD starvation.
                     let permit = match self.concurrency_limiter.clone().try_acquire_owned() {
                         Ok(permit) => permit,
                         Err(_) => {
@@ -328,12 +350,6 @@ impl PrometheusExporter {
         Ok(())
     }
 
-    /// Spawns and drives the Exporter server accept loop until shutdown signal is received.
-    pub async fn run(self, shutdown_rx: watch::Receiver<bool>) -> Result<(), PluginError> {
-        Arc::new(self).run_server(shutdown_rx).await
-    }
-
-    /// Handles a single incoming scrape or health check connection.
     async fn handle_connection(&self, tcp_stream: TcpStream) -> Result<(), PluginError> {
         let timeout_duration = Duration::from_millis(self.config.scrape.timeout_ms);
         let handshake_timeout = Duration::from_millis(self.config.scrape.timeout_ms.min(2000));
@@ -354,182 +370,137 @@ impl PrometheusExporter {
             .map_err(|_| PluginError::ScrapeTimeout(self.config.scrape.timeout_ms))?
     }
 
-    /// Parses HTTP request and writes formatted HTTP/1.1 response.
     async fn serve_stream(&self, stream: &mut ExporterStream) -> Result<(), PluginError> {
         let mut buf = [0u8; 4096];
+        let mut filled = 0usize;
         let read_timeout = Duration::from_millis(self.config.scrape.timeout_ms.min(2000));
-        let bytes_read = tokio::time::timeout(read_timeout, stream.read(&mut buf))
-            .await
-            .map_err(|_| PluginError::ScrapeTimeout(read_timeout.as_millis() as u64))??;
-        if bytes_read == 0 {
-            return Ok(());
-        }
 
-        let mut headers = [httparse::EMPTY_HEADER; 32];
-        let mut req = httparse::Request::new(&mut headers);
-
-        let parse_status = req
-            .parse(&buf[..bytes_read])
-            .map_err(|e| PluginError::Http(format!("Failed to parse HTTP request: {e}")))?;
-
-        if parse_status.is_partial() {
-            return Ok(());
-        }
-
-        let method = req.method.unwrap_or("");
-        let path = req.path.unwrap_or("");
-
-        // 1. Extract Headers of interest (Origin, Authorization)
-        let mut client_origin = None;
-        let mut client_auth = None;
-
-        for h in req.headers.iter() {
-            if h.name.eq_ignore_ascii_case("origin") {
-                client_origin = std::str::from_utf8(h.value).ok().map(|v| v.trim());
-            } else if h.name.eq_ignore_ascii_case("authorization") {
-                client_auth = std::str::from_utf8(h.value).ok().map(|v| v.trim());
-            }
-        }
-
-        // 2. Validate CORS Configuration
-        let mut cors_headers = String::new();
-        let mut origin_allowed = false;
-        if self.config.cors.enabled {
-            if let Some(origin) = client_origin
-                && self
-                    .config
-                    .cors
-                    .allow_origins
-                    .iter()
-                    .any(|o| o == "*" || o.eq_ignore_ascii_case(origin))
-            {
-                origin_allowed = true;
-                cors_headers.push_str(&format!(
-                    "Access-Control-Allow-Origin: {origin}\r\nVary: Origin\r\n"
-                ));
-            }
-
-            // Handle OPTIONS preflight
-            if method.eq_ignore_ascii_case("OPTIONS") {
-                let allow_methods = if self.config.cors.allow_methods.is_empty() {
-                    "GET, OPTIONS".to_string()
-                } else {
-                    self.config.cors.allow_methods.join(", ")
-                };
-                let allow_headers = self.config.cors.allow_headers.join(", ");
-
-                let response = format!(
-                    "HTTP/1.1 204 No Content\r\n\
-                     Connection: close\r\n\
-                     {}\
-                     Access-Control-Allow-Methods: {}\r\n\
-                     Access-Control-Allow-Headers: {}\r\n\
-                     Access-Control-Max-Age: 86400\r\n\r\n",
-                    if origin_allowed { &cors_headers } else { "" },
-                    allow_methods,
-                    allow_headers
-                );
-                stream.write_all(response.as_bytes()).await?;
-                stream.flush().await?;
+        let (method, path, client_origin, client_auth) = loop {
+            let n = tokio::time::timeout(read_timeout, stream.read(&mut buf[filled..]))
+                .await
+                .map_err(|_| PluginError::ScrapeTimeout(read_timeout.as_millis() as u64))??;
+            if n == 0 {
                 return Ok(());
             }
-        }
+            filled += n;
 
-        // 3. Health check probe bypasses Auth (standard k8s/monitoring convention)
-        if path == "/healthz" {
-            let response = b"HTTP/1.1 200 OK\r\n\
-                             Content-Type: text/plain; charset=utf-8\r\n\
-                             Content-Length: 2\r\n\
-                             Connection: close\r\n\r\n\
-                             OK";
-            stream.write_all(response).await?;
+            let mut headers = [httparse::EMPTY_HEADER; 32];
+            let mut req = httparse::Request::new(&mut headers);
+            match req
+                .parse(&buf[..filled])
+                .map_err(|e| PluginError::Http(format!("Failed to parse HTTP request: {e}")))?
+            {
+                httparse::Status::Complete(_) => {
+                    let method = req.method.unwrap_or("");
+                    let raw_path = req.path.unwrap_or("");
+                    let path = raw_path.split('?').next().unwrap_or(raw_path);
+                    let mut origin = None;
+                    let mut auth = None;
+                    for h in req.headers.iter() {
+                        if h.name.eq_ignore_ascii_case("origin") {
+                            origin = std::str::from_utf8(h.value).ok().map(str::trim);
+                        } else if h.name.eq_ignore_ascii_case("authorization") {
+                            auth = std::str::from_utf8(h.value).ok().map(str::trim);
+                        }
+                    }
+                    break (method, path, origin, auth);
+                }
+                httparse::Status::Partial => {
+                    if filled == buf.len() {
+                        return Err(PluginError::Http(
+                            "HTTP request headers exceeded 4 KiB limit".into(),
+                        ));
+                    }
+                }
+            }
+        };
+
+        let mut cors_buf = [0u8; 320];
+        let mut cors_len = 0usize;
+        if self.config.cors.enabled
+            && let Some(origin) = client_origin
+            && !origin.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0'))
+        {
+            if self.cors_allow_any {
+                cors_buf[..CORS_ALLOW_ANY.len()].copy_from_slice(CORS_ALLOW_ANY);
+                cors_len = CORS_ALLOW_ANY.len();
+            } else if self
+                .config
+                .cors
+                .allow_origins
+                .iter()
+                .any(|o| o.eq_ignore_ascii_case(origin))
+            {
+                cors_len = format_cors_origin_header(&mut cors_buf, origin.as_bytes());
+            }
+        }
+        let cors_header = &cors_buf[..cors_len];
+
+        if self.config.cors.enabled && method.eq_ignore_ascii_case("OPTIONS") {
+            let head = b"HTTP/1.1 204 No Content\r\nConnection: close\r\n";
+            stream.write_all(head).await?;
+            stream.write_all(cors_header).await?;
+            stream.write_all(&self.options_suffix).await?;
             stream.flush().await?;
             return Ok(());
         }
 
-        // 4. Validate Authentication for Metrics Endpoints
-        if let Some(expected_auth) = &self.expected_auth_header {
-            let is_authorized = client_auth
-                .map(|auth| auth == expected_auth.as_str())
-                .unwrap_or(false);
+        let is_get = method.eq_ignore_ascii_case("GET");
+        let is_head = method.eq_ignore_ascii_case("HEAD");
+        if !is_get && !is_head {
+            stream.write_all(METHOD_NOT_ALLOWED).await?;
+            stream.flush().await?;
+            return Ok(());
+        }
 
-            if !is_authorized {
-                let auth_scheme = if self.config.auth.mode.eq_ignore_ascii_case("bearer") {
-                    "Bearer"
-                } else {
-                    "Basic"
-                };
-                let response = format!(
-                    "HTTP/1.1 401 Unauthorized\r\n\
-                     WWW-Authenticate: {} realm=\"aurora-metrics\"\r\n\
-                     Content-Type: text/plain; charset=utf-8\r\n\
-                     Content-Length: 12\r\n\
-                     Connection: close\r\n\r\n\
-                     Unauthorized",
-                    auth_scheme
-                );
-                stream.write_all(response.as_bytes()).await?;
+        if path == "/healthz" {
+            let head = b"HTTP/1.1 200 OK\r\n\
+                         Content-Type: text/plain; charset=utf-8\r\n\
+                         Content-Length: 2\r\n\
+                         Connection: close\r\n\r\n";
+            stream.write_all(head).await?;
+            if !is_head {
+                stream.write_all(b"OK").await?;
+            }
+            stream.flush().await?;
+            return Ok(());
+        }
+
+        if let Some(expected_auth) = &self.expected_auth_header {
+            let authorized =
+                client_auth.is_some_and(|auth| constant_time_eq(auth.as_bytes(), expected_auth));
+            if !authorized {
+                stream.write_all(self.unauthorized_resp).await?;
                 stream.flush().await?;
                 return Ok(());
             }
         }
 
-        // 5. Route to Metrics Path
         if path == self.config.path {
-            // Concurrency limit is already authoritatively enforced at the connection accept level
-            // Acquire lock-free point-in-time snapshot
             let snapshot = self.metrics.snapshot();
             let max_buffer_bytes = self.config.scrape.max_buffer_size_kb * 1024;
-
-            // Acquire zero-allocation pooled scratch buffer
             let mut body_buf = self.buffer_pool.acquire();
 
-            match self
-                .template
-                .format_snapshot_into(&snapshot, &mut body_buf, max_buffer_bytes)
-            {
+            match PrometheusTemplate::format_snapshot_into(&snapshot, &mut body_buf, max_buffer_bytes) {
                 Ok(()) => {
                     let mut header_buf = [0u8; 512];
-                    let header_len = format_http_200_header(
-                        &mut header_buf,
-                        body_buf.len(),
-                        if origin_allowed { &cors_headers } else { "" },
-                    );
+                    let header_len =
+                        format_http_200_header(&mut header_buf, body_buf.len(), cors_header);
                     stream.write_all(&header_buf[..header_len]).await?;
-                    stream.write_all(&body_buf).await?;
+                    if !is_head {
+                        stream.write_all(&body_buf).await?;
+                    }
                     stream.flush().await?;
                 }
                 Err(PluginError::BufferOverflow(limit_kb)) => {
                     let err_msg = format!("Metrics output exceeded {limit_kb} KB limit");
-                    let response = format!(
-                        "HTTP/1.1 500 Internal Server Error\r\n\
-                         Content-Type: text/plain; charset=utf-8\r\n\
-                         Content-Length: {}\r\n\
-                         Connection: close\r\n\r\n\
-                         {}",
-                        err_msg.len(),
-                        err_msg
-                    );
-                    stream.write_all(response.as_bytes()).await?;
-                    stream.flush().await?;
+                    write_error_response(stream, 500, "Internal Server Error", &err_msg).await?;
                 }
                 Err(e) => {
-                    let err_msg = e.to_string();
-                    let response = format!(
-                        "HTTP/1.1 500 Internal Server Error\r\n\
-                         Content-Type: text/plain; charset=utf-8\r\n\
-                         Content-Length: {}\r\n\
-                         Connection: close\r\n\r\n\
-                         {}",
-                        err_msg.len(),
-                        err_msg
-                    );
-                    stream.write_all(response.as_bytes()).await?;
-                    stream.flush().await?;
+                    write_error_response(stream, 500, "Internal Server Error", &e.to_string()).await?;
                 }
             }
         } else {
-            // Not Found
             let response = b"HTTP/1.1 404 Not Found\r\n\
                              Content-Type: text/plain; charset=utf-8\r\n\
                              Content-Length: 9\r\n\
@@ -543,31 +514,74 @@ impl PrometheusExporter {
     }
 }
 
-/// Zero-allocation HTTP 200 response header formatter.
-fn format_http_200_header(out: &mut [u8; 512], content_len: usize, cors_header: &str) -> usize {
+#[inline]
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    core::hint::black_box(diff) == 0
+}
+
+fn format_cors_origin_header(out: &mut [u8; 320], origin: &[u8]) -> usize {
+    const PREFIX: &[u8] = b"Access-Control-Allow-Origin: ";
+    const SUFFIX: &[u8] = b"\r\nVary: Origin\r\n";
+    let needed = PREFIX.len() + origin.len() + SUFFIX.len();
+    if needed > out.len() {
+        return 0;
+    }
     let mut curr = 0;
-    let p1 = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4; charset=utf-8\r\nContent-Length: ";
-    out[curr..curr + p1.len()].copy_from_slice(p1);
-    curr += p1.len();
+    out[curr..curr + PREFIX.len()].copy_from_slice(PREFIX);
+    curr += PREFIX.len();
+    out[curr..curr + origin.len()].copy_from_slice(origin);
+    curr += origin.len();
+    out[curr..curr + SUFFIX.len()].copy_from_slice(SUFFIX);
+    curr + SUFFIX.len()
+}
+
+fn format_http_200_header(out: &mut [u8; 512], content_len: usize, cors_header: &[u8]) -> usize {
+    const P1: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4; charset=utf-8\r\nContent-Length: ";
+    const P2: &[u8] = b"\r\nConnection: close\r\n";
+
+    let mut curr = 0;
+    out[curr..curr + P1.len()].copy_from_slice(P1);
+    curr += P1.len();
 
     let mut len_digits = [0u8; 24];
     let len_str_len = fast_write_u64_slice(&mut len_digits, content_len as u64);
     out[curr..curr + len_str_len].copy_from_slice(&len_digits[..len_str_len]);
     curr += len_str_len;
 
-    let p2 = b"\r\nConnection: close\r\n";
-    out[curr..curr + p2.len()].copy_from_slice(p2);
-    curr += p2.len();
+    out[curr..curr + P2.len()].copy_from_slice(P2);
+    curr += P2.len();
 
-    if !cors_header.is_empty() {
-        let cors_bytes = cors_header.as_bytes();
-        out[curr..curr + cors_bytes.len()].copy_from_slice(cors_bytes);
-        curr += cors_bytes.len();
+    if !cors_header.is_empty() && curr + cors_header.len() + 2 <= out.len() {
+        out[curr..curr + cors_header.len()].copy_from_slice(cors_header);
+        curr += cors_header.len();
     }
 
-    let p3 = b"\r\n";
-    out[curr..curr + p3.len()].copy_from_slice(p3);
-    curr += p3.len();
+    out[curr..curr + 2].copy_from_slice(b"\r\n");
+    curr + 2
+}
 
-    curr
+async fn write_error_response(
+    stream: &mut ExporterStream,
+    code: u16,
+    reason: &str,
+    msg: &str,
+) -> Result<(), PluginError> {
+    let response = format!(
+        "HTTP/1.1 {code} {reason}\r\n\
+         Content-Type: text/plain; charset=utf-8\r\n\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\r\n\
+         {msg}",
+        msg.len()
+    );
+    stream.write_all(response.as_bytes()).await?;
+    stream.flush().await?;
+    Ok(())
 }

@@ -1,20 +1,10 @@
-//! Metrics Exporter Configuration Schema & Validation (`metrics_exporter::validation`).
-//!
-//! ```text
-//!   serde_json::Value ──► Deserialize MetricsExporterConfig { targets }
-//!         │
-//!         ├─► targets.is_empty() ──► Err(PluginError::Config)
-//!         └─► For each target:
-//!               ├─► mode == "pull" ──► validate_prometheus_pull (listen, path, proto, tls, cors, auth, scrape)
-//!               └─► mode == "push" ──► validate_push_target (etp_id, interval_secs, timeout, service_name, dialect, mtu)
-//! ```
-
+use aurora_etp::EtpKind;
 use serde_json::Value;
 
 use super::config::{
     MetricsExporterConfig, MetricsPushTargetConfig, MetricsTargetConfig, PrometheusPullConfig,
+    StatsdDialect,
 };
-use super::providers::statsd::dialect::StatsdDialect;
 use crate::error::PluginError;
 
 fn validate_prometheus_pull(
@@ -68,6 +58,11 @@ fn validate_prometheus_pull(
             )));
         }
         "none" => {}
+        "tls" | "mtls" if protocol == "http" => {
+            return Err(PluginError::Config(format!(
+                "Plugin '{plugin_id}' target[{idx}]: protocol 'http' cannot use tls.mode '{tls_mode}'"
+            )));
+        }
         "tls" if !has_cert || !has_key => {
             return Err(PluginError::Config(format!(
                 "Plugin '{plugin_id}' target[{idx}]: tls.mode 'tls' requires 'cert_file' and 'key_file'"
@@ -160,6 +155,20 @@ fn validate_push_target(
             "Plugin '{plugin_id}' target[{idx}]: 'etp_id' cannot be empty when mode is 'push'"
         )));
     }
+    if let Some(ref kind_str) = cfg.etp_kind
+        && !kind_str.trim().is_empty()
+    {
+        let kind: EtpKind = kind_str.parse().map_err(|_| {
+            PluginError::Config(format!(
+                "Plugin '{plugin_id}' target[{idx}]: unknown etp_kind '{kind_str}'"
+            ))
+        })?;
+        if !matches!(kind, EtpKind::Otlp | EtpKind::Statsd) {
+            return Err(PluginError::Config(format!(
+                "Plugin '{plugin_id}' target[{idx}]: etp_kind '{kind}' not supported (expected 'otlp' or 'statsd')"
+            )));
+        }
+    }
     if let Some(secs) = cfg.interval_secs
         && !(1..=3600).contains(&secs)
     {
@@ -197,7 +206,6 @@ fn validate_push_target(
     Ok(())
 }
 
-/// Validates [`MetricsExporterConfig`] at configuration compilation time.
 pub fn validate_metrics_exporter_config(
     plugin_id: &str,
     config_val: &Value,
@@ -230,7 +238,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn test_validate_mixed_pull_and_push_targets() {
+    fn validate_config() {
         let raw = json!({
             "targets": [
                 {
@@ -260,14 +268,7 @@ mod tests {
 
         let cfg = validate_metrics_exporter_config("metrics_exporter", &raw).unwrap();
         assert_eq!(cfg.targets.len(), 3);
-    }
-
-    #[test]
-    fn test_reject_invalid_targets() {
-        assert!(
-            validate_metrics_exporter_config("metrics_exporter", &json!({ "targets": [] }))
-                .is_err()
-        );
+        assert!(validate_metrics_exporter_config("metrics_exporter", &json!({ "targets": [] })).is_err());
         assert!(
             validate_metrics_exporter_config(
                 "metrics_exporter",

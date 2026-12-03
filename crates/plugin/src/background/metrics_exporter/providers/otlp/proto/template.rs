@@ -1,28 +1,15 @@
-//! OpenTelemetry ResourceMetrics Protobuf Template & Serializer (`metrics_exporter::providers::otlp::proto::template`).
-//!
-//! ```text
-//!   [Initialization: OtlpProtoTemplate::new(service_name, temporality)]
-//!     |-- resource_header + scope_header + metric0_meta + sum_trailer
-//!     |-- {gateway,upstream}_fragments[501]: pre-encoded NumberDataPoint slices (100..=599 + other)
-//!     '-- static_metrics_wire: bytes_in/out, compression_bytes_saved, upstream_retries, 3 Histograms, 7 Globals
-//!
-//!   [Runtime: update_and_encode(snapshot, buf)]
-//!     |-- 1. Bit-scan exact HTTP status masks -> splice active DPs into `sum_dps_buf` + patch ts/val
-//!     |-- 2. Frame ExportMetricsServiceRequest -> ResourceMetrics -> ScopeMetrics
-//!     '-- 3. Patch static timestamps, counters, and histogram bucket counts in place
-//! ```
-
-use prost::Message;
 use aurora_observability::{
     HTTP_STATUS_SLOTS, LatencyHistogramSnapshot, MetricsSnapshot, ResponseSource,
     http_status_to_slot, slot_to_http_status,
 };
+use prost::Message;
 
 use super::model::{
     Gauge, InstrumentationScope, KeyValue, Metric, NumberDataPoint, Resource, ScopeMetrics, Sum,
     metric, number_data_point,
 };
 use crate::background::metrics_exporter::config::OtlpTemporality;
+use crate::background::wire::{varint_len, write_varint};
 
 const MAGIC_START_TIMESTAMP: u64 = 0xCAFE_BABE_DEAD_BEEF;
 const MAGIC_TIMESTAMP: u64 = 0xFEED_FACE_CAFE_BABE;
@@ -72,25 +59,6 @@ fn scalar_dp(value: i64, with_start_ts: bool) -> Vec<NumberDataPoint> {
 }
 
 #[inline(always)]
-fn varint_len(mut v: usize) -> usize {
-    let mut len = 1;
-    while v >= 0x80 {
-        v >>= 7;
-        len += 1;
-    }
-    len
-}
-
-#[inline(always)]
-fn write_varint(buf: &mut Vec<u8>, mut v: usize) {
-    while v >= 0x80 {
-        buf.push(((v as u8) & 0x7f) | 0x80);
-        v >>= 7;
-    }
-    buf.push(v as u8);
-}
-
-#[inline(always)]
 fn write_len_field(buf: &mut Vec<u8>, tag: u8, payload_len: usize) {
     buf.push(tag);
     write_varint(buf, payload_len);
@@ -126,25 +94,19 @@ fn encode_histogram_metric_framed(
     explicit_bounds: &[f64; 6],
 ) -> Vec<u8> {
     let mut dp = Vec::with_capacity(176);
-    // field 2: start_time_unix_nano (fixed64, tag 0x11)
     dp.push(0x11);
     dp.extend_from_slice(&MAGIC_START_TIMESTAMP.to_le_bytes());
-    // field 3: time_unix_nano (fixed64, tag 0x19)
     dp.push(0x19);
     dp.extend_from_slice(&MAGIC_TIMESTAMP.to_le_bytes());
-    // field 4: count (fixed64, tag 0x21)
     dp.push(0x21);
     dp.extend_from_slice(&make_hist_count_marker(hist_idx).to_le_bytes());
-    // field 5: sum (double, tag 0x29)
     dp.push(0x29);
     dp.extend_from_slice(&make_hist_sum_marker(hist_idx).to_le_bytes());
-    // field 6: bucket_counts (packed fixed64, tag 0x32, len 56 = 0x38)
     dp.push(0x32);
     dp.push(56);
     for b in 0..7 {
         dp.extend_from_slice(&make_hist_bucket_marker(hist_idx, b).to_le_bytes());
     }
-    // field 7: explicit_bounds (packed double, tag 0x3a, len 48 = 0x30)
     dp.push(0x3a);
     dp.push(48);
     for &bound in explicit_bounds {
@@ -152,10 +114,8 @@ fn encode_histogram_metric_framed(
     }
 
     let mut hist_msg = Vec::with_capacity(dp.len() + 8);
-    // Histogram field 1: data_points (tag 0x0a)
     write_len_field(&mut hist_msg, 0x0a, dp.len());
     hist_msg.extend_from_slice(&dp);
-    // Histogram field 2: aggregation_temporality (tag 0x10)
     hist_msg.push(0x10);
     write_varint(&mut hist_msg, agg_proto as usize);
 
@@ -169,22 +129,22 @@ fn encode_histogram_metric_framed(
     meta_stub
         .encode(&mut metric_bytes)
         .expect("encode histogram metric meta");
-    // Metric field 9: histogram ((9 << 3) | 2 = 0x4a)
     write_len_field(&mut metric_bytes, 0x4a, hist_msg.len());
     metric_bytes.extend_from_slice(&hist_msg);
 
-    // ScopeMetrics field 2: repeated Metric (tag 0x12)
     let mut framed = Vec::with_capacity(metric_bytes.len() + 4);
     write_len_field(&mut framed, 0x12, metric_bytes.len());
     framed.extend_from_slice(&metric_bytes);
     framed
 }
 
-struct PrebakedDpFragment {
-    raw: Box<[u8]>,
-    start_ts_offset: usize,
-    ts_offset: usize,
-    val_offset: usize,
+#[derive(Clone, Copy)]
+struct DpFrag {
+    off: u32,
+    len: u16,
+    start_ts_off: u8,
+    ts_off: u8,
+    val_off: u8,
 }
 
 #[derive(Clone, Copy)]
@@ -194,14 +154,28 @@ struct HistogramWireOffsets {
     buckets_offset: usize,
 }
 
-fn prebake_source_fragments(source: ResponseSource) -> Vec<PrebakedDpFragment> {
-    let mut fragments = Vec::with_capacity(HTTP_STATUS_SLOTS);
+fn prebake_source_fragments(
+    source: ResponseSource,
+    slab: &mut Vec<u8>,
+) -> Box<[DpFrag; HTTP_STATUS_SLOTS]> {
     let start_ts_needle = MAGIC_START_TIMESTAMP.to_le_bytes();
     let ts_needle = MAGIC_TIMESTAMP.to_le_bytes();
     let mut dp_tmp = Vec::with_capacity(128);
+    let mut framed = Vec::with_capacity(128);
     let source_str = source.as_str();
+    let mut frags = vec![
+        DpFrag {
+            off: 0,
+            len: 0,
+            start_ts_off: 0,
+            ts_off: 0,
+            val_off: 0,
+        };
+        HTTP_STATUS_SLOTS
+    ]
+    .into_boxed_slice();
 
-    for slot in 0..HTTP_STATUS_SLOTS {
+    for (slot, dst) in frags.iter_mut().enumerate() {
         let code = slot_to_http_status(slot);
         let code_str = if code > 0 {
             code.to_string()
@@ -221,58 +195,81 @@ fn prebake_source_fragments(source: ResponseSource) -> Vec<PrebakedDpFragment> {
         };
         dp_tmp.clear();
         dp.encode(&mut dp_tmp).expect("encode dp");
-        let mut framed = Vec::with_capacity(dp_tmp.len() + 3);
+        framed.clear();
         write_len_field(&mut framed, 0x0a, dp_tmp.len());
         framed.extend_from_slice(&dp_tmp);
 
-        let start_ts_offset = find_fixed64_offset(&framed, 0x11, start_ts_needle);
-        let ts_offset = find_fixed64_offset(&framed, 0x19, ts_needle);
-        let val_offset = find_fixed64_offset(&framed, 0x31, marker.to_le_bytes());
+        let start_ts_off = find_fixed64_offset(&framed, 0x11, start_ts_needle) as u8;
+        let ts_off = find_fixed64_offset(&framed, 0x19, ts_needle) as u8;
+        let val_off = find_fixed64_offset(&framed, 0x31, marker.to_le_bytes()) as u8;
 
-        fragments.push(PrebakedDpFragment {
-            raw: framed.into_boxed_slice(),
-            start_ts_offset,
-            ts_offset,
-            val_offset,
-        });
+        let off = slab.len() as u32;
+        let len = framed.len() as u16;
+        slab.extend_from_slice(&framed);
+        *dst = DpFrag {
+            off,
+            len,
+            start_ts_off,
+            ts_off,
+            val_off,
+        };
     }
 
-    fragments
+    // SAFETY: `frags` was allocated with exact length `HTTP_STATUS_SLOTS`.
+    unsafe {
+        let ptr = Box::into_raw(frags) as *mut [DpFrag; HTTP_STATUS_SLOTS];
+        Box::from_raw(ptr)
+    }
 }
 
-/// Pre-allocated, zero-heap-churn template for OTLP Protobuf metrics export.
-pub struct OtlpProtoTemplate {
-    resource_header: Vec<u8>,
-    scope_header: Vec<u8>,
-    metric0_meta: Vec<u8>,
-    sum_trailer: Vec<u8>,
-    gateway_fragments: Vec<PrebakedDpFragment>,
-    upstream_fragments: Vec<PrebakedDpFragment>,
-    static_metrics_wire: Vec<u8>,
-    static_start_ts_offsets: Vec<usize>,
-    static_ts_offsets: Vec<usize>,
-    bytes_in_offset: usize,
-    bytes_out_offset: usize,
-    compression_bytes_saved_offset: usize,
-    upstream_retries_offset: usize,
+fn scalar_sum_metric(name: &str, description: &str, unit: &str, idx: usize, agg_proto: i32) -> Metric {
+    Metric {
+        name: name.to_string(),
+        description: description.to_string(),
+        unit: unit.to_string(),
+        data: Some(metric::Data::Sum(Sum {
+            data_points: scalar_dp(make_global_marker(idx), true),
+            aggregation_temporality: agg_proto,
+            is_monotonic: true,
+        })),
+    }
+}
+
+fn scalar_gauge_metric(name: &str, description: &str, idx: usize) -> Metric {
+    Metric {
+        name: name.to_string(),
+        description: description.to_string(),
+        unit: "1".to_string(),
+        data: Some(metric::Data::Gauge(Gauge {
+            data_points: scalar_dp(make_global_marker(idx), false),
+        })),
+    }
+}
+
+pub(in crate::background::metrics_exporter) struct OtlpProtoTemplate {
+    resource_header: Box<[u8]>,
+    scope_header: Box<[u8]>,
+    metric0_meta: Box<[u8]>,
+    sum_trailer: Box<[u8]>,
+    dp_slab: Box<[u8]>,
+    gateway_frags: Box<[DpFrag; HTTP_STATUS_SLOTS]>,
+    upstream_frags: Box<[DpFrag; HTTP_STATUS_SLOTS]>,
+    static_metrics_wire: Box<[u8]>,
+    static_start_ts_offsets: [usize; 12],
+    static_ts_offsets: [usize; 14],
+    global_offsets: [usize; 11],
     hist_offsets: [HistogramWireOffsets; 3],
-    in_flight_offset: usize,
-    ingress_rejected_offset: usize,
-    cache_hits_offset: usize,
-    ffi_errors_offset: usize,
-    config_reloads_offset: usize,
-    config_reload_errors_offset: usize,
-    active_generation_offset: usize,
     sum_dps_buf: Vec<u8>,
 }
 
 impl OtlpProtoTemplate {
-    /// Creates a new template pre-populated with metric definitions and static dimension attributes.
-    pub fn new(service_name: &str, temporality: OtlpTemporality) -> Self {
+    pub(in crate::background::metrics_exporter) fn new(
+        service_name: &str,
+        temporality: OtlpTemporality,
+    ) -> Self {
         let agg_proto = temporality.as_otlp_proto_int();
         let ts_needle = MAGIC_TIMESTAMP.to_le_bytes();
 
-        // 1. Pre-bake Resource field inside ResourceMetrics (tag 1: 0x0a)
         let resource = Resource {
             attributes: vec![
                 KeyValue::new_string("service.name", service_name),
@@ -287,7 +284,6 @@ impl OtlpProtoTemplate {
         write_len_field(&mut resource_header, 0x0a, res_encoded.len());
         resource_header.extend_from_slice(&res_encoded);
 
-        // 2. Pre-bake InstrumentationScope field inside ScopeMetrics (tag 1: 0x0a)
         let scope = InstrumentationScope {
             name: "aurora-edge".to_string(),
             version: env!("CARGO_PKG_VERSION").to_string(),
@@ -300,7 +296,6 @@ impl OtlpProtoTemplate {
         write_len_field(&mut scope_header, 0x0a, scope_encoded.len());
         scope_header.extend_from_slice(&scope_encoded);
 
-        // 3. Pre-bake Metric 0 metadata prefix (`aurora.http_requests_total` sparse exact HTTP Sum)
         let metric0_stub = Metric {
             name: "aurora.http_requests_total".to_string(),
             description: "Total HTTP requests served partitioned by response source and status code"
@@ -313,7 +308,6 @@ impl OtlpProtoTemplate {
             .encode(&mut metric0_meta)
             .expect("encode metric0 meta");
 
-        // 4. Pre-bake empty Sum trailer (`aggregation_temporality`, `is_monotonic`)
         let empty_sum = Sum {
             data_points: Vec::new(),
             aggregation_temporality: agg_proto,
@@ -322,124 +316,86 @@ impl OtlpProtoTemplate {
         let mut sum_trailer = Vec::new();
         empty_sum.encode(&mut sum_trailer).expect("encode sum meta");
 
-        // 5. Pre-bake `HTTP_STATUS_SLOTS` (100..=599 + other) NumberDataPoint fragments per source
-        let gateway_fragments = prebake_source_fragments(ResponseSource::Gateway);
-        let upstream_fragments = prebake_source_fragments(ResponseSource::Upstream);
+        let mut dp_slab = Vec::with_capacity(64 * 1024);
+        let gateway_frags = prebake_source_fragments(ResponseSource::Gateway, &mut dp_slab);
+        let upstream_frags = prebake_source_fragments(ResponseSource::Upstream, &mut dp_slab);
 
-        // 6. Pre-bake static metrics (bytes_in/out, 6 globals, 3 histograms)
         let static_scope = ScopeMetrics {
             scope: None,
             metrics: vec![
-                Metric {
-                    name: "aurora.bytes_in_total".to_string(),
-                    description: "Total request payload bytes received from downstream clients"
-                        .to_string(),
-                    unit: "By".to_string(),
-                    data: Some(metric::Data::Sum(Sum {
-                        data_points: scalar_dp(make_global_marker(0), true),
-                        aggregation_temporality: agg_proto,
-                        is_monotonic: true,
-                    })),
-                },
-                Metric {
-                    name: "aurora.bytes_out_total".to_string(),
-                    description: "Total response payload bytes transmitted to downstream clients"
-                        .to_string(),
-                    unit: "By".to_string(),
-                    data: Some(metric::Data::Sum(Sum {
-                        data_points: scalar_dp(make_global_marker(1), true),
-                        aggregation_temporality: agg_proto,
-                        is_monotonic: true,
-                    })),
-                },
-                Metric {
-                    name: "aurora.compression_bytes_saved_total".to_string(),
-                    description: "Total response payload bytes saved by egress compression"
-                        .to_string(),
-                    unit: "By".to_string(),
-                    data: Some(metric::Data::Sum(Sum {
-                        data_points: scalar_dp(make_global_marker(2), true),
-                        aggregation_temporality: agg_proto,
-                        is_monotonic: true,
-                    })),
-                },
-                Metric {
-                    name: "aurora.upstream_retries_total".to_string(),
-                    description: "Total upstream peer retry attempts across completed requests"
-                        .to_string(),
-                    unit: "1".to_string(),
-                    data: Some(metric::Data::Sum(Sum {
-                        data_points: scalar_dp(make_global_marker(3), true),
-                        aggregation_temporality: agg_proto,
-                        is_monotonic: true,
-                    })),
-                },
-                Metric {
-                    name: "aurora.requests_in_flight".to_string(),
-                    description: "Current number of HTTP requests in flight".to_string(),
-                    unit: "1".to_string(),
-                    data: Some(metric::Data::Gauge(Gauge {
-                        data_points: scalar_dp(make_global_marker(4), false),
-                    })),
-                },
-                Metric {
-                    name: "aurora.ingress_rejected_total".to_string(),
-                    description: "Total requests terminated by Phase 1 ingress plugins".to_string(),
-                    unit: "1".to_string(),
-                    data: Some(metric::Data::Sum(Sum {
-                        data_points: scalar_dp(make_global_marker(5), true),
-                        aggregation_temporality: agg_proto,
-                        is_monotonic: true,
-                    })),
-                },
-                Metric {
-                    name: "aurora.cache_hits_total".to_string(),
-                    description: "Total Phase 1 HTTP cache hits".to_string(),
-                    unit: "1".to_string(),
-                    data: Some(metric::Data::Sum(Sum {
-                        data_points: scalar_dp(make_global_marker(6), true),
-                        aggregation_temporality: agg_proto,
-                        is_monotonic: true,
-                    })),
-                },
-                Metric {
-                    name: "aurora.ffi_errors_total".to_string(),
-                    description: "Total FFI boundary errors and caught panics".to_string(),
-                    unit: "1".to_string(),
-                    data: Some(metric::Data::Sum(Sum {
-                        data_points: scalar_dp(make_global_marker(7), true),
-                        aggregation_temporality: agg_proto,
-                        is_monotonic: true,
-                    })),
-                },
-                Metric {
-                    name: "aurora.config_reloads_total".to_string(),
-                    description: "Total configuration reload cycles performed".to_string(),
-                    unit: "1".to_string(),
-                    data: Some(metric::Data::Sum(Sum {
-                        data_points: scalar_dp(make_global_marker(8), true),
-                        aggregation_temporality: agg_proto,
-                        is_monotonic: true,
-                    })),
-                },
-                Metric {
-                    name: "aurora.config_reload_errors_total".to_string(),
-                    description: "Total failed configuration reload cycles".to_string(),
-                    unit: "1".to_string(),
-                    data: Some(metric::Data::Sum(Sum {
-                        data_points: scalar_dp(make_global_marker(9), true),
-                        aggregation_temporality: agg_proto,
-                        is_monotonic: true,
-                    })),
-                },
-                Metric {
-                    name: "aurora.active_generation".to_string(),
-                    description: "Active compiled gateway bundle generation".to_string(),
-                    unit: "1".to_string(),
-                    data: Some(metric::Data::Gauge(Gauge {
-                        data_points: scalar_dp(make_global_marker(10), false),
-                    })),
-                },
+                scalar_sum_metric(
+                    "aurora.bytes_in_total",
+                    "Total request payload bytes received from downstream clients",
+                    "By",
+                    0,
+                    agg_proto,
+                ),
+                scalar_sum_metric(
+                    "aurora.bytes_out_total",
+                    "Total response payload bytes transmitted to downstream clients",
+                    "By",
+                    1,
+                    agg_proto,
+                ),
+                scalar_sum_metric(
+                    "aurora.compression_bytes_saved_total",
+                    "Total response payload bytes saved by egress compression",
+                    "By",
+                    2,
+                    agg_proto,
+                ),
+                scalar_sum_metric(
+                    "aurora.upstream_retries_total",
+                    "Total upstream peer retry attempts across completed requests",
+                    "1",
+                    3,
+                    agg_proto,
+                ),
+                scalar_gauge_metric(
+                    "aurora.requests_in_flight",
+                    "Current number of HTTP requests in flight",
+                    4,
+                ),
+                scalar_sum_metric(
+                    "aurora.ingress_rejected_total",
+                    "Total requests terminated by Phase 1 ingress plugins",
+                    "1",
+                    5,
+                    agg_proto,
+                ),
+                scalar_sum_metric(
+                    "aurora.cache_hits_total",
+                    "Total Phase 1 HTTP cache hits",
+                    "1",
+                    6,
+                    agg_proto,
+                ),
+                scalar_sum_metric(
+                    "aurora.ffi_errors_total",
+                    "Total FFI boundary errors and caught panics",
+                    "1",
+                    7,
+                    agg_proto,
+                ),
+                scalar_sum_metric(
+                    "aurora.config_reloads_total",
+                    "Total configuration reload cycles performed",
+                    "1",
+                    8,
+                    agg_proto,
+                ),
+                scalar_sum_metric(
+                    "aurora.config_reload_errors_total",
+                    "Total failed configuration reload cycles",
+                    "1",
+                    9,
+                    agg_proto,
+                ),
+                scalar_gauge_metric(
+                    "aurora.active_generation",
+                    "Active compiled gateway bundle generation",
+                    10,
+                ),
             ],
             schema_url: String::new(),
         };
@@ -488,86 +444,42 @@ impl OtlpProtoTemplate {
         ));
 
         let start_ts_needle = MAGIC_START_TIMESTAMP.to_le_bytes();
-        let mut static_start_ts_offsets = Vec::with_capacity(12);
-        let mut i = 0;
+        let mut static_start_ts_offsets = [0usize; 12];
+        let mut start_count = 0usize;
+        let mut i = 0usize;
         while i + 9 <= static_metrics_wire.len() {
             if static_metrics_wire[i] == 0x11 && static_metrics_wire[i + 1..i + 9] == start_ts_needle
             {
-                static_start_ts_offsets.push(i + 1);
+                static_start_ts_offsets[start_count] = i + 1;
+                start_count += 1;
                 i += 9;
             } else {
                 i += 1;
             }
         }
-        assert_eq!(static_start_ts_offsets.len(), 12);
+        assert_eq!(start_count, 12);
 
-        let mut static_ts_offsets = Vec::with_capacity(14);
+        let mut static_ts_offsets = [0usize; 14];
+        let mut ts_count = 0usize;
         i = 0;
         while i + 9 <= static_metrics_wire.len() {
             if static_metrics_wire[i] == 0x19 && static_metrics_wire[i + 1..i + 9] == ts_needle {
-                static_ts_offsets.push(i + 1);
+                static_ts_offsets[ts_count] = i + 1;
+                ts_count += 1;
                 i += 9;
             } else {
                 i += 1;
             }
         }
-        assert_eq!(static_ts_offsets.len(), 14);
+        assert_eq!(ts_count, 14);
 
-        let bytes_in_offset = find_fixed64_offset(
-            &static_metrics_wire,
-            0x31,
-            make_global_marker(0).to_le_bytes(),
-        );
-        let bytes_out_offset = find_fixed64_offset(
-            &static_metrics_wire,
-            0x31,
-            make_global_marker(1).to_le_bytes(),
-        );
-        let compression_bytes_saved_offset = find_fixed64_offset(
-            &static_metrics_wire,
-            0x31,
-            make_global_marker(2).to_le_bytes(),
-        );
-        let upstream_retries_offset = find_fixed64_offset(
-            &static_metrics_wire,
-            0x31,
-            make_global_marker(3).to_le_bytes(),
-        );
-        let in_flight_offset = find_fixed64_offset(
-            &static_metrics_wire,
-            0x31,
-            make_global_marker(4).to_le_bytes(),
-        );
-        let ingress_rejected_offset = find_fixed64_offset(
-            &static_metrics_wire,
-            0x31,
-            make_global_marker(5).to_le_bytes(),
-        );
-        let cache_hits_offset = find_fixed64_offset(
-            &static_metrics_wire,
-            0x31,
-            make_global_marker(6).to_le_bytes(),
-        );
-        let ffi_errors_offset = find_fixed64_offset(
-            &static_metrics_wire,
-            0x31,
-            make_global_marker(7).to_le_bytes(),
-        );
-        let config_reloads_offset = find_fixed64_offset(
-            &static_metrics_wire,
-            0x31,
-            make_global_marker(8).to_le_bytes(),
-        );
-        let config_reload_errors_offset = find_fixed64_offset(
-            &static_metrics_wire,
-            0x31,
-            make_global_marker(9).to_le_bytes(),
-        );
-        let active_generation_offset = find_fixed64_offset(
-            &static_metrics_wire,
-            0x31,
-            make_global_marker(10).to_le_bytes(),
-        );
+        let global_offsets = core::array::from_fn(|idx| {
+            find_fixed64_offset(
+                &static_metrics_wire,
+                0x31,
+                make_global_marker(idx).to_le_bytes(),
+            )
+        });
 
         let mut hist_offsets = [HistogramWireOffsets {
             count_offset: 0,
@@ -592,34 +504,24 @@ impl OtlpProtoTemplate {
         }
 
         Self {
-            resource_header,
-            scope_header,
-            metric0_meta,
-            sum_trailer,
-            gateway_fragments,
-            upstream_fragments,
-            static_metrics_wire,
+            resource_header: resource_header.into_boxed_slice(),
+            scope_header: scope_header.into_boxed_slice(),
+            metric0_meta: metric0_meta.into_boxed_slice(),
+            sum_trailer: sum_trailer.into_boxed_slice(),
+            dp_slab: dp_slab.into_boxed_slice(),
+            gateway_frags,
+            upstream_frags,
+            static_metrics_wire: static_metrics_wire.into_boxed_slice(),
             static_start_ts_offsets,
             static_ts_offsets,
-            bytes_in_offset,
-            bytes_out_offset,
-            compression_bytes_saved_offset,
-            upstream_retries_offset,
+            global_offsets,
             hist_offsets,
-            in_flight_offset,
-            ingress_rejected_offset,
-            cache_hits_offset,
-            ffi_errors_offset,
-            config_reloads_offset,
-            config_reload_errors_offset,
-            active_generation_offset,
             sum_dps_buf: Vec::with_capacity(4 * 1024),
         }
     }
 
-    /// Encodes `snapshot` into `buf` with sparse bit-scan filtering on exact HTTP status masks.
     #[inline]
-    pub fn update_and_encode(
+    pub(in crate::background::metrics_exporter) fn update_and_encode(
         &mut self,
         snapshot: &MetricsSnapshot,
         start_time_nanos: u64,
@@ -639,22 +541,23 @@ impl OtlpProtoTemplate {
         let now_bytes = now_nanos.to_le_bytes();
         let gw = &snapshot.gateway;
 
-        // 1. Assemble active Sum NumberDataPoints via bit-scan on exact HTTP status masks
         self.sum_dps_buf.clear();
-        for (source, fragments) in [
-            (ResponseSource::Gateway, &self.gateway_fragments),
-            (ResponseSource::Upstream, &self.upstream_fragments),
+        for (source, frags) in [
+            (ResponseSource::Gateway, &*self.gateway_frags),
+            (ResponseSource::Upstream, &*self.upstream_frags),
         ] {
             gw.for_each_status(source, |code, count| {
-                if let Some(frag) = fragments.get(http_status_to_slot(code)) {
+                if let Some(&frag) = frags.get(http_status_to_slot(code)) {
                     let start = self.sum_dps_buf.len();
-                    self.sum_dps_buf.extend_from_slice(&frag.raw);
-                    self.sum_dps_buf[start + frag.start_ts_offset..start + frag.start_ts_offset + 8]
-                        .copy_from_slice(&start_bytes);
-                    self.sum_dps_buf[start + frag.ts_offset..start + frag.ts_offset + 8]
-                        .copy_from_slice(&now_bytes);
-                    self.sum_dps_buf[start + frag.val_offset..start + frag.val_offset + 8]
-                        .copy_from_slice(&(count as i64).to_le_bytes());
+                    let raw_start = frag.off as usize;
+                    let raw = &self.dp_slab[raw_start..raw_start + frag.len as usize];
+                    self.sum_dps_buf.extend_from_slice(raw);
+                    let s_off = start + frag.start_ts_off as usize;
+                    let t_off = start + frag.ts_off as usize;
+                    let v_off = start + frag.val_off as usize;
+                    self.sum_dps_buf[s_off..s_off + 8].copy_from_slice(&start_bytes);
+                    self.sum_dps_buf[t_off..t_off + 8].copy_from_slice(&now_bytes);
+                    self.sum_dps_buf[v_off..v_off + 8].copy_from_slice(&(count as i64).to_le_bytes());
                 }
             });
         }
@@ -684,7 +587,6 @@ impl OtlpProtoTemplate {
         let static_base = buf.len();
         buf.extend_from_slice(&self.static_metrics_wire);
 
-        // 2. Patch static metric start/end timestamps, scalar counters, and histograms in place
         let slice = buf.as_mut_slice();
         for &off in &self.static_start_ts_offsets {
             slice[static_base + off..static_base + off + 8].copy_from_slice(&start_bytes);
@@ -693,22 +595,20 @@ impl OtlpProtoTemplate {
             slice[static_base + off..static_base + off + 8].copy_from_slice(&now_bytes);
         }
 
-        for &(off, val) in &[
-            (self.bytes_in_offset, gw.bytes_in as i64),
-            (self.bytes_out_offset, gw.bytes_out as i64),
-            (
-                self.compression_bytes_saved_offset,
-                gw.compression_bytes_saved as i64,
-            ),
-            (self.upstream_retries_offset, gw.upstream_retries as i64),
-            (self.in_flight_offset, snapshot.global.requests_in_flight as i64),
-            (self.ingress_rejected_offset, snapshot.global.ingress_rejected_total as i64),
-            (self.cache_hits_offset, snapshot.global.cache_hits_total as i64),
-            (self.ffi_errors_offset, snapshot.global.ffi_errors_total as i64),
-            (self.config_reloads_offset, snapshot.global.config_reloads_total as i64),
-            (self.config_reload_errors_offset, snapshot.global.config_reload_errors as i64),
-            (self.active_generation_offset, snapshot.global.active_generation as i64),
-        ] {
+        let vals: [i64; 11] = [
+            gw.bytes_in as i64,
+            gw.bytes_out as i64,
+            gw.compression_bytes_saved as i64,
+            gw.upstream_retries as i64,
+            snapshot.global.requests_in_flight as i64,
+            snapshot.global.ingress_rejected_total as i64,
+            snapshot.global.cache_hits_total as i64,
+            snapshot.global.ffi_errors_total as i64,
+            snapshot.global.config_reloads_total as i64,
+            snapshot.global.config_reload_errors as i64,
+            snapshot.global.active_generation as i64,
+        ];
+        for (&off, val) in self.global_offsets.iter().zip(vals) {
             slice[static_base + off..static_base + off + 8].copy_from_slice(&val.to_le_bytes());
         }
 
@@ -731,29 +631,6 @@ impl OtlpProtoTemplate {
     }
 }
 
-/// Encodes a [`MetricsSnapshot`] into compliant OpenTelemetry binary Protobuf bytes.
-pub fn format_otlp_metrics_proto(
-    snapshot: &MetricsSnapshot,
-    start_time_nanos: u64,
-    service_name: &str,
-    temporality: OtlpTemporality,
-) -> Vec<u8> {
-    let mut template = OtlpProtoTemplate::new(service_name, temporality);
-    let mut buf = Vec::with_capacity(8 * 1024);
-    template.update_and_encode(snapshot, start_time_nanos, &mut buf);
-    buf
-}
-
-/// In-place updates an existing [`OtlpProtoTemplate`] and encodes into `buf`.
-pub fn format_otlp_metrics_proto_into(
-    template: &mut OtlpProtoTemplate,
-    snapshot: &MetricsSnapshot,
-    start_time_nanos: u64,
-    buf: &mut Vec<u8>,
-) {
-    template.update_and_encode(snapshot, start_time_nanos, buf);
-}
-
 #[cfg(test)]
 mod tests {
     use super::super::model::{ExportMetricsServiceRequest, any_value};
@@ -761,7 +638,7 @@ mod tests {
     use aurora_observability::{MetricsStore, RequestMetricsSample, ResponseSource};
 
     #[test]
-    fn test_format_otlp_metrics_proto() {
+    fn format_proto() {
         let store = MetricsStore::with_cores(2);
         store.record_request_on_core(
             0,
@@ -797,8 +674,9 @@ mod tests {
 
         let snapshot = store.snapshot();
         let start_ns = snapshot.captured_at_nanos.saturating_sub(1_000_000_000);
-        let bytes =
-            format_otlp_metrics_proto(&snapshot, start_ns, "test-service", OtlpTemporality::Delta);
+        let mut template = OtlpProtoTemplate::new("test-service", OtlpTemporality::Delta);
+        let mut bytes = Vec::with_capacity(8 * 1024);
+        template.update_and_encode(&snapshot, start_ns, &mut bytes);
         assert!(!bytes.is_empty());
 
         let decoded =
@@ -810,7 +688,7 @@ mod tests {
                 .as_ref()
                 .unwrap()
                 .value,
-            Some(any_value::Value::StringValue("test-service".to_string()))
+            Some(any_value::Value::String("test-service".to_string()))
         );
 
         let official = <opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest as prost_otlp::Message>::decode(&bytes[..])
@@ -861,20 +739,5 @@ mod tests {
         } else {
             panic!("Expected upstream Histogram metric");
         }
-    }
-
-    #[test]
-    fn test_proto_template_reuse() {
-        let store = MetricsStore::new();
-        let mut template = OtlpProtoTemplate::new("reuse-service", OtlpTemporality::Cumulative);
-        let mut buf = Vec::with_capacity(8 * 1024);
-
-        let snap1 = store.snapshot();
-        template.update_and_encode(&snap1, snap1.captured_at_nanos, &mut buf);
-        let len1 = buf.len();
-
-        let snap2 = store.snapshot();
-        template.update_and_encode(&snap2, snap1.captured_at_nanos, &mut buf);
-        assert_eq!(buf.len(), len1);
     }
 }

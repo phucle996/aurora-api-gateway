@@ -1,9 +1,3 @@
-//! OTLP JSON Serialization Subsystem (`otlp_log_shipper::json`).
-//!
-//! ```text
-//!   &[TelemetryBatch] ──► OtlpJsonEnvelope + fast LUT stamping ──► JSON bytes buffer
-//! ```
+mod template;
 
-pub mod template;
-
-pub use template::{OTLP_SCHEMA_URL, OtlpJsonEnvelope, format_otlp_records_json};
+pub(super) use template::{OtlpJsonEnvelope, format_otlp_records_json};

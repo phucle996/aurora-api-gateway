@@ -1,123 +1,38 @@
-//! AWS Signature Version 4 Signer (`ring::digest::SHA256` + `ring::hmac::HMAC_SHA256`).
-//!
-//! ```text
-//!   SigV4Signer::new(access_key, secret_key, region, host_header)
-//!         │
-//!         ├─► daily key cache hit (YYYYMMDD == cached_date) ──► reuse kSigning
-//!         ├─► daily key cache miss ──► HMAC_SHA256 chain (AWS4secret -> date -> region -> s3 -> aws4_request)
-//!         └─► CanonicalRequest -> SHA256 -> StringToSign -> HMAC_SHA256 -> HTTP/1.1 PUT headers into out_head
-//!
-//!   Cache & Header Layout:
-//!   ┌────────────────────────────────────────────────────────────────────────────┐
-//!   │ SigV4Signer { cached_date: [u8; 8], cached_signing_key: Option<hmac::Key> } │
-//!   │ Output Head: PUT {uri} HTTP/1.1 | Host | x-amz-date | x-amz-content-sha256 │
-//!   │              [x-amz-security-token] | Authorization | Content-Length (LUT) │
-//!   └────────────────────────────────────────────────────────────────────────────┘
-//! ```
-//!
-//! Precomputes `AWS4{secret}` prefix and caches the daily `kSigning` key (`YYYYMMDD`)
-//! so same-day S3 `PUT` uploads execute only a single `HMAC_SHA256(StringToSign)`.
-
+use aurora_engine::lut::decimal::fast_write_u64;
 use ring::{digest, hmac};
 
-const HEX: &[u8; 16] = b"0123456789abcdef";
+use crate::wire_baked::format_hex64;
+
 const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
 
-/// Percent-encodes an S3 URI path per AWS SigV4 (`A-Za-z0-9-._~/` unencoded).
-pub fn encode_s3_canonical_uri(path: &str) -> String {
-    let bytes = path.as_bytes();
-    let needs_encode = bytes
-        .iter()
-        .any(|&b| !(b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'/')));
-    if !needs_encode {
-        return path.to_string();
-    }
-    let mut out = String::with_capacity(path.len() + 16);
-    for &b in bytes {
+fn encode_s3_canonical_uri_into(path: &[u8], out: &mut Vec<u8>) {
+    out.clear();
+    out.reserve(path.len());
+    for &b in path {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'/') {
-            out.push(b as char);
+            out.push(b);
         } else {
-            out.push('%');
-            out.push(HEX_UPPER[(b >> 4) as usize] as char);
-            out.push(HEX_UPPER[(b & 0x0f) as usize] as char);
-        }
-    }
-    out
-}
-
-/// Encodes arbitrary bytes as lowercase hex into `out`.
-#[inline]
-pub fn write_hex_lower(bytes: &[u8], out: &mut [u8]) {
-    for (i, &b) in bytes.iter().enumerate() {
-        if let Some(dst) = out.get_mut(i * 2..i * 2 + 2) {
-            dst[0] = HEX[(b >> 4) as usize];
-            dst[1] = HEX[(b & 0x0f) as usize];
+            out.push(b'%');
+            out.push(HEX_UPPER[(b >> 4) as usize]);
+            out.push(HEX_UPPER[(b & 0x0f) as usize]);
         }
     }
 }
 
-/// Converts Unix epoch seconds into `(year, month, day, hour, min, sec)` UTC.
-pub fn unix_secs_to_utc_ymdhms(secs: u64) -> (u32, u32, u32, u32, u32, u32) {
-    let sec = (secs % 60) as u32;
-    let total_mins = secs / 60;
-    let min = (total_mins % 60) as u32;
-    let total_hours = total_mins / 60;
-    let hour = (total_hours % 24) as u32;
-    let days = (total_hours / 24) as i64;
-
-    // Howard Hinnant's civil-from-days algorithm (exact Gregorian UTC, 0 allocs)
-    let z = days + 719468;
-    let era = z.div_euclid(146097);
-    let doe = z.rem_euclid(146097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = (y + if m <= 2 { 1 } else { 0 }) as u32;
-    (year, m as u32, d as u32, hour, min, sec)
-}
-
-/// Formats `YYYYMMDDTHHMMSSZ` (16 bytes) and `YYYYMMDD` (8 bytes) from Unix seconds.
-pub fn format_amz_date(unix_secs: u64) -> ([u8; 16], [u8; 8]) {
-    let (y, m, d, hh, mm, ss) = unix_secs_to_utc_ymdhms(unix_secs);
-    let mut full = [0u8; 16];
-    full[0] = b'0' + ((y / 1000) % 10) as u8;
-    full[1] = b'0' + ((y / 100) % 10) as u8;
-    full[2] = b'0' + ((y / 10) % 10) as u8;
-    full[3] = b'0' + (y % 10) as u8;
-    full[4] = b'0' + (m / 10) as u8;
-    full[5] = b'0' + (m % 10) as u8;
-    full[6] = b'0' + (d / 10) as u8;
-    full[7] = b'0' + (d % 10) as u8;
-    full[8] = b'T';
-    full[9] = b'0' + (hh / 10) as u8;
-    full[10] = b'0' + (hh % 10) as u8;
-    full[11] = b'0' + (mm / 10) as u8;
-    full[12] = b'0' + (mm % 10) as u8;
-    full[13] = b'0' + (ss / 10) as u8;
-    full[14] = b'0' + (ss % 10) as u8;
-    full[15] = b'Z';
-
-    let mut date = [0u8; 8];
-    date.copy_from_slice(&full[..8]);
-    (full, date)
-}
-
-/// Precomputed AWS SigV4 signer with per-day `kSigning` key caching.
-pub struct SigV4Signer {
+pub(super) struct SigV4Signer {
     access_key_id: String,
     aws4_secret: Vec<u8>,
     region: String,
     host_header: String,
     cached_date: [u8; 8],
     cached_signing_key: Option<hmac::Key>,
+    encoded_uri_buf: Vec<u8>,
+    canon_req_buf: Vec<u8>,
+    sts_buf: Vec<u8>,
 }
 
 impl SigV4Signer {
-    /// Creates a new signer with precomputed `AWS4{secret}` key material.
-    pub fn new(
+    pub(super) fn new(
         access_key_id: impl Into<String>,
         secret_access_key: &str,
         region: impl Into<String>,
@@ -133,11 +48,18 @@ impl SigV4Signer {
             host_header: host_header.into(),
             cached_date: [0u8; 8],
             cached_signing_key: None,
+            encoded_uri_buf: Vec::with_capacity(128),
+            canon_req_buf: Vec::with_capacity(512),
+            sts_buf: Vec::with_capacity(192),
         }
     }
 
-    fn signing_key_for_date(&mut self, date_yyyymmdd: &[u8; 8]) -> &hmac::Key {
-        if &self.cached_date != date_yyyymmdd || self.cached_signing_key.is_none() {
+    fn sign_sts_for_date(&mut self, date_yyyymmdd: &[u8; 8]) -> hmac::Tag {
+        let key = if &self.cached_date == date_yyyymmdd
+            && let Some(ref cached) = self.cached_signing_key
+        {
+            cached
+        } else {
             let k_secret = hmac::Key::new(hmac::HMAC_SHA256, &self.aws4_secret);
             let k_date = hmac::sign(&k_secret, date_yyyymmdd);
             let k_date_key = hmac::Key::new(hmac::HMAC_SHA256, k_date.as_ref());
@@ -148,60 +70,82 @@ impl SigV4Signer {
             let k_signing = hmac::sign(&k_service_key, b"aws4_request");
 
             self.cached_date = *date_yyyymmdd;
-            self.cached_signing_key = Some(hmac::Key::new(hmac::HMAC_SHA256, k_signing.as_ref()));
-        }
-        self.cached_signing_key.as_ref().unwrap()
+            self.cached_signing_key
+                .insert(hmac::Key::new(hmac::HMAC_SHA256, k_signing.as_ref()))
+        };
+        hmac::sign(key, &self.sts_buf)
     }
 
-    /// Signs an S3 `PUT` request and writes the complete HTTP/1.1 request headers into `out_head`.
-    pub fn write_signed_put_headers(
+    pub(super) fn write_signed_put_headers(
         &mut self,
-        canonical_uri: &str,
+        raw_uri: &[u8],
         payload_len: usize,
         payload_sha256_hex: &[u8; 64],
-        unix_secs: u64,
+        timestamps: &([u8; 8], [u8; 16]),
         session_token: Option<&str>,
         out_head: &mut Vec<u8>,
     ) {
-        let (amz_date, date_short) = format_amz_date(unix_secs);
-        let amz_date_str = std::str::from_utf8(&amz_date).unwrap_or("");
-        let date_short_str = std::str::from_utf8(&date_short).unwrap_or("");
-        let payload_hash_str = std::str::from_utf8(payload_sha256_hex).unwrap_or("");
-
-        let (signed_headers, token_canon) = match session_token {
-            Some(tok) => (
-                "host;x-amz-content-sha256;x-amz-date;x-amz-security-token",
-                format!("x-amz-security-token:{tok}\n"),
-            ),
-            None => ("host;x-amz-content-sha256;x-amz-date", String::new()),
+        let (date_short, amz_date) = timestamps;
+        let signed_headers: &[u8] = if session_token.is_some() {
+            b"host;x-amz-content-sha256;x-amz-date;x-amz-security-token"
+        } else {
+            b"host;x-amz-content-sha256;x-amz-date"
         };
 
-        let encoded_uri = encode_s3_canonical_uri(canonical_uri);
-        let canonical_request = format!(
-            "PUT\n{encoded_uri}\n\nhost:{host}\nx-amz-content-sha256:{payload_hash_str}\nx-amz-date:{amz_date_str}\n{token_canon}\n{signed_headers}\n{payload_hash_str}",
-            host = self.host_header,
-        );
+        encode_s3_canonical_uri_into(raw_uri, &mut self.encoded_uri_buf);
 
-        let canon_digest = digest::digest(&digest::SHA256, canonical_request.as_bytes());
+        self.canon_req_buf.clear();
+        self.canon_req_buf.extend_from_slice(b"PUT\n");
+        self.canon_req_buf.extend_from_slice(&self.encoded_uri_buf);
+        self.canon_req_buf.extend_from_slice(b"\n\nhost:");
+        self.canon_req_buf
+            .extend_from_slice(self.host_header.as_bytes());
+        self.canon_req_buf
+            .extend_from_slice(b"\nx-amz-content-sha256:");
+        self.canon_req_buf.extend_from_slice(payload_sha256_hex);
+        self.canon_req_buf.extend_from_slice(b"\nx-amz-date:");
+        self.canon_req_buf.extend_from_slice(amz_date);
+        self.canon_req_buf.push(b'\n');
+        if let Some(tok) = session_token {
+            self.canon_req_buf
+                .extend_from_slice(b"x-amz-security-token:");
+            self.canon_req_buf.extend_from_slice(tok.as_bytes());
+            self.canon_req_buf.push(b'\n');
+        }
+        self.canon_req_buf.push(b'\n');
+        self.canon_req_buf.extend_from_slice(signed_headers);
+        self.canon_req_buf.push(b'\n');
+        self.canon_req_buf.extend_from_slice(payload_sha256_hex);
+
+        let canon_digest = digest::digest(&digest::SHA256, &self.canon_req_buf);
         let mut canon_hex = [0u8; 64];
-        write_hex_lower(canon_digest.as_ref(), &mut canon_hex);
-        let canon_hex_str = std::str::from_utf8(&canon_hex).unwrap_or("");
+        if let Ok(arr) = <&[u8; 32]>::try_from(canon_digest.as_ref()) {
+            format_hex64(arr, &mut canon_hex);
+        }
 
-        let scope = format!("{date_short_str}/{}/s3/aws4_request", self.region);
-        let string_to_sign = format!("AWS4-HMAC-SHA256\n{amz_date_str}\n{scope}\n{canon_hex_str}");
+        self.sts_buf.clear();
+        self.sts_buf.extend_from_slice(b"AWS4-HMAC-SHA256\n");
+        self.sts_buf.extend_from_slice(amz_date);
+        self.sts_buf.push(b'\n');
+        self.sts_buf.extend_from_slice(date_short);
+        self.sts_buf.push(b'/');
+        self.sts_buf.extend_from_slice(self.region.as_bytes());
+        self.sts_buf.extend_from_slice(b"/s3/aws4_request\n");
+        self.sts_buf.extend_from_slice(&canon_hex);
 
-        let key = self.signing_key_for_date(&date_short);
-        let sig = hmac::sign(key, string_to_sign.as_bytes());
+        let sig = self.sign_sts_for_date(date_short);
         let mut sig_hex = [0u8; 64];
-        write_hex_lower(sig.as_ref(), &mut sig_hex);
+        if let Ok(arr) = <&[u8; 32]>::try_from(sig.as_ref()) {
+            format_hex64(arr, &mut sig_hex);
+        }
 
         out_head.clear();
         out_head.extend_from_slice(b"PUT ");
-        out_head.extend_from_slice(canonical_uri.as_bytes());
+        out_head.extend_from_slice(&self.encoded_uri_buf);
         out_head.extend_from_slice(b" HTTP/1.1\r\nHost: ");
         out_head.extend_from_slice(self.host_header.as_bytes());
         out_head.extend_from_slice(b"\r\nx-amz-date: ");
-        out_head.extend_from_slice(&amz_date);
+        out_head.extend_from_slice(amz_date);
         out_head.extend_from_slice(b"\r\nx-amz-content-sha256: ");
         out_head.extend_from_slice(payload_sha256_hex);
         out_head.extend_from_slice(b"\r\n");
@@ -213,15 +157,15 @@ impl SigV4Signer {
         out_head.extend_from_slice(b"Authorization: AWS4-HMAC-SHA256 Credential=");
         out_head.extend_from_slice(self.access_key_id.as_bytes());
         out_head.push(b'/');
-        out_head.extend_from_slice(&date_short);
+        out_head.extend_from_slice(date_short);
         out_head.push(b'/');
         out_head.extend_from_slice(self.region.as_bytes());
         out_head.extend_from_slice(b"/s3/aws4_request, SignedHeaders=");
-        out_head.extend_from_slice(signed_headers.as_bytes());
+        out_head.extend_from_slice(signed_headers);
         out_head.extend_from_slice(b", Signature=");
         out_head.extend_from_slice(&sig_hex);
         out_head.extend_from_slice(b"\r\nContent-Length: ");
-        aurora_engine::lut::decimal::fast_write_u64(out_head, payload_len as u64);
+        fast_write_u64(out_head, payload_len as u64);
         out_head.extend_from_slice(b"\r\nConnection: keep-alive\r\n\r\n");
     }
 }
@@ -229,21 +173,10 @@ impl SigV4Signer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::wire_baked::format_amz_timestamps_bytes;
 
     #[test]
-    fn test_unix_secs_to_utc_ymdhms() {
-        // 2024-11-19 11:30:00 UTC -> 1732015800
-        assert_eq!(
-            unix_secs_to_utc_ymdhms(1_732_015_800),
-            (2024, 11, 19, 11, 30, 0)
-        );
-        let (full, short) = format_amz_date(1_732_015_800);
-        assert_eq!(&full, b"20241119T113000Z");
-        assert_eq!(&short, b"20241119");
-    }
-
-    #[test]
-    fn test_sigv4_signing_determinism_and_cache() {
+    fn sign_put() {
         let mut signer = SigV4Signer::new(
             "AKIAIOSFODNN7EXAMPLE",
             "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
@@ -252,29 +185,32 @@ mod tests {
         );
         let payload_hash = digest::digest(&digest::SHA256, b"hello");
         let mut hash_hex = [0u8; 64];
-        write_hex_lower(payload_hash.as_ref(), &mut hash_hex);
+        format_hex64(payload_hash.as_ref().try_into().unwrap(), &mut hash_hex);
+        let timestamps = format_amz_timestamps_bytes(1_732_015_800);
 
         let mut h1 = Vec::new();
         let mut h2 = Vec::new();
         signer.write_signed_put_headers(
-            "/bucket/obj.jsonl",
+            b"/bucket/obj.jsonl",
             5,
             &hash_hex,
-            1_732_015_800,
+            &timestamps,
             None,
             &mut h1,
         );
         signer.write_signed_put_headers(
-            "/bucket/obj.jsonl",
+            b"/bucket/obj.jsonl",
             5,
             &hash_hex,
-            1_732_015_800,
+            &timestamps,
             None,
             &mut h2,
         );
         assert_eq!(h1, h2);
         let text = std::str::from_utf8(&h1).unwrap();
-        assert!(text.contains("Authorization: AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20241119/us-east-1/s3/aws4_request"));
+        assert!(text.contains(
+            "Authorization: AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20241119/us-east-1/s3/aws4_request"
+        ));
         assert!(text.contains("Content-Length: 5\r\n"));
     }
 }

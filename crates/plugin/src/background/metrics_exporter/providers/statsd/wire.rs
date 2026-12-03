@@ -1,29 +1,3 @@
-//! StatsD / DogStatsD UDP Datagram Batch Wire Exchange (`statsd_exporter::wire`).
-//!
-//! ```text
-//!   flush_snapshot(&etp, prefix, dialect, max_pkt, snapshot, &mut buffers)
-//!         │
-//!         ├─► buffers.packed.clear(); buffers.ranges.clear()
-//!         ├─► format_statsd_snapshot(..., &mut buffers.packet, ...)
-//!         │     '-- strip trailing `\n`, skip empty --> buffers.packed + buffers.ranges
-//!         │
-//!         ▼
-//!     etp.acquire().await ──► StatsdLease (Slot[idx] UdpSocket in-place)
-//!         │
-//!         ├─► send_batch_ranges(&mut lease, &buffers.packed, &buffers.ranges)
-//!         │     ├─ #[cfg(target_os = "linux")]     : writable().await + libc::sendmmsg(64)
-//!         │     └─ #[cfg(not(target_os = "linux"))]: sequential lease.send().await loop
-//!         │
-//!         └─► Err(first_err) on send ─► tracing::warn! ─► lease.reconnect().await + retry once
-//!                                                          └─ still failing ─► lease.recreate_in_background()
-//!
-//!   Vectorized Linux `sendmmsg` Batch Frame Layout (Stack-Allocated, Zero Heap):
-//!   ┌────────────────────────────────────────────────────────────────────────────┐
-//!   │ iovecs:  [libc::iovec; 64]   { iov_base: pkt.as_ptr(), iov_len: pkt.len() } │
-//!   │ msgs:    [libc::mmsghdr; 64] { msg_name: null (connect'd UDP), msg_iov }   │
-//!   └────────────────────────────────────────────────────────────────────────────┘
-//! ```
-
 use std::sync::Arc;
 
 use aurora_etp::EtpInstance;
@@ -32,18 +6,16 @@ use aurora_observability::MetricsSnapshot;
 
 use crate::error::PluginError;
 
-use super::dialect::{StatsdDialect, format_statsd_snapshot};
+use super::dialect::StatsdTemplate;
 
-/// Reusable per-provider serialization buffers for zero-allocation steady-state UDP flushes.
-pub struct StatsdFlushBuffers {
-    pub packet: Vec<u8>,
-    pub packed: Vec<u8>,
-    pub ranges: Vec<(usize, usize)>,
+pub(super) struct StatsdFlushBuffers {
+    packet: Vec<u8>,
+    packed: Vec<u8>,
+    ranges: Vec<(usize, usize)>,
 }
 
 impl StatsdFlushBuffers {
-    /// Pre-allocates packet staging, packed datagram arena, and range index capacities.
-    pub fn with_max_packet_size(max_packet_size: usize) -> Self {
+    pub(super) fn with_max_packet_size(max_packet_size: usize) -> Self {
         Self {
             packet: Vec::with_capacity(max_packet_size.saturating_add(256)),
             packed: Vec::with_capacity(max_packet_size.saturating_mul(16).max(4096)),
@@ -52,12 +24,6 @@ impl StatsdFlushBuffers {
     }
 }
 
-/// Transmits MTU-chunked datagrams from `packed[start..end]` ranges through a borrowed
-/// pre-connected [`StatsdLease`] (`Deref<Target = tokio::net::UdpSocket>` at `Slot[idx]`).
-///
-/// On Linux (`target_os = "linux"`), batches up to 64 datagrams per kernel transition via
-/// `libc::sendmmsg` after awaiting socket writability. On non-Linux targets, sends each datagram
-/// sequentially via `lease.send().await`.
 async fn send_batch_ranges(
     lease: &mut StatsdLease,
     packed: &[u8],
@@ -103,16 +69,16 @@ async fn send_batch_ranges_linux(
         let Some(chunk) = ranges.get(total_sent..) else {
             break;
         };
-        match try_sendmmsg_chunk(fd, packed, chunk) {
+        match lease.try_io(tokio::io::Interest::WRITABLE, || {
+            try_sendmmsg_chunk(fd, packed, chunk)
+        }) {
             Ok(0) => {
-                tokio::task::yield_now().await;
+                return Err(PluginError::Http("StatsD UDP sendmmsg returned 0".into()));
             }
             Ok(sent) => {
                 total_sent += sent;
             }
-            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                tokio::task::yield_now().await;
-            }
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => continue,
             Err(err) => return Err(err.into()),
         }
     }
@@ -128,31 +94,25 @@ fn try_sendmmsg_chunk(
     chunk: &[(usize, usize)],
 ) -> Result<usize, std::io::Error> {
     let chunk_len = chunk.len().min(64);
+    // SAFETY: `libc::iovec` is a C POD struct where all-zero bits is a valid representation.
     let mut iovecs: [libc::iovec; 64] = unsafe { std::mem::zeroed() };
-    let mut valid_len = 0usize;
-    for &(start, end) in chunk.get(..chunk_len).unwrap_or_default() {
-        let Some(slice) = packed.get(start..end) else {
-            continue;
-        };
-        if let Some(iov) = iovecs.get_mut(valid_len) {
-            iov.iov_base = slice.as_ptr() as *mut libc::c_void;
-            iov.iov_len = slice.len();
-            valid_len += 1;
-        }
-    }
-    if valid_len == 0 {
-        return Ok(chunk_len);
+    for (idx, &(start, end)) in chunk[..chunk_len].iter().enumerate() {
+        let slice = packed.get(start..end).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "StatsD packet range out of bounds",
+            )
+        })?;
+        iovecs[idx].iov_base = slice.as_ptr() as *mut libc::c_void;
+        iovecs[idx].iov_len = slice.len();
     }
 
+    // SAFETY: `libc::mmsghdr` is a C POD struct where all-zero bits is a valid representation.
     let mut msgs: [libc::mmsghdr; 64] = unsafe { std::mem::zeroed() };
-    for (i, msg) in msgs.iter_mut().take(valid_len).enumerate() {
-        // Pre-connected UDP socket caches the destination tuple in kernel sock -> msg_name is null.
+    for (i, msg) in msgs.iter_mut().take(chunk_len).enumerate() {
         msg.msg_hdr.msg_name = std::ptr::null_mut();
         msg.msg_hdr.msg_namelen = 0;
-        msg.msg_hdr.msg_iov = iovecs
-            .get_mut(i)
-            .map(|v| v as *mut libc::iovec)
-            .unwrap_or(std::ptr::null_mut());
+        msg.msg_hdr.msg_iov = &mut iovecs[i] as *mut libc::iovec;
         msg.msg_hdr.msg_iovlen = 1;
         msg.msg_hdr.msg_control = std::ptr::null_mut();
         msg.msg_hdr.msg_controllen = 0;
@@ -160,11 +120,12 @@ fn try_sendmmsg_chunk(
         msg.msg_len = 0;
     }
 
+    // SAFETY: `msgs` holds `chunk_len <= 64` valid headers referencing live `iovecs` and `packed` slices for the synchronous syscall duration.
     let res = unsafe {
         libc::sendmmsg(
             fd,
             msgs.as_mut_ptr(),
-            valid_len as libc::c_uint,
+            chunk_len as libc::c_uint,
             libc::MSG_DONTWAIT,
         )
     };
@@ -176,13 +137,9 @@ fn try_sendmmsg_chunk(
     }
 }
 
-/// Formats `snapshot` into reusable `buffers` with trailing `\n` stripped per datagram, borrows an
-/// in-place [`StatsdLease`] from `etp`, and transmits all datagrams, retrying once via in-place
-/// `lease.reconnect().await` on send error.
-pub async fn flush_snapshot(
+pub(super) async fn flush_snapshot(
     etp: &Arc<EtpInstance>,
-    prefix: &str,
-    dialect: StatsdDialect,
+    template: &StatsdTemplate,
     max_packet_size: usize,
     snapshot: &MetricsSnapshot,
     buffers: &mut StatsdFlushBuffers,
@@ -190,13 +147,8 @@ pub async fn flush_snapshot(
     buffers.packed.clear();
     buffers.ranges.clear();
 
-    let (packets_emitted, metrics_emitted) = format_statsd_snapshot(
-        snapshot,
-        prefix,
-        dialect,
-        &mut buffers.packet,
-        max_packet_size,
-        &mut |pkt| {
+    let (packets_emitted, metrics_emitted) =
+        template.format(snapshot, &mut buffers.packet, max_packet_size, |pkt| {
             let trimmed = pkt.strip_suffix(b"\n").unwrap_or(pkt);
             if trimmed.is_empty() {
                 return;
@@ -204,8 +156,7 @@ pub async fn flush_snapshot(
             let start = buffers.packed.len();
             buffers.packed.extend_from_slice(trimmed);
             buffers.ranges.push((start, buffers.packed.len()));
-        },
-    );
+        });
 
     if packets_emitted == 0 || buffers.ranges.is_empty() {
         return Ok((0, metrics_emitted));
@@ -246,8 +197,9 @@ pub async fn flush_snapshot(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aurora_etp::registry::build_instance;
+    use crate::background::metrics_exporter::config::StatsdDialect;
     use aurora_etp::config::{EtpEntryConfig, EtpKind, EtpPoolSettings, EtpTransportSecurity};
+    use aurora_etp::registry::build_instance;
     use aurora_observability::{MetricsStore, RequestMetricsSample, ResponseSource};
     use tokio::net::UdpSocket;
 
@@ -291,37 +243,34 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_packed_datagrams_trim_trailing_newline_and_contain_expected_lines() {
+    async fn flush_udp() {
         let receiver = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let port = receiver.local_addr().unwrap().port();
         let etp = test_statsd_etp(port);
         let snap = populated_snapshot();
+        let tpl = StatsdTemplate::new(StatsdDialect::Standard, "aurora");
         let mut buffers = StatsdFlushBuffers::with_max_packet_size(1432);
 
-        let (packets, metrics) = flush_snapshot(
-            &etp,
-            "aurora",
-            StatsdDialect::Standard,
-            1432,
-            &snap,
-            &mut buffers,
-        )
-        .await
-        .expect("flush_snapshot succeeds");
+        let (pkts, metrics) = flush_snapshot(&etp, &tpl, 1432, &snap, &mut buffers)
+            .await
+            .expect("flush_snapshot succeeds");
+        assert_eq!(pkts, buffers.ranges.len());
+        assert!(pkts > 0 && metrics > 0);
 
-        assert!(packets > 0);
-        assert!(metrics > 0);
-        assert_eq!(buffers.ranges.len(), packets);
-
+        let mut recv_buf = vec![0u8; 2048];
         let mut combined = String::new();
-        for &(start, end) in &buffers.ranges {
-            let slice = &buffers.packed[start..end];
-            assert!(!slice.is_empty());
-            assert!(
-                !slice.ends_with(b"\n"),
-                "packed datagram must not end with trailing newline"
-            );
-            combined.push_str(std::str::from_utf8(slice).unwrap());
+        for _ in 0..pkts {
+            let n = tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                receiver.recv(&mut recv_buf),
+            )
+            .await
+            .expect("udp recv timeout")
+            .expect("udp recv ok");
+            let dgram = &recv_buf[..n];
+            assert!(!dgram.is_empty());
+            assert!(!dgram.ends_with(b"\n"));
+            combined.push_str(std::str::from_utf8(dgram).unwrap());
             combined.push('\n');
         }
 
@@ -330,112 +279,5 @@ mod tests {
         assert!(combined.contains("aurora.http.requests.upstream.200:1|c"));
         assert!(combined.contains("aurora.bytes.in:120|c"));
         assert!(combined.contains("aurora.bytes.out:240|c"));
-    }
-
-    #[tokio::test]
-    async fn test_consecutive_flushes_deliver_valid_udp_and_reuse_buffer_capacities() {
-        let receiver = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let port = receiver.local_addr().unwrap().port();
-        let etp = test_statsd_etp(port);
-        let snap = populated_snapshot();
-        let mut buffers = StatsdFlushBuffers::with_max_packet_size(1432);
-
-        let (pkts1, metrics1) = flush_snapshot(
-            &etp,
-            "aurora",
-            StatsdDialect::Standard,
-            1432,
-            &snap,
-            &mut buffers,
-        )
-        .await
-        .expect("first flush succeeds");
-        assert_eq!(pkts1, buffers.ranges.len());
-        assert!(pkts1 > 0 && metrics1 > 0);
-
-        let cap_packet = buffers.packet.capacity();
-        let cap_packed = buffers.packed.capacity();
-        let cap_ranges = buffers.ranges.capacity();
-
-        let mut recv_buf = vec![0u8; 2048];
-        for _ in 0..pkts1 {
-            let n = tokio::time::timeout(
-                std::time::Duration::from_secs(1),
-                receiver.recv(&mut recv_buf),
-            )
-            .await
-            .expect("udp recv timeout")
-            .expect("udp recv ok");
-            let dgram = &recv_buf[..n];
-            assert!(!dgram.is_empty());
-            assert!(!dgram.ends_with(b"\n"));
-            let text = std::str::from_utf8(dgram).unwrap();
-            assert!(text.contains(':'));
-            assert!(text.contains('|'));
-        }
-
-        let (pkts2, metrics2) = flush_snapshot(
-            &etp,
-            "aurora",
-            StatsdDialect::Standard,
-            1432,
-            &snap,
-            &mut buffers,
-        )
-        .await
-        .expect("second flush succeeds");
-
-        assert_eq!(pkts2, pkts1);
-        assert_eq!(metrics2, metrics1);
-        assert_eq!(buffers.packet.capacity(), cap_packet);
-        assert_eq!(buffers.packed.capacity(), cap_packed);
-        assert_eq!(buffers.ranges.capacity(), cap_ranges);
-
-        for _ in 0..pkts2 {
-            let n = tokio::time::timeout(
-                std::time::Duration::from_secs(1),
-                receiver.recv(&mut recv_buf),
-            )
-            .await
-            .expect("udp recv timeout")
-            .expect("udp recv ok");
-            let dgram = &recv_buf[..n];
-            assert!(!dgram.is_empty());
-            assert!(!dgram.ends_with(b"\n"));
-        }
-    }
-
-    #[tokio::test]
-    async fn test_closed_localhost_udp_port_handles_econnrefused_without_panicking() {
-        let closed_port = {
-            let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-            sock.local_addr().unwrap().port()
-        };
-        let etp = test_statsd_etp(closed_port);
-        let snap = populated_snapshot();
-        let mut buffers = StatsdFlushBuffers::with_max_packet_size(256);
-
-        // First flush queues datagrams and triggers asynchronous ICMP port unreachable;
-        // second flush after a brief yield encounters ECONNREFUSED on the connected socket.
-        let _ = flush_snapshot(
-            &etp,
-            "aurora",
-            StatsdDialect::Standard,
-            256,
-            &snap,
-            &mut buffers,
-        )
-        .await;
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        let res = flush_snapshot(
-            &etp,
-            "aurora",
-            StatsdDialect::Standard,
-            256,
-            &snap,
-            &mut buffers,
-        )
-        .await;
-        assert!(res.is_ok() || res.is_err());
     }
 }

@@ -1,19 +1,9 @@
-//! Access Log Exporter Configuration Schema & Validation (`log_exporter::validation`).
-//!
-//! ```text
-//!   serde_json::Value ──► Deserialize LogExporterConfig { targets }
-//!         │
-//!         ├─► targets.is_empty() ──► Err(PluginError::Config)
-//!         └─► For each target:
-//!               ├─► mode == "local" ──► target (stdout|stderr|/abs), format (text|json|clf), bounds
-//!               └─► mode == "etp"   ──► etp_id != "", labels, index, prefix, topic syntax checks
-//! ```
-
 use serde_json::Value;
 
 use super::config::{
-    CompressionCodec, EsCompression, EtpLogTargetConfig, KafkaAckMode, KafkaLogFormat,
-    LocalLogTargetConfig, LogExporterConfig, LogTargetConfig, PartitionStrategy, S3Compression,
+    ClickHouseFormat, CompressionCodec, EsCompression, EtpLogTargetConfig, KafkaAckMode,
+    KafkaLogFormat, LocalLogTargetConfig, LogExporterConfig, LogTargetConfig, PartitionStrategy,
+    S3Compression,
 };
 use crate::error::PluginError;
 
@@ -115,6 +105,14 @@ fn validate_etp_target(
             "Plugin '{plugin_id}' target[{idx}]: service_name cannot be empty"
         )));
     }
+    if let Some(ref db) = cfg.database {
+        let trimmed = db.trim();
+        if !trimmed.is_empty() && !trimmed.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+            return Err(PluginError::Config(format!(
+                "Plugin '{plugin_id}' target[{idx}]: invalid database '{db}': must be ASCII alphanumeric or '_'"
+            )));
+        }
+    }
     if let Some(ms) = cfg.flush_interval_ms
         && !(10..=600_000).contains(&ms)
     {
@@ -187,28 +185,22 @@ fn validate_etp_target(
             )));
         }
     }
-    if let Some(ref fmt) = cfg.format {
-        let f = fmt.trim().to_ascii_lowercase();
-        let valid_ch = matches!(
-            f.as_str(),
-            "row_binary" | "rowbinary" | "json" | "json_each_row" | "jsoneachrow"
-        );
-        let valid_kafka = KafkaLogFormat::parse(&f).is_ok();
-        if !valid_ch && !valid_kafka {
-            return Err(PluginError::Config(format!(
-                "Plugin '{plugin_id}' target[{idx}]: unsupported format '{fmt}'"
-            )));
-        }
+    if let Some(ref fmt) = cfg.format
+        && ClickHouseFormat::parse(fmt).is_err()
+        && KafkaLogFormat::parse(fmt).is_err()
+    {
+        return Err(PluginError::Config(format!(
+            "Plugin '{plugin_id}' target[{idx}]: unsupported format '{fmt}'"
+        )));
     }
-    if let Some(ref comp) = cfg.compression {
-        let valid = EsCompression::parse(comp).is_ok()
-            || S3Compression::parse(comp).is_ok()
-            || CompressionCodec::parse(comp).is_ok();
-        if !valid {
-            return Err(PluginError::Config(format!(
-                "Plugin '{plugin_id}' target[{idx}]: unsupported compression '{comp}'"
-            )));
-        }
+    if let Some(ref comp) = cfg.compression
+        && EsCompression::parse(comp).is_err()
+        && S3Compression::parse(comp).is_err()
+        && CompressionCodec::parse(comp).is_err()
+    {
+        return Err(PluginError::Config(format!(
+            "Plugin '{plugin_id}' target[{idx}]: unsupported compression '{comp}'"
+        )));
     }
     if let Some(ref acks) = cfg.acks {
         KafkaAckMode::parse(acks)?;
@@ -219,7 +211,6 @@ fn validate_etp_target(
     Ok(())
 }
 
-/// Validates [`LogExporterConfig`] at configuration compilation time.
 pub fn validate_log_exporter_config(
     plugin_id: &str,
     config_val: &Value,
@@ -252,7 +243,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn test_validate_mixed_local_and_etp_targets() {
+    fn validate_config() {
         let raw = json!({
             "targets": [
                 {
@@ -282,10 +273,6 @@ mod tests {
 
         let cfg = validate_log_exporter_config("log_exporter", &raw).unwrap();
         assert_eq!(cfg.targets.len(), 3);
-    }
-
-    #[test]
-    fn test_reject_empty_targets_and_missing_etp_id() {
         assert!(validate_log_exporter_config("log_exporter", &json!({ "targets": [] })).is_err());
         assert!(
             validate_log_exporter_config(
