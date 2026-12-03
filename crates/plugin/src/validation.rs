@@ -126,7 +126,7 @@ pub fn validate_plugin_config(plugin: &mut PluginConfig) -> Result<(), PluginErr
                 serde_json::to_value(normalized).map_err(|e| PluginError::Config(e.to_string()))?;
         }
         "waf_lite" => {
-            let normalized = crate::ingress::waf_lite::validation::validate_waf_lite_config(
+            let normalized = crate::ingress::waf_lite::validate_waf_lite_config(
                 &plugin.id,
                 &plugin.config,
             )?;
