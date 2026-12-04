@@ -23,7 +23,7 @@ func NewRepository(pools *db.Pools) *Repository {
 func (r *Repository) List(ctx context.Context, page httpx.PageQuery, protocolFilter string) ([]Listener, int, error) {
 	rows, err := r.pools.Reader.QueryContext(ctx, `
 		WITH filtered AS (
-			SELECT id, name, bind, port, protocol, http2, http3, proxy_protocol,
+			SELECT id, name, bind, port, protocol, http1, http2, http3, proxy_protocol,
 			       default_ssl_id, forward_target_type, upstream_id, direct_endpoint,
 			       acl_json, proxy_timeout, proxy_connect_timeout,
 			       enabled, version, created_at, updated_at
@@ -34,7 +34,7 @@ func (r *Repository) List(ctx context.Context, page httpx.PageQuery, protocolFil
 		counted AS (
 			SELECT COUNT(1) AS total FROM filtered
 		)
-		SELECT f.id, f.name, f.bind, f.port, f.protocol, f.http2, f.http3, f.proxy_protocol,
+		SELECT f.id, f.name, f.bind, f.port, f.protocol, f.http1, f.http2, f.http3, f.proxy_protocol,
 		       f.default_ssl_id, f.forward_target_type, f.upstream_id, f.direct_endpoint,
 		       f.acl_json, f.proxy_timeout, f.proxy_connect_timeout,
 		       f.enabled, f.version, f.created_at, f.updated_at, c.total
@@ -52,16 +52,17 @@ func (r *Repository) List(ctx context.Context, page httpx.PageQuery, protocolFil
 	total := 0
 	for rows.Next() {
 		var rec record
-		var h2, h3, pp, en int
+		var h1, h2, h3, pp, en int
 		if err := rows.Scan(
 			&rec.ID, &rec.Name, &rec.Bind, &rec.Port, &rec.Protocol,
-			&h2, &h3, &pp, &rec.DefaultSSLID, &rec.ForwardTargetType,
+			&h1, &h2, &h3, &pp, &rec.DefaultSSLID, &rec.ForwardTargetType,
 			&rec.UpstreamID, &rec.DirectEndpoint, &rec.ACLJSON,
 			&rec.ProxyTimeout, &rec.ProxyConnectTimeout,
 			&en, &rec.Version, &rec.CreatedAt, &rec.UpdatedAt, &total,
 		); err != nil {
 			return nil, 0, httpx.Internal("scan listener", err)
 		}
+		rec.HTTP1 = h1 == 1
 		rec.HTTP2 = h2 == 1
 		rec.HTTP3 = h3 == 1
 		rec.ProxyProtocol = pp == 1
@@ -80,14 +81,14 @@ func (r *Repository) List(ctx context.Context, page httpx.PageQuery, protocolFil
 func (r *Repository) GetByID(ctx context.Context, id string) (*Listener, error) {
 	row := r.pools.Reader.QueryRowContext(ctx, `
 		WITH target AS (
-			SELECT id, name, bind, port, protocol, http2, http3, proxy_protocol,
+			SELECT id, name, bind, port, protocol, http1, http2, http3, proxy_protocol,
 			       default_ssl_id, forward_target_type, upstream_id, direct_endpoint,
 			       acl_json, proxy_timeout, proxy_connect_timeout,
 			       enabled, version, created_at, updated_at
 			FROM listeners
 			WHERE id = ?
 		)
-		SELECT id, name, bind, port, protocol, http2, http3, proxy_protocol,
+		SELECT id, name, bind, port, protocol, http1, http2, http3, proxy_protocol,
 		       default_ssl_id, forward_target_type, upstream_id, direct_endpoint,
 		       acl_json, proxy_timeout, proxy_connect_timeout,
 		       enabled, version, created_at, updated_at
@@ -154,7 +155,7 @@ func (r *Repository) write(ctx context.Context, in validatedInput, allowUpdate b
 }
 
 func checkWriteGuards(ctx context.Context, tx *sql.Tx, in validatedInput, allowUpdate bool, expectedVersion *int64) (bool, error) {
-	wantsTCP := boolToInt(in.Protocol == "http" || in.Protocol == "https" || in.Protocol == "tcp")
+	wantsTCP := boolToInt(in.Protocol == "http" || in.Protocol == "tcp" || (in.Protocol == "https" && (in.HTTP1 || in.HTTP2)))
 	wantsUDP := boolToInt(in.Protocol == "udp" || (in.Protocol == "https" && in.HTTP3))
 
 	var exists int
@@ -237,16 +238,17 @@ func execUpsert(ctx context.Context, tx *sql.Tx, in validatedInput) (record, err
 	now := db.NowUTC()
 	row := tx.QueryRowContext(ctx, `
 		INSERT INTO listeners (
-			id, name, bind, port, protocol, http2, http3, proxy_protocol,
+			id, name, bind, port, protocol, http1, http2, http3, proxy_protocol,
 			default_ssl_id, forward_target_type, upstream_id, direct_endpoint,
 			acl_json, proxy_timeout, proxy_connect_timeout,
 			enabled, version, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			name                  = excluded.name,
 			bind                  = excluded.bind,
 			port                  = excluded.port,
 			protocol              = excluded.protocol,
+			http1                 = excluded.http1,
 			http2                 = excluded.http2,
 			http3                 = excluded.http3,
 			proxy_protocol        = excluded.proxy_protocol,
@@ -260,12 +262,12 @@ func execUpsert(ctx context.Context, tx *sql.Tx, in validatedInput) (record, err
 			enabled               = excluded.enabled,
 			version               = listeners.version + 1,
 			updated_at            = excluded.updated_at
-		RETURNING id, name, bind, port, protocol, http2, http3, proxy_protocol,
+		RETURNING id, name, bind, port, protocol, http1, http2, http3, proxy_protocol,
 		          default_ssl_id, forward_target_type, upstream_id, direct_endpoint,
 		          acl_json, proxy_timeout, proxy_connect_timeout,
 		          enabled, version, created_at, updated_at
 	`, in.ID, in.Name, in.Bind, in.Port, in.Protocol,
-		boolToInt(in.HTTP2), boolToInt(in.HTTP3), boolToInt(in.ProxyProtocol),
+		boolToInt(in.HTTP1), boolToInt(in.HTTP2), boolToInt(in.HTTP3), boolToInt(in.ProxyProtocol),
 		in.DefaultSSLID, in.ForwardTargetType, in.UpstreamID, in.DirectEndpoint,
 		string(aclBytes), in.ProxyTimeout, in.ProxyConnectTimeout,
 		boolToInt(in.Enabled), now, now)
@@ -305,7 +307,7 @@ func (r *Repository) SetEnabled(ctx context.Context, id string, enabled bool, ex
 		UPDATE listeners
 		SET enabled = ?, version = version + 1, updated_at = ?
 		WHERE id = ?
-		RETURNING id, name, bind, port, protocol, http2, http3, proxy_protocol,
+		RETURNING id, name, bind, port, protocol, http1, http2, http3, proxy_protocol,
 		          default_ssl_id, forward_target_type, upstream_id, direct_endpoint,
 		          acl_json, proxy_timeout, proxy_connect_timeout,
 		          enabled, version, created_at, updated_at
@@ -376,10 +378,10 @@ type rowScanner interface {
 
 func scanRecord(s rowScanner) (record, error) {
 	var rec record
-	var h2, h3, pp, en int
+	var h1, h2, h3, pp, en int
 	err := s.Scan(
 		&rec.ID, &rec.Name, &rec.Bind, &rec.Port, &rec.Protocol,
-		&h2, &h3, &pp, &rec.DefaultSSLID, &rec.ForwardTargetType,
+		&h1, &h2, &h3, &pp, &rec.DefaultSSLID, &rec.ForwardTargetType,
 		&rec.UpstreamID, &rec.DirectEndpoint, &rec.ACLJSON,
 		&rec.ProxyTimeout, &rec.ProxyConnectTimeout,
 		&en, &rec.Version, &rec.CreatedAt, &rec.UpdatedAt,
@@ -387,6 +389,7 @@ func scanRecord(s rowScanner) (record, error) {
 	if err != nil {
 		return record{}, err
 	}
+	rec.HTTP1 = h1 == 1
 	rec.HTTP2 = h2 == 1
 	rec.HTTP3 = h3 == 1
 	rec.ProxyProtocol = pp == 1
@@ -405,6 +408,7 @@ func toView(rec record) Listener {
 		Bind:                rec.Bind,
 		Port:                rec.Port,
 		Protocol:            rec.Protocol,
+		HTTP1:               rec.HTTP1,
 		HTTP2:               rec.HTTP2,
 		HTTP3:               rec.HTTP3,
 		ProxyProtocol:       rec.ProxyProtocol,

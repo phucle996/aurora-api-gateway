@@ -186,6 +186,7 @@ func compileSnapshot(snap *snapshot) (*compiledDraft, error) {
 				Bind:          l.Bind,
 				Port:          l.Port,
 				Protocol:      l.Protocol,
+				HTTP1:         l.HTTP1,
 				HTTP2:         l.HTTP2,
 				HTTP3:         l.HTTP3,
 				ProxyProtocol: l.ProxyProtocol,
@@ -216,7 +217,9 @@ func compileSnapshot(snap *snapshot) (*compiledDraft, error) {
 		l4Services = append(l4Services, L4ServiceSpec{
 			Name:                l.ID,
 			Protocol:            l.Protocol,
+			Bind:                l.Bind,
 			ListenPort:          l.Port,
+			ProxyProtocol:       l.ProxyProtocol && l.Protocol == "tcp",
 			ForwardTargetType:   l.ForwardTargetType,
 			Upstream:            l.UpstreamID,
 			Endpoint:            l.DirectEndpoint,

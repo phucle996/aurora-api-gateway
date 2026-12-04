@@ -454,7 +454,7 @@ func exportETPs(ctx context.Context, tx *sql.Tx, includeSecrets bool, dst *[]etp
 
 func exportListeners(ctx context.Context, tx *sql.Tx, dst *[]listener.UpsertRequest) error {
 	rows, err := tx.QueryContext(ctx, `
-		SELECT id, name, bind, port, protocol, http2, http3, proxy_protocol,
+		SELECT id, name, bind, port, protocol, http1, http2, http3, proxy_protocol,
 		       default_ssl_id, forward_target_type, upstream_id, direct_endpoint,
 		       acl_json, proxy_timeout, proxy_connect_timeout, enabled
 		FROM listeners ORDER BY id ASC
@@ -466,17 +466,19 @@ func exportListeners(ctx context.Context, tx *sql.Tx, dst *[]listener.UpsertRequ
 
 	for rows.Next() {
 		var item listener.UpsertRequest
-		var h2Int, h3Int, ppInt, enInt int
+		var h1Int, h2Int, h3Int, ppInt, enInt int
 		var aclJSON string
 		if err := rows.Scan(&item.ID, &item.Name, &item.Bind, &item.Port, &item.Protocol,
-			&h2Int, &h3Int, &ppInt, &item.DefaultSSLID, &item.ForwardTargetType,
+			&h1Int, &h2Int, &h3Int, &ppInt, &item.DefaultSSLID, &item.ForwardTargetType,
 			&item.UpstreamID, &item.DirectEndpoint, &aclJSON,
 			&item.ProxyTimeout, &item.ProxyConnectTimeout, &enInt); err != nil {
 			return httpx.Internal("scan export listener", err)
 		}
 		if item.Protocol == "http" || item.Protocol == "https" {
+			h1 := h1Int == 1
 			h2 := h2Int == 1
 			h3 := h3Int == 1
+			item.HTTP1 = &h1
 			item.HTTP2 = &h2
 			item.HTTP3 = &h3
 		}

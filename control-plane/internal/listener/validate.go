@@ -20,6 +20,7 @@ type validatedInput struct {
 	Bind                string
 	Port                int
 	Protocol            string
+	HTTP1               bool
 	HTTP2               bool
 	HTTP3               bool
 	ProxyProtocol       bool
@@ -89,13 +90,27 @@ func validateUpsert(id string, req UpsertRequest) (validatedInput, error) {
 			if strings.TrimSpace(req.DefaultSSLID) != "" {
 				return validatedInput{}, httpx.Validation("invalid_default_ssl", "default_ssl_id is only allowed when protocol='https'")
 			}
+			out.HTTP1 = true
+			if req.HTTP1 != nil {
+				out.HTTP1 = *req.HTTP1
+			}
 			out.HTTP2 = req.HTTP2 != nil && *req.HTTP2
+			if !out.HTTP1 && !out.HTTP2 {
+				return validatedInput{}, httpx.Validation("missing_http_version", "L7 http listener must enable at least one of http1 or http2")
+			}
 		} else {
+			out.HTTP1 = true
+			if req.HTTP1 != nil {
+				out.HTTP1 = *req.HTTP1
+			}
 			out.HTTP2 = true
 			if req.HTTP2 != nil {
 				out.HTTP2 = *req.HTTP2
 			}
 			out.HTTP3 = req.HTTP3 != nil && *req.HTTP3
+			if !out.HTTP1 && !out.HTTP2 && !out.HTTP3 {
+				return validatedInput{}, httpx.Validation("missing_http_version", "L7 https listener must enable at least one of http1, http2, or http3")
+			}
 			out.DefaultSSLID = strings.TrimSpace(req.DefaultSSLID)
 			if out.DefaultSSLID != "" {
 				if err := httpx.ValidateSlugID(out.DefaultSSLID); err != nil {
@@ -106,8 +121,11 @@ func validateUpsert(id string, req UpsertRequest) (validatedInput, error) {
 		return out, nil
 	}
 
-	if (req.HTTP2 != nil && *req.HTTP2) || (req.HTTP3 != nil && *req.HTTP3) || strings.TrimSpace(req.DefaultSSLID) != "" {
-		return validatedInput{}, httpx.Validation("invalid_l4_fields", "L4 tcp/udp listener cannot configure http2, http3, or default_ssl_id")
+	if (req.HTTP1 != nil && *req.HTTP1) || (req.HTTP2 != nil && *req.HTTP2) || (req.HTTP3 != nil && *req.HTTP3) || strings.TrimSpace(req.DefaultSSLID) != "" {
+		return validatedInput{}, httpx.Validation("invalid_l4_fields", "L4 tcp/udp listener cannot configure http1, http2, http3, or default_ssl_id")
+	}
+	if proto == "udp" && req.ProxyProtocol {
+		return validatedInput{}, httpx.Validation("invalid_proxy_protocol", "proxy_protocol is not supported on UDP listeners")
 	}
 
 	ft := strings.ToLower(strings.TrimSpace(req.ForwardTargetType))

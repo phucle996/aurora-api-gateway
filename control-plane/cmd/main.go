@@ -13,12 +13,16 @@ import (
 	"github.com/phucle996/aurora-api-gateway/control-plane/internal/audit"
 	"github.com/phucle996/aurora-api-gateway/control-plane/internal/auth"
 	"github.com/phucle996/aurora-api-gateway/control-plane/internal/backup"
+	"github.com/phucle996/aurora-api-gateway/control-plane/internal/changeops"
 	"github.com/phucle996/aurora-api-gateway/control-plane/internal/configops"
+	"github.com/phucle996/aurora-api-gateway/control-plane/internal/console"
 	"github.com/phucle996/aurora-api-gateway/control-plane/internal/etp"
 	"github.com/phucle996/aurora-api-gateway/control-plane/internal/listener"
+	"github.com/phucle996/aurora-api-gateway/control-plane/internal/obs"
 	"github.com/phucle996/aurora-api-gateway/control-plane/internal/platform/config"
 	"github.com/phucle996/aurora-api-gateway/control-plane/internal/platform/db"
 	"github.com/phucle996/aurora-api-gateway/control-plane/internal/platform/httpx"
+	"github.com/phucle996/aurora-api-gateway/control-plane/internal/platform/middleware"
 	"github.com/phucle996/aurora-api-gateway/control-plane/internal/plugin"
 	"github.com/phucle996/aurora-api-gateway/control-plane/internal/route"
 	"github.com/phucle996/aurora-api-gateway/control-plane/internal/ssl"
@@ -51,8 +55,8 @@ func main() {
 		AdminToken:   adminTok,
 		SyncToken:    syncTok,
 	})
-	if err := authSvc.SeedBootstrapIfEmpty(context.Background(), cfg.BootstrapUser, cfg.BootstrapPassword); err != nil {
-		log.Fatalf("[ControlPlane] bootstrap admin user: %v", err)
+	if err := authSvc.SeedDefaultAdminIfEmpty(context.Background(), cfg.BootstrapUser, cfg.BootstrapPassword); err != nil {
+		log.Fatalf("[ControlPlane] seed default admin user: %v", err)
 	}
 
 	loginLimiter := auth.NewLoginRateLimiter(5, time.Minute)
@@ -127,35 +131,60 @@ func newRouter(
 		c.JSON(http.StatusOK, gin.H{"status": "ready"})
 	})
 
-	api := r.Group("/api/v1")
-	auth.RegisterPublicRoutes(api, authSvc, loginLimiter)
-
-	syncGroup := api.Group("", auth.RequireSync(authSvc))
-	syncbranch.RegisterSyncRoutes(syncGroup, scheduler, syncRepo)
-
 	auditRepo := audit.NewRepository(pools)
-	adminGroup := api.Group("", auth.RequireAdmin(authSvc), audit.Middleware(auditRepo, func(c *gin.Context) audit.Actor {
+	loginRateLimit := middleware.Noop
+	if loginLimiter != nil {
+		loginRateLimit = loginLimiter.Handler()
+	}
+	mw := &middleware.Set{
+		Admin:          auth.RequireAdmin(authSvc),
+		Sync:           auth.RequireSync(authSvc),
+		LoginRateLimit: loginRateLimit,
+		Perm:           auth.RequirePerm,
+		Audit: audit.Middleware(auditRepo, func(c *gin.Context) audit.Actor {
+			p, ok := auth.PrincipalFromContext(c)
+			if !ok {
+				return audit.Actor{}
+			}
+			name := p.Username
+			if name == "" {
+				name = p.Name
+			}
+			return audit.Actor{Type: p.Type, ID: p.ID, Name: name}
+		}),
+	}
+
+	auth.RegisterRoutes(r, authSvc, mw)
+	ssl.RegisterRoutes(r, ssl.NewService(ssl.NewRepository(pools), scheduler), mw)
+	upstream.RegisterRoutes(r, upstream.NewService(upstream.NewRepository(pools), scheduler), mw)
+	etp.RegisterRoutes(r, etp.NewService(etp.NewRepository(pools), scheduler), mw)
+	listener.RegisterRoutes(r, listener.NewService(listener.NewRepository(pools), scheduler), mw)
+	plugin.RegisterRoutes(r, plugin.NewService(plugin.NewRepository(pools), scheduler), mw)
+	route.RegisterRoutes(r, route.NewService(route.NewRepository(pools), scheduler), mw)
+	syncbranch.RegisterRoutes(r, scheduler, syncRepo, mw)
+	audit.RegisterRoutes(r, auditRepo, mw)
+	cfgSvc := configops.NewService(configops.NewRepository(pools), scheduler)
+	configops.RegisterRoutes(r, cfgSvc, mw)
+	changeops.RegisterRoutes(r, changeops.NewService(changeops.NewRepository(pools), cfgSvc, syncRepo), func(c *gin.Context) changeops.Actor {
 		p, ok := auth.PrincipalFromContext(c)
 		if !ok {
-			return audit.Actor{}
+			return changeops.Actor{}
 		}
 		name := p.Username
 		if name == "" {
 			name = p.Name
 		}
-		return audit.Actor{Type: p.Type, ID: p.ID, Name: name}
-	}))
-	auth.RegisterProtectedRoutes(adminGroup, authSvc)
-	ssl.RegisterRoutes(adminGroup, ssl.NewService(ssl.NewRepository(pools), scheduler))
-	upstream.RegisterRoutes(adminGroup, upstream.NewService(upstream.NewRepository(pools), scheduler))
-	etp.RegisterRoutes(adminGroup, etp.NewService(etp.NewRepository(pools), scheduler))
-	listener.RegisterRoutes(adminGroup, listener.NewService(listener.NewRepository(pools), scheduler))
-	plugin.RegisterRoutes(adminGroup, plugin.NewService(plugin.NewRepository(pools), scheduler))
-	route.RegisterRoutes(adminGroup, route.NewService(route.NewRepository(pools), scheduler))
-	syncbranch.RegisterAdminRoutes(adminGroup, scheduler, syncRepo)
-	audit.RegisterRoutes(adminGroup, auditRepo)
-	configops.RegisterRoutes(adminGroup, configops.NewService(configops.NewRepository(pools), scheduler))
-	backup.RegisterRoutes(adminGroup, backup.NewService(backup.NewRepository(pools), scheduler))
+		return changeops.Actor{
+			ID:       p.ID,
+			Name:     name,
+			CanWrite: p.HasPermission("spec:write"),
+			CanApply: p.HasPermission("spec:apply"),
+		}
+	}, mw)
+	backup.RegisterRoutes(r, backup.NewService(backup.NewRepository(pools), scheduler), mw)
+	obs.RegisterRoutes(r, obs.NewService(obs.NewRepository(pools)), mw)
+
+	console.RegisterRoutes(r)
 
 	return r
 }

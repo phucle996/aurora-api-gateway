@@ -1,10 +1,12 @@
 package audit
 
-import "github.com/gin-gonic/gin"
+import (
+	"github.com/gin-gonic/gin"
+	"github.com/phucle996/aurora-api-gateway/control-plane/internal/platform/middleware"
+)
 
-func RegisterRoutes(g *gin.RouterGroup, repo *Repository) {
+func RegisterRoutes(r gin.IRoutes, repo *Repository, mw *middleware.Set) {
 	h := newHandler(repo)
 
-	auditGroup := g.Group("/audit")
-	auditGroup.GET("/logs", h.list)
+	r.GET("/api/v1/audit/logs", mw.Admin, mw.Perm("audit:read"), h.list)
 }

@@ -19,6 +19,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -87,12 +88,23 @@ func TestAuthWorkflowAndSecurity(t *testing.T) {
 	defer func() { _ = pools.Close() }()
 
 	authSvc := auth.NewService(auth.NewRepository(pools), auth.Options{SessionTTL: time.Hour})
-	limiter := auth.NewLoginRateLimiter(5, time.Minute)
+	if err := authSvc.SeedDefaultAdminIfEmpty(context.Background(), "", ""); err != nil {
+		t.Fatalf("seed default admin: %v", err)
+	}
+	limiter := auth.NewLoginRateLimiter(6, time.Minute)
 	defer limiter.Stop()
 
 	syncRepo := syncbranch.NewRepository(pools)
 	scheduler := syncbranch.NewScheduler(syncRepo, 0)
 	router := newRouter(pools, authSvc, limiter, scheduler, syncRepo)
+
+	// Public bootstrap endpoint must not exist
+	if rec := doReq(t, router, http.MethodPost, "/api/v1/auth/bootstrap", "", map[string]any{
+		"username": "attacker",
+		"password": "StrongPassword!123",
+	}); rec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 on removed /auth/bootstrap, got %d", rec.Code)
+	}
 
 	// Unauthenticated protected endpoints must return 401
 	if rec := doReq(t, router, http.MethodGet, "/api/v1/routes", "", nil); rec.Code != http.StatusUnauthorized {
@@ -102,21 +114,38 @@ func TestAuthWorkflowAndSecurity(t *testing.T) {
 		t.Fatalf("expected 401 on /sync/spec without auth, got %d", rec.Code)
 	}
 
-	// Bootstrap admin once
-	rec := doReq(t, router, http.MethodPost, "/api/v1/auth/bootstrap", "", map[string]any{
+	// First login with default seeded admin/admin must require password change
+	firstLogin := doReq(t, router, http.MethodPost, "/api/v1/auth/login", "", map[string]any{
 		"username": "admin",
-		"password": "StrongPassword!123",
+		"password": "admin",
 	})
-	if rec.Code != http.StatusCreated {
-		t.Fatalf("bootstrap = %d: %s", rec.Code, rec.Body.String())
+	if firstLogin.Code != http.StatusOK {
+		t.Fatalf("default admin login = %d: %s", firstLogin.Code, firstLogin.Body.String())
 	}
-	// Second bootstrap must fail with 409 Conflict
-	rec = doReq(t, router, http.MethodPost, "/api/v1/auth/bootstrap", "", map[string]any{
-		"username": "attacker",
-		"password": "StrongPassword!123",
-	})
-	if rec.Code != http.StatusConflict {
-		t.Fatalf("expected 409 on second bootstrap, got %d", rec.Code)
+	var firstRes auth.LoginResponse
+	_ = json.Unmarshal(firstLogin.Body.Bytes(), &firstRes)
+	if !firstRes.Principal.MustChangePassword {
+		t.Fatalf("expected must_change_password=true on seeded default admin")
+	}
+
+	// Admin endpoints must be blocked (403) until initial password is changed
+	if rec := doReq(t, router, http.MethodGet, "/api/v1/routes", firstRes.Token, nil); rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 password_change_required on /routes, got %d", rec.Code)
+	}
+	// /auth/me stays accessible so UI knows must_change_password=true
+	if rec := doReq(t, router, http.MethodGet, "/api/v1/auth/me", firstRes.Token, nil); rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on /auth/me during forced password change, got %d", rec.Code)
+	}
+
+	// Rotating initial password unlocks full admin access
+	if rec := doReq(t, router, http.MethodPost, "/api/v1/auth/password", firstRes.Token, map[string]any{
+		"current_password": "admin",
+		"new_password":     "StrongPassword!123",
+	}); rec.Code != http.StatusNoContent {
+		t.Fatalf("initial password change = %d: %s", rec.Code, rec.Body.String())
+	}
+	if rec := doReq(t, router, http.MethodGet, "/api/v1/routes", firstRes.Token, nil); rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on /routes after password change, got %d", rec.Code)
 	}
 
 	// Login twice to get two sessions
@@ -129,6 +158,9 @@ func TestAuthWorkflowAndSecurity(t *testing.T) {
 	}
 	var res1 auth.LoginResponse
 	_ = json.Unmarshal(login1.Body.Bytes(), &res1)
+	if res1.Principal.MustChangePassword {
+		t.Fatalf("expected must_change_password=false after rotation")
+	}
 
 	login2 := doReq(t, router, http.MethodPost, "/api/v1/auth/login", "", map[string]any{
 		"username": "admin",
@@ -236,7 +268,7 @@ func TestControlPlaneEndToEnd(t *testing.T) {
 	defer func() { _ = pools.Close() }()
 
 	authSvc := auth.NewService(auth.NewRepository(pools), auth.Options{SessionTTL: time.Hour})
-	if err := authSvc.SeedBootstrapIfEmpty(context.Background(), "admin", "StrongPassword!123"); err != nil {
+	if err := authSvc.SeedDefaultAdminIfEmpty(context.Background(), "admin", "StrongPassword!123"); err != nil {
 		t.Fatalf("seed admin: %v", err)
 	}
 	syncRepo := syncbranch.NewRepository(pools)
@@ -689,7 +721,7 @@ func TestGroup2Operations(t *testing.T) {
 	defer func() { _ = pools.Close() }()
 
 	authSvc := auth.NewService(auth.NewRepository(pools), auth.Options{SessionTTL: time.Hour})
-	if err := authSvc.SeedBootstrapIfEmpty(context.Background(), "admin", "StrongPassword!123"); err != nil {
+	if err := authSvc.SeedDefaultAdminIfEmpty(context.Background(), "admin", "StrongPassword!123"); err != nil {
 		t.Fatalf("seed admin: %v", err)
 	}
 	syncRepo := syncbranch.NewRepository(pools)
@@ -883,5 +915,455 @@ func TestGroup2Operations(t *testing.T) {
 	_ = json.Unmarshal(auditRec.Body.Bytes(), &auditResp)
 	if auditResp.Total < 3 || len(auditResp.Items) < 3 {
 		t.Fatalf("expected >=3 route audit entries, got total=%d len=%d", auditResp.Total, len(auditResp.Items))
+	}
+}
+
+func TestRBACUsersAndRoles(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	pools, err := db.Open(filepath.Join(t.TempDir(), "rbac.db"))
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer func() { _ = pools.Close() }()
+
+	authSvc := auth.NewService(auth.NewRepository(pools), auth.Options{SessionTTL: time.Hour})
+	if err := authSvc.SeedDefaultAdminIfEmpty(context.Background(), "admin", "StrongPassword!123"); err != nil {
+		t.Fatalf("seed admin: %v", err)
+	}
+	syncRepo := syncbranch.NewRepository(pools)
+	scheduler := syncbranch.NewScheduler(syncRepo, 0)
+	router := newRouter(pools, authSvc, nil, scheduler, syncRepo)
+
+	loginAdmin := doReq(t, router, http.MethodPost, "/api/v1/auth/login", "", map[string]any{
+		"username": "admin",
+		"password": "StrongPassword!123",
+	})
+	var adminRes auth.LoginResponse
+	_ = json.Unmarshal(loginAdmin.Body.Bytes(), &adminRes)
+	adminTok := adminRes.Token
+
+	// Built-in roles seeded and immutable
+	rolesRec := doReq(t, router, http.MethodGet, "/api/v1/auth/roles", adminTok, nil)
+	if rolesRec.Code != http.StatusOK {
+		t.Fatalf("list roles = %d: %s", rolesRec.Code, rolesRec.Body.String())
+	}
+	if delBI := doReq(t, router, http.MethodDelete, "/api/v1/auth/roles/viewer", adminTok, nil); delBI.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 deleting built-in role, got %d", delBI.Code)
+	}
+
+	// Create viewer user alice
+	createAlice := doReq(t, router, http.MethodPost, "/api/v1/auth/users", adminTok, map[string]any{
+		"username":             "alice",
+		"password":             "AliceTempPass!123",
+		"role":                 "viewer",
+		"must_change_password": false,
+	})
+	if createAlice.Code != http.StatusCreated {
+		t.Fatalf("create alice = %d: %s", createAlice.Code, createAlice.Body.String())
+	}
+	var alice auth.User
+	_ = json.Unmarshal(createAlice.Body.Bytes(), &alice)
+
+	loginAlice := doReq(t, router, http.MethodPost, "/api/v1/auth/login", "", map[string]any{
+		"username": "alice",
+		"password": "AliceTempPass!123",
+	})
+	var aliceRes auth.LoginResponse
+	_ = json.Unmarshal(loginAlice.Body.Bytes(), &aliceRes)
+	aliceTok := aliceRes.Token
+
+	// Viewer can read routes, cannot write routes, cannot view users, cannot export secrets
+	if rec := doReq(t, router, http.MethodGet, "/api/v1/routes", aliceTok, nil); rec.Code != http.StatusOK {
+		t.Fatalf("viewer GET /routes = %d", rec.Code)
+	}
+	if rec := doReq(t, router, http.MethodPost, "/api/v1/routes", aliceTok, map[string]any{"host": "a.com", "path": "/"}); rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 viewer POST /routes, got %d", rec.Code)
+	}
+	if rec := doReq(t, router, http.MethodGet, "/api/v1/auth/users", aliceTok, nil); rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 viewer GET /auth/users, got %d", rec.Code)
+	}
+	if rec := doReq(t, router, http.MethodGet, "/api/v1/config/export", aliceTok, nil); rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 viewer config export, got %d", rec.Code)
+	}
+	if rec := doReq(t, router, http.MethodPost, "/api/v1/config/apply", aliceTok, map[string]any{"mode": "merge"}); rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 viewer config apply, got %d", rec.Code)
+	}
+
+	// Create custom role route-ops and assign to alice -> live session gains routes:write immediately
+	createRole := doReq(t, router, http.MethodPost, "/api/v1/auth/roles", adminTok, map[string]any{
+		"id":          "route-ops",
+		"name":        "Route Operator",
+		"description": "Manage routes only",
+		"permissions": []string{"routes:read", "routes:write"},
+	})
+	if createRole.Code != http.StatusCreated {
+		t.Fatalf("create custom role = %d: %s", createRole.Code, createRole.Body.String())
+	}
+	updAlice := doReq(t, router, http.MethodPut, "/api/v1/auth/users/"+alice.ID, adminTok, map[string]any{
+		"role":     "route-ops",
+		"disabled": false,
+	})
+	if updAlice.Code != http.StatusOK {
+		t.Fatalf("assign route-ops to alice = %d: %s", updAlice.Code, updAlice.Body.String())
+	}
+	if rec := doReq(t, router, http.MethodPost, "/api/v1/routes", aliceTok, map[string]any{"host": "ops.example.com", "path": "/"}); rec.Code != http.StatusCreated {
+		t.Fatalf("route-ops POST /routes = %d: %s", rec.Code, rec.Body.String())
+	}
+	if rec := doReq(t, router, http.MethodPost, "/api/v1/listeners", aliceTok, map[string]any{"port": 8089, "protocol": "http"}); rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 route-ops POST /listeners, got %d", rec.Code)
+	}
+
+	// Role in use cannot be deleted (409)
+	if rec := doReq(t, router, http.MethodDelete, "/api/v1/auth/roles/route-ops", adminTok, nil); rec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 deleting role in use, got %d", rec.Code)
+	}
+
+	// Disabling alice immediately revokes active session
+	if rec := doReq(t, router, http.MethodPut, "/api/v1/auth/users/"+alice.ID, adminTok, map[string]any{
+		"role":     "route-ops",
+		"disabled": true,
+	}); rec.Code != http.StatusOK {
+		t.Fatalf("disable alice = %d: %s", rec.Code, rec.Body.String())
+	}
+	if rec := doReq(t, router, http.MethodGet, "/api/v1/routes", aliceTok, nil); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 after disabling alice, got %d", rec.Code)
+	}
+
+	// Admin cannot delete self
+	if rec := doReq(t, router, http.MethodDelete, "/api/v1/auth/users/"+adminRes.Principal.ID, adminTok, nil); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 deleting self, got %d", rec.Code)
+	}
+
+	// Delete alice then delete route-ops cleanly
+	if rec := doReq(t, router, http.MethodDelete, "/api/v1/auth/users/"+alice.ID, adminTok, nil); rec.Code != http.StatusNoContent {
+		t.Fatalf("delete alice = %d", rec.Code)
+	}
+	if rec := doReq(t, router, http.MethodDelete, "/api/v1/auth/roles/route-ops", adminTok, nil); rec.Code != http.StatusNoContent {
+		t.Fatalf("delete route-ops = %d", rec.Code)
+	}
+}
+
+func TestChangeRequestGitOpsWorkflow(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	pools, err := db.Open(filepath.Join(t.TempDir(), "gitops.db"))
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer func() { _ = pools.Close() }()
+
+	authSvc := auth.NewService(auth.NewRepository(pools), auth.Options{SessionTTL: time.Hour})
+	if err := authSvc.SeedDefaultAdminIfEmpty(context.Background(), "admin", "StrongPassword!123"); err != nil {
+		t.Fatalf("seed admin: %v", err)
+	}
+	syncRepo := syncbranch.NewRepository(pools)
+	scheduler := syncbranch.NewScheduler(syncRepo, 0)
+	router := newRouter(pools, authSvc, nil, scheduler, syncRepo)
+
+	login := func(user, pass string) string {
+		rec := doReq(t, router, http.MethodPost, "/api/v1/auth/login", "", map[string]any{
+			"username": user,
+			"password": pass,
+		})
+		if rec.Code != http.StatusOK {
+			t.Fatalf("login %s = %d: %s", user, rec.Code, rec.Body.String())
+		}
+		var res auth.LoginResponse
+		_ = json.Unmarshal(rec.Body.Bytes(), &res)
+		return res.Token
+	}
+
+	adminTok := login("admin", "StrongPassword!123")
+
+	// Create contributor (spec:write + pr:read, NO spec:apply) and viewer (pr:read only)
+	for _, u := range []map[string]any{
+		{"username": "dev1", "password": "Dev1Password!123", "role": "contributor", "must_change_password": false},
+		{"username": "rev1", "password": "Rev1Password!123", "role": "viewer", "must_change_password": false},
+	} {
+		if rec := doReq(t, router, http.MethodPost, "/api/v1/auth/users", adminTok, u); rec.Code != http.StatusCreated {
+			t.Fatalf("create user = %d: %s", rec.Code, rec.Body.String())
+		}
+	}
+	devTok := login("dev1", "Dev1Password!123")
+	revTok := login("rev1", "Rev1Password!123")
+
+	// 1. dev1 creates a private commit (ONLY visible to dev1)
+	commitRec := doReq(t, router, http.MethodPost, "/api/v1/changes/commits", devTok, map[string]any{
+		"message": "Add payments upstream and route",
+		"mode":    "merge",
+		"payload": map[string]any{
+			"upstreams": []map[string]any{
+				{"id": "payments-svc", "servers": []map[string]any{{"addr": "10.0.1.5:8080"}}},
+			},
+			"routes": []map[string]any{
+				{"id": "payments-api", "host": "pay.example.com", "path": "/v1", "upstream_id": "payments-svc"},
+			},
+		},
+	})
+	if commitRec.Code != http.StatusCreated {
+		t.Fatalf("create commit = %d: %s", commitRec.Code, commitRec.Body.String())
+	}
+	var cmt struct {
+		ID string `json:"id"`
+	}
+	_ = json.Unmarshal(commitRec.Body.Bytes(), &cmt)
+
+	// Privacy invariant: admin sees 0 private commits, dev1 sees 1
+	adminCommits := doReq(t, router, http.MethodGet, "/api/v1/changes/commits", adminTok, nil)
+	var listResp struct {
+		Total int `json:"total"`
+	}
+	_ = json.Unmarshal(adminCommits.Body.Bytes(), &listResp)
+	if listResp.Total != 0 {
+		t.Fatalf("expected admin to see 0 of dev1's private commits, got %d", listResp.Total)
+	}
+	devCommits := doReq(t, router, http.MethodGet, "/api/v1/changes/commits", devTok, nil)
+	_ = json.Unmarshal(devCommits.Body.Bytes(), &listResp)
+	if listResp.Total != 1 {
+		t.Fatalf("expected dev1 to see 1 private commit, got %d", listResp.Total)
+	}
+
+	// 2. dev1 opens PR #1 from their commit
+	prRec := doReq(t, router, http.MethodPost, "/api/v1/changes/prs", devTok, map[string]any{
+		"commit_id":   cmt.ID,
+		"title":       "Expose Payments API v1",
+		"description": "Adds payments-svc upstream and /v1 route",
+	})
+	if prRec.Code != http.StatusCreated {
+		t.Fatalf("create pr = %d: %s", prRec.Code, prRec.Body.String())
+	}
+	var pr struct {
+		ID     string `json:"id"`
+		Number int64  `json:"number"`
+	}
+	_ = json.Unmarshal(prRec.Body.Bytes(), &pr)
+	if pr.Number != 1 {
+		t.Fatalf("expected PR #1, got #%d", pr.Number)
+	}
+
+	// 3. Reviewer with pr:read inspects live diff and leaves comment
+	detailRec := doReq(t, router, http.MethodGet, "/api/v1/changes/prs/"+pr.ID, revTok, nil)
+	if detailRec.Code != http.StatusOK {
+		t.Fatalf("get pr detail = %d: %s", detailRec.Code, detailRec.Body.String())
+	}
+	var detail struct {
+		Diff struct {
+			Added int `json:"added"`
+		} `json:"diff"`
+	}
+	_ = json.Unmarshal(detailRec.Body.Bytes(), &detail)
+	if detail.Diff.Added != 2 {
+		t.Fatalf("expected 2 added items in diff, got %d", detail.Diff.Added)
+	}
+	if rec := doReq(t, router, http.MethodPost, "/api/v1/changes/prs/"+pr.ID+"/comments", revTok, map[string]any{
+		"body": "LGTM, ready for operator apply",
+	}); rec.Code != http.StatusCreated {
+		t.Fatalf("add comment = %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// 4. Neither dev1 nor rev1 can apply (403); rev1 cannot close (403)
+	if rec := doReq(t, router, http.MethodPost, "/api/v1/changes/prs/"+pr.ID+"/apply", devTok, nil); rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for contributor self-apply, got %d", rec.Code)
+	}
+	if rec := doReq(t, router, http.MethodPost, "/api/v1/changes/prs/"+pr.ID+"/apply", revTok, nil); rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for viewer apply, got %d", rec.Code)
+	}
+	if rec := doReq(t, router, http.MethodPost, "/api/v1/changes/prs/"+pr.ID+"/close", revTok, nil); rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for viewer close, got %d", rec.Code)
+	}
+
+	// 5. Admin with spec:apply merges & applies PR #1 atomically to live gateway
+	applyRec := doReq(t, router, http.MethodPost, "/api/v1/changes/prs/"+pr.ID+"/apply", adminTok, map[string]any{
+		"review_note": "Approved and merged",
+	})
+	if applyRec.Code != http.StatusOK {
+		t.Fatalf("apply pr = %d: %s", applyRec.Code, applyRec.Body.String())
+	}
+	if rec := doReq(t, router, http.MethodGet, "/api/v1/routes/payments-api", adminTok, nil); rec.Code != http.StatusOK {
+		t.Fatalf("expected payments-api live after PR apply, got %d", rec.Code)
+	}
+	// Re-applying merged PR returns 409
+	if rec := doReq(t, router, http.MethodPost, "/api/v1/changes/prs/"+pr.ID+"/apply", adminTok, nil); rec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 re-applying merged PR, got %d", rec.Code)
+	}
+}
+
+func TestObservabilityProxyAndRBAC(t *testing.T) {
+	promSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer secret-prom-tok" {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/v1/status/buildinfo":
+			_, _ = w.Write([]byte(`{"status":"success","data":{"version":"2.53.0"}}`))
+		case "/api/v1/query_range":
+			_, _ = w.Write([]byte(`{"status":"success","data":{"resultType":"matrix","result":[{"metric":{"__name__":"aurora_http_requests_total","code":"200"},"values":[[1700000000,"12.5"],[1700000060,"18.0"]]}]}}`))
+		case "/api/v1/label/__name__/values":
+			_, _ = w.Write([]byte(`{"status":"success","data":["aurora_http_requests_total","aurora_requests_in_flight"]}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer promSrv.Close()
+
+	lokiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/ready":
+			_, _ = w.Write([]byte("ready"))
+		case "/loki/api/v1/query_range":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"status":"success","data":{"resultType":"streams","result":[{"stream":{"service_name":"aurora-edge","level":"error"},"values":[["1700000060000000000","{\"method\":\"GET\",\"path\":\"/api/fail\",\"status\":502}"]]}]}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer lokiSrv.Close()
+
+	tempoSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/ready":
+			_, _ = w.Write([]byte("ready"))
+		case "/api/search":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"traces":[{"traceID":"abc123def456","rootServiceName":"aurora-edge","rootTraceName":"GET /api/orders","startTimeUnixNano":"1700000060000000000","durationMs":42.5,"spanSet":{"matched":2}}]}`))
+		case "/api/traces/abc123def456":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"batches":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"aurora-edge"}}]},"scopeSpans":[{"spans":[{"traceId":"abc123def456","spanId":"1111","name":"GET /api/orders","startTimeUnixNano":"1700000060000000000","endTimeUnixNano":"1700000060042500000","attributes":[{"key":"http.status_code","value":{"intValue":200}}]},{"traceId":"abc123def456","spanId":"2222","parentSpanId":"1111","name":"upstream:orders","startTimeUnixNano":"1700000060005000000","endTimeUnixNano":"1700000060040000000","attributes":[{"key":"http.status_code","value":{"intValue":200}}]}]}]}]}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer tempoSrv.Close()
+
+	dbPath := filepath.Join(t.TempDir(), "obs.db")
+	pools, err := db.Open(dbPath)
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer func() { _ = pools.Close() }()
+
+	authSvc := auth.NewService(auth.NewRepository(pools), auth.Options{SessionTTL: time.Hour})
+	if err := authSvc.SeedDefaultAdminIfEmpty(context.Background(), "admin", "StrongPassword!123"); err != nil {
+		t.Fatalf("seed admin: %v", err)
+	}
+	syncRepo := syncbranch.NewRepository(pools)
+	scheduler := syncbranch.NewScheduler(syncRepo, 0)
+	router := newRouter(pools, authSvc, nil, scheduler, syncRepo)
+
+	loginAdmin := doReq(t, router, http.MethodPost, "/api/v1/auth/login", "", map[string]any{
+		"username": "admin",
+		"password": "StrongPassword!123",
+	})
+	var adminAuth auth.LoginResponse
+	_ = json.Unmarshal(loginAdmin.Body.Bytes(), &adminAuth)
+	adminTok := adminAuth.Token
+
+	// 1. Create Prometheus, Loki, Tempo connections (admin)
+	recProm := doReq(t, router, http.MethodPost, "/api/v1/obs/connections", adminTok, map[string]any{
+		"id":          "prom-main",
+		"name":        "Main Prometheus",
+		"signal":      "metrics",
+		"provider":    "prometheus",
+		"base_url":    promSrv.URL,
+		"auth_type":   "bearer",
+		"auth_secret": "secret-prom-tok",
+	})
+	if recProm.Code != http.StatusCreated {
+		t.Fatalf("create prom conn = %d: %s", recProm.Code, recProm.Body.String())
+	}
+	if strings.Contains(recProm.Body.String(), "secret-prom-tok") {
+		t.Fatalf("auth_secret must never be returned in API response")
+	}
+	if rec := doReq(t, router, http.MethodPost, "/api/v1/obs/connections/prom-main/test", adminTok, nil); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"ok":true`) {
+		t.Fatalf("test prom conn = %d: %s", rec.Code, rec.Body.String())
+	}
+
+	if rec := doReq(t, router, http.MethodPost, "/api/v1/obs/connections", adminTok, map[string]any{
+		"id":       "loki-main",
+		"name":     "Main Loki",
+		"signal":   "logs",
+		"provider": "loki",
+		"base_url": lokiSrv.URL,
+	}); rec.Code != http.StatusCreated {
+		t.Fatalf("create loki conn = %d: %s", rec.Code, rec.Body.String())
+	}
+	if rec := doReq(t, router, http.MethodPost, "/api/v1/obs/connections", adminTok, map[string]any{
+		"id":       "tempo-main",
+		"name":     "Main Tempo",
+		"signal":   "tracing",
+		"provider": "tempo",
+		"base_url": tempoSrv.URL,
+	}); rec.Code != http.StatusCreated {
+		t.Fatalf("create tempo conn = %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// 2. Proxy queries across all 3 signals
+	mRec := doReq(t, router, http.MethodPost, "/api/v1/obs/metrics/query", adminTok, map[string]any{
+		"query": "aurora_http_requests_total",
+		"start": 1700000000,
+		"end":   1700000120,
+	})
+	if mRec.Code != http.StatusOK || !strings.Contains(mRec.Body.String(), "aurora_http_requests_total") {
+		t.Fatalf("metrics query = %d: %s", mRec.Code, mRec.Body.String())
+	}
+
+	lRec := doReq(t, router, http.MethodPost, "/api/v1/obs/logs/query", adminTok, map[string]any{
+		"query": `{service_name="aurora-edge"}`,
+		"start": 1700000000,
+		"end":   1700000120,
+	})
+	if lRec.Code != http.StatusOK || !strings.Contains(lRec.Body.String(), "/api/fail") {
+		t.Fatalf("logs query = %d: %s", lRec.Code, lRec.Body.String())
+	}
+
+	tSearch := doReq(t, router, http.MethodPost, "/api/v1/obs/traces/search", adminTok, map[string]any{
+		"service": "aurora-edge",
+		"start":   1700000000,
+		"end":     1700000120,
+	})
+	if tSearch.Code != http.StatusOK || !strings.Contains(tSearch.Body.String(), "abc123def456") {
+		t.Fatalf("traces search = %d: %s", tSearch.Code, tSearch.Body.String())
+	}
+
+	tDetail := doReq(t, router, http.MethodGet, "/api/v1/obs/traces/abc123def456", adminTok, nil)
+	if tDetail.Code != http.StatusOK || !strings.Contains(tDetail.Body.String(), "upstream:orders") {
+		t.Fatalf("trace detail = %d: %s", tDetail.Code, tDetail.Body.String())
+	}
+
+	// 3. RBAC isolation: metrics-only user can query metrics, cannot query logs/traces or mutate connections
+	if rec := doReq(t, router, http.MethodPost, "/api/v1/auth/roles", adminTok, map[string]any{
+		"id":          "metrics-viewer",
+		"name":        "Metrics Only",
+		"permissions": []string{"obs:metrics:read"},
+	}); rec.Code != http.StatusCreated {
+		t.Fatalf("create metrics-viewer role = %d: %s", rec.Code, rec.Body.String())
+	}
+	if rec := doReq(t, router, http.MethodPost, "/api/v1/auth/users", adminTok, map[string]any{
+		"username":             "sre_m",
+		"password":             "SreMetricsPass!123",
+		"role":                 "metrics-viewer",
+		"must_change_password": false,
+	}); rec.Code != http.StatusCreated {
+		t.Fatalf("create sre_m = %d: %s", rec.Code, rec.Body.String())
+	}
+	loginRes := doReq(t, router, http.MethodPost, "/api/v1/auth/login", "", map[string]any{
+		"username": "sre_m",
+		"password": "SreMetricsPass!123",
+	})
+	var sreAuth auth.LoginResponse
+	_ = json.Unmarshal(loginRes.Body.Bytes(), &sreAuth)
+
+	if rec := doReq(t, router, http.MethodPost, "/api/v1/obs/metrics/query", sreAuth.Token, map[string]any{"query": "aurora_http_requests_total"}); rec.Code != http.StatusOK {
+		t.Fatalf("metrics-viewer metrics query = %d", rec.Code)
+	}
+	if rec := doReq(t, router, http.MethodPost, "/api/v1/obs/logs/query", sreAuth.Token, map[string]any{"query": `{service_name="aurora-edge"}`}); rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 logs query for metrics-viewer, got %d", rec.Code)
+	}
+	if rec := doReq(t, router, http.MethodPost, "/api/v1/obs/traces/search", sreAuth.Token, map[string]any{"service": "aurora-edge"}); rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 traces search for metrics-viewer, got %d", rec.Code)
+	}
+	if rec := doReq(t, router, http.MethodDelete, "/api/v1/obs/connections/prom-main", sreAuth.Token, nil); rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 delete connection for metrics-viewer, got %d", rec.Code)
 	}
 }

@@ -79,8 +79,8 @@ func (r *Repository) RestoreFromFile(ctx context.Context, srcPath string) (Resto
 			SELECT id, name, algorithm, keepalive, servers_json, origin_tls_json, enabled, version, created_at, updated_at FROM backup_src.upstreams`},
 		{"etps", `INSERT INTO main.etps (id, kind, security, pool_json, tls_json, settings_json, enabled, version, created_at, updated_at)
 			SELECT id, kind, security, pool_json, tls_json, settings_json, enabled, version, created_at, updated_at FROM backup_src.etps`},
-		{"listeners", `INSERT INTO main.listeners (id, name, bind, port, protocol, http2, http3, proxy_protocol, default_ssl_id, forward_target_type, upstream_id, direct_endpoint, acl_json, proxy_timeout, proxy_connect_timeout, enabled, version, created_at, updated_at)
-			SELECT id, name, bind, port, protocol, http2, http3, proxy_protocol, default_ssl_id, forward_target_type, upstream_id, direct_endpoint, acl_json, proxy_timeout, proxy_connect_timeout, enabled, version, created_at, updated_at FROM backup_src.listeners`},
+		{"listeners", `INSERT INTO main.listeners (id, name, bind, port, protocol, http1, http2, http3, proxy_protocol, default_ssl_id, forward_target_type, upstream_id, direct_endpoint, acl_json, proxy_timeout, proxy_connect_timeout, enabled, version, created_at, updated_at)
+			SELECT id, name, bind, port, protocol, http1, http2, http3, proxy_protocol, default_ssl_id, forward_target_type, upstream_id, direct_endpoint, acl_json, proxy_timeout, proxy_connect_timeout, enabled, version, created_at, updated_at FROM backup_src.listeners`},
 		{"plugins", `INSERT INTO main.plugins (id, kind, phase, config_json, etp_ids_json, enabled, version, created_at, updated_at)
 			SELECT id, kind, phase, config_json, etp_ids_json, enabled, version, created_at, updated_at FROM backup_src.plugins`},
 		{"routes", `INSERT INTO main.routes (id, name, host, path, priority, strip_path, websocket, max_compress_body_bytes, listener_ids_json, upstream_id, extra_upstreams_json, ingress_ids_json, egress_ids_json, enabled, version, created_at, updated_at)

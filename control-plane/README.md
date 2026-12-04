@@ -37,8 +37,8 @@ make controller
 | `GIN_MODE` | `release` | Gin runtime mode |
 | `AURORA_ADMIN_TOKEN_FILE` | *(empty)* | File containing static `admin` Bearer token |
 | `AURORA_SYNC_TOKEN_FILE` | *(empty)* | File containing static `sync`-only Bearer token for dataplanes |
-| `AURORA_ADMIN_USER` | *(empty)* | Optional bootstrap admin username (seeded only when `users` is empty) |
-| `AURORA_ADMIN_PASSWORD` | *(empty)* | Optional bootstrap admin password (`>= 12` chars; hashed with Argon2id) |
+| `AURORA_ADMIN_USER` | `admin` | Default seeded admin username (seeded only when `auth_users` is empty) |
+| `AURORA_ADMIN_PASSWORD` | `admin` (forces change) | Initial admin password (`>= 12` chars); if omitted, seeds `admin`/`admin` with forced first-login password change |
 | `AURORA_CP_SESSION_TTL_HOURS` | `24` | Login session TTL (`1..720`) |
 | `AURORA_CP_COOKIE_SECURE` | `true` when TLS enabled | `Secure` flag on `aurora_session` cookie |
 | `AURORA_CP_TLS_CERT_FILE` | *(empty)* | Server TLS certificate PEM (must pair with key) |
@@ -59,12 +59,10 @@ make controller
 - `GET /readyz` — SQLite readiness probe
 
 ### Auth
-- `GET /api/v1/auth/status` — check whether initial admin bootstrap is required
-- `POST /api/v1/auth/bootstrap` — create the first admin user (only when `users` is empty)
-- `POST /api/v1/auth/login` — authenticate with username/password (rate-limited: 5 req/min/IP)
-- `GET /api/v1/auth/me` *(admin)* — current principal
+- `POST /api/v1/auth/login` — authenticate with username/password (rate-limited: 5 req/min/IP); default first-boot account `admin`/`admin` requires immediate password change
+- `GET /api/v1/auth/me` *(admin)* — current principal (includes `must_change_password`)
 - `POST /api/v1/auth/logout` *(admin)* — revoke active session
-- `POST /api/v1/auth/password` *(admin)* — change password (revokes existing sessions)
+- `POST /api/v1/auth/password` *(admin)* — change password (clears `must_change_password` and revokes other sessions)
 - `GET /api/v1/auth/tokens`, `POST /api/v1/auth/tokens`, `DELETE /api/v1/auth/tokens/:id` *(admin)* — manage revocable `admin`/`sync` API tokens
 
 ### Core Objects *(admin)*
@@ -98,10 +96,15 @@ Each object supports `GET /`, `POST /`, `GET /:id`, `PUT /:id`, `PATCH /:id/enab
 ```bash
 export CP="http://127.0.0.1:8080"
 
-# 1. Bootstrap first admin user and capture Bearer token
-TOKEN=$(curl -sS -X POST "$CP/api/v1/auth/bootstrap" \
+# 1. Sign in as seeded admin (or set AURORA_ADMIN_PASSWORD on first boot)
+TOKEN=$(curl -sS -X POST "$CP/api/v1/auth/login" \
   -H "Content-Type: application/json" \
-  -d '{"username":"admin","password":"ChangeMe-StrongPass123!"}' | jq -r .token)
+  -d '{"username":"admin","password":"admin"}' | jq -r .token)
+
+# Rotate initial seeded password (required before calling other admin endpoints)
+curl -sS -X POST "$CP/api/v1/auth/password" \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"current_password":"admin","new_password":"ChangeMe-StrongPass123!"}'
 
 # 2. Mint a scoped sync token for aurora-control-worker
 SYNC_TOKEN=$(curl -sS -X POST "$CP/api/v1/auth/tokens" \

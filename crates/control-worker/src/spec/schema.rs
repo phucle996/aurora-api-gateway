@@ -19,7 +19,7 @@ fn default_max_compress_bytes() -> u32 {
     DEFAULT_MAX_COMPRESS_BODY_BYTES
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ListenerSpec {
     pub id: String,
     #[serde(default = "default_bind")]
@@ -27,6 +27,8 @@ pub struct ListenerSpec {
     pub port: u16,
     #[serde(default = "default_http_protocol")]
     pub protocol: String,
+    #[serde(default = "default_true")]
+    pub http1: bool,
     #[serde(default)]
     pub http2: bool,
     #[serde(default)]
@@ -35,6 +37,26 @@ pub struct ListenerSpec {
     pub proxy_protocol: bool,
     #[serde(default)]
     pub default_ssl_id: String,
+}
+
+impl Default for ListenerSpec {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            bind: default_bind(),
+            port: 0,
+            protocol: default_http_protocol(),
+            http1: true,
+            http2: false,
+            http3: false,
+            proxy_protocol: false,
+            default_ssl_id: String::new(),
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn default_bind() -> String {

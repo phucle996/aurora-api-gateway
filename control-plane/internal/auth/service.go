@@ -2,7 +2,7 @@ package auth
 
 import (
 	"context"
-	"errors"
+	"log"
 	"strings"
 	"time"
 
@@ -36,46 +36,41 @@ func (s *Service) SessionTTL() time.Duration {
 	return s.opts.SessionTTL
 }
 
-func (s *Service) SeedBootstrapIfEmpty(ctx context.Context, username, password string) error {
-	if strings.TrimSpace(password) == "" {
-		return nil
-	}
+func (s *Service) SeedDefaultAdminIfEmpty(ctx context.Context, username, password string) error {
 	if strings.TrimSpace(username) == "" {
 		username = "admin"
 	}
-	_, err := s.Bootstrap(ctx, BootstrapRequest{Username: username, Password: password})
-	if err == nil {
-		return nil
+	cleanUser, err := validateUsername(username)
+	if err != nil {
+		return err
 	}
-	var ae *httpx.APIError
-	if errors.As(err, &ae) && ae.Code == "already_bootstrapped" {
-		return nil
-	}
-	return err
-}
 
-func (s *Service) Bootstrap(ctx context.Context, req BootstrapRequest) (*Principal, error) {
-	username, err := validateUsername(req.Username)
+	mustChange := false
+	if password == "" {
+		password = "admin"
+		mustChange = true
+	} else {
+		if err := validatePassword(password); err != nil {
+			return err
+		}
+	}
+
+	hash, err := hashPassword(password)
 	if err != nil {
-		return nil, err
+		return httpx.Internal("hash seed password", err)
 	}
-	if err := validatePassword(req.Password); err != nil {
-		return nil, err
-	}
-	hash, err := hashPassword(req.Password)
+	seeded, err := s.repo.SeedDefaultAdmin(ctx, httpx.NewID("usr"), cleanUser, hash, mustChange)
 	if err != nil {
-		return nil, httpx.Internal("hash password", err)
+		return err
 	}
-	rec, err := s.repo.BootstrapAdmin(ctx, httpx.NewID("usr"), username, hash)
-	if err != nil {
-		return nil, err
+	if seeded {
+		if mustChange {
+			log.Printf("[ControlPlane] seeded default admin user %q (initial password=%q; forced password change on first login)", cleanUser, "admin")
+		} else {
+			log.Printf("[ControlPlane] seeded admin user %q from AURORA_ADMIN_PASSWORD", cleanUser)
+		}
 	}
-	return &Principal{
-		Type:     "user",
-		ID:       rec.ID,
-		Username: rec.Username,
-		Scope:    rec.Role,
-	}, nil
+	return nil
 }
 
 func (s *Service) Login(ctx context.Context, req LoginRequest) (*LoginResponse, error) {
@@ -106,15 +101,23 @@ func (s *Service) Login(ctx context.Context, req LoginRequest) (*LoginResponse, 
 		return nil, err
 	}
 
+	perms, err := s.repo.GetRolePermissions(ctx, user.Role)
+	if err != nil {
+		return nil, err
+	}
+
 	return &LoginResponse{
 		Token:     rawTok,
 		ExpiresAt: expiresAt,
 		Principal: Principal{
-			Type:      "session",
-			ID:        user.ID,
-			SessionID: sessionID,
-			Username:  user.Username,
-			Scope:     user.Role,
+			Type:               "session",
+			ID:                 user.ID,
+			SessionID:          sessionID,
+			Username:           user.Username,
+			Scope:              ScopeAdmin,
+			Role:               user.Role,
+			Permissions:        perms,
+			MustChangePassword: user.MustChangePassword,
 		},
 	}, nil
 }
@@ -132,6 +135,9 @@ func (s *Service) ChangePassword(ctx context.Context, p Principal, req ChangePas
 	}
 	if err := validatePassword(req.NewPassword); err != nil {
 		return err
+	}
+	if req.NewPassword == req.CurrentPassword {
+		return httpx.Validation("password_unchanged", "new password must be different from current password")
 	}
 	user, err := s.repo.GetUserByID(ctx, p.ID)
 	if err != nil {
@@ -178,6 +184,89 @@ func (s *Service) RevokeToken(ctx context.Context, id string) error {
 	return s.repo.RevokeToken(ctx, id)
 }
 
+func (s *Service) ListUsers(ctx context.Context) ([]User, error) {
+	return s.repo.ListUsers(ctx)
+}
+
+func (s *Service) CreateUser(ctx context.Context, req CreateUserRequest) (*User, error) {
+	username, err := validateUsername(req.Username)
+	if err != nil {
+		return nil, err
+	}
+	if err := validatePassword(req.Password); err != nil {
+		return nil, err
+	}
+	roleID := strings.TrimSpace(req.Role)
+	if roleID == "" {
+		roleID = "viewer"
+	}
+	mustChange := true
+	if req.MustChangePassword != nil {
+		mustChange = *req.MustChangePassword
+	}
+	hash, err := hashPassword(req.Password)
+	if err != nil {
+		return nil, httpx.Internal("hash user password", err)
+	}
+	return s.repo.CreateUser(ctx, httpx.NewID("usr"), username, hash, roleID, mustChange)
+}
+
+func (s *Service) UpdateUser(ctx context.Context, actor Principal, userID string, req UpdateUserRequest) (*User, error) {
+	roleID := strings.TrimSpace(req.Role)
+	if roleID == "" {
+		return nil, httpx.Validation("missing_role", "role is required")
+	}
+	return s.repo.UpdateUser(ctx, actor.ID, strings.TrimSpace(userID), roleID, req.Disabled)
+}
+
+func (s *Service) ResetUserPassword(ctx context.Context, userID string, req ResetPasswordRequest) error {
+	if err := validatePassword(req.NewPassword); err != nil {
+		return err
+	}
+	mustChange := true
+	if req.MustChangePassword != nil {
+		mustChange = *req.MustChangePassword
+	}
+	hash, err := hashPassword(req.NewPassword)
+	if err != nil {
+		return httpx.Internal("hash reset password", err)
+	}
+	return s.repo.ResetUserPassword(ctx, strings.TrimSpace(userID), hash, mustChange)
+}
+
+func (s *Service) DeleteUser(ctx context.Context, actor Principal, userID string) error {
+	return s.repo.DeleteUser(ctx, actor.ID, strings.TrimSpace(userID))
+}
+
+func (s *Service) ListRoles(ctx context.Context) ([]Role, error) {
+	return s.repo.ListRoles(ctx)
+}
+
+func (s *Service) CreateRole(ctx context.Context, req UpsertRoleRequest) (*Role, error) {
+	id := strings.TrimSpace(req.ID)
+	if id == "" {
+		id = httpx.NewID("rol")
+	}
+	roleID, name, desc, perms, err := validateRoleUpsert(id, req)
+	if err != nil {
+		return nil, err
+	}
+	rl, _, err := s.repo.UpsertRole(ctx, roleID, name, desc, perms, false)
+	return rl, err
+}
+
+func (s *Service) UpsertRole(ctx context.Context, id string, req UpsertRoleRequest) (*Role, bool, error) {
+	roleID, name, desc, perms, err := validateRoleUpsert(id, req)
+	if err != nil {
+		return nil, false, err
+	}
+	return s.repo.UpsertRole(ctx, roleID, name, desc, perms, true)
+}
+
+func (s *Service) DeleteRole(ctx context.Context, id string) error {
+	return s.repo.DeleteRole(ctx, strings.TrimSpace(id))
+}
+
 func (s *Service) Authenticate(ctx context.Context, rawToken string) (*Principal, error) {
 	rawToken = strings.TrimSpace(rawToken)
 	if rawToken == "" {
@@ -186,18 +275,22 @@ func (s *Service) Authenticate(ctx context.Context, rawToken string) (*Principal
 
 	if s.opts.AdminToken.Match(rawToken) {
 		return &Principal{
-			Type:  "static_token",
-			ID:    "static_admin",
-			Name:  "static-admin-token",
-			Scope: ScopeAdmin,
+			Type:        "static_token",
+			ID:          "static_admin",
+			Name:        "static-admin-token",
+			Scope:       ScopeAdmin,
+			Role:        "admin",
+			Permissions: []string{"*"},
 		}, nil
 	}
 	if s.opts.SyncToken.Match(rawToken) {
 		return &Principal{
-			Type:  "static_token",
-			ID:    "static_sync",
-			Name:  "static-sync-token",
-			Scope: ScopeSync,
+			Type:        "static_token",
+			ID:          "static_sync",
+			Name:        "static-sync-token",
+			Scope:       ScopeSync,
+			Role:        "sync",
+			Permissions: []string{"sync"},
 		}, nil
 	}
 

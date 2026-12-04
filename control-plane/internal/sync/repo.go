@@ -45,6 +45,7 @@ type listenerRow struct {
 	Bind                string
 	Port                uint16
 	Protocol            string
+	HTTP1               bool
 	HTTP2               bool
 	HTTP3               bool
 	ProxyProtocol       bool
@@ -220,14 +221,14 @@ func loadETPs(ctx context.Context, tx *sql.Tx, dst *[]etpRow) error {
 func loadListeners(ctx context.Context, tx *sql.Tx, dst *[]listenerRow) error {
 	rows, err := tx.QueryContext(ctx, `
 		WITH active AS (
-			SELECT id, name, bind, port, protocol, http2, http3, proxy_protocol,
+			SELECT id, name, bind, port, protocol, http1, http2, http3, proxy_protocol,
 			       default_ssl_id, forward_target_type, upstream_id, direct_endpoint,
 			       acl_json, proxy_timeout, proxy_connect_timeout
 			FROM listeners
 			WHERE enabled = 1
 			ORDER BY port ASC, id ASC
 		)
-		SELECT id, name, bind, port, protocol, http2, http3, proxy_protocol,
+		SELECT id, name, bind, port, protocol, http1, http2, http3, proxy_protocol,
 		       default_ssl_id, forward_target_type, upstream_id, direct_endpoint,
 		       acl_json, proxy_timeout, proxy_connect_timeout
 		FROM active
@@ -238,15 +239,16 @@ func loadListeners(ctx context.Context, tx *sql.Tx, dst *[]listenerRow) error {
 	defer rows.Close()
 	for rows.Next() {
 		var item listenerRow
-		var h2, h3, pp int
+		var h1, h2, h3, pp int
 		if err := rows.Scan(
 			&item.ID, &item.Name, &item.Bind, &item.Port, &item.Protocol,
-			&h2, &h3, &pp, &item.DefaultSSLID, &item.ForwardTargetType,
+			&h1, &h2, &h3, &pp, &item.DefaultSSLID, &item.ForwardTargetType,
 			&item.UpstreamID, &item.DirectEndpoint, &item.ACLJSON,
 			&item.ProxyTimeout, &item.ProxyConnectTimeout,
 		); err != nil {
 			return httpx.Internal("scan snapshot listener", err)
 		}
+		item.HTTP1 = h1 == 1
 		item.HTTP2 = h2 == 1
 		item.HTTP3 = h3 == 1
 		item.ProxyProtocol = pp == 1

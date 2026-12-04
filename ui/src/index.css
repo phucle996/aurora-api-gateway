@@ -1,0 +1,155 @@
+@import "tailwindcss";
+@import "@fontsource-variable/inter";
+@import "@fontsource-variable/jetbrains-mono";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-display: "Inter Variable", "Inter", ui-sans-serif, system-ui, sans-serif;
+  --font-sans: "Inter Variable", "Inter", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "JetBrains Mono Variable", ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  /* Grafana-inspired operational tokens */
+  --color-aurora-50: #edf4ff;
+  --color-aurora-100: #d6e6ff;
+  --color-aurora-200: #accbff;
+  --color-aurora-400: #5794f2;
+  --color-aurora-500: #3871dc;
+  --color-aurora-600: #3274d9;
+  --color-aurora-700: #295ec2;
+
+  --color-ember-400: #ff9830;
+  --color-ember-500: #ff780a;
+  --color-ember-600: #f05a28;
+
+  --color-gf-canvas: #111217;
+  --color-gf-panel: #181b1f;
+  --color-gf-elevated: #22252b;
+  --color-gf-border: #2c3235;
+}
+
+@layer base {
+  html {
+    color-scheme: light;
+  }
+
+  html.dark {
+    color-scheme: dark;
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+  }
+
+  select,
+  select option,
+  select optgroup {
+    background-color: #ffffff;
+    color: #24292e;
+  }
+
+  .dark select,
+  .dark select option,
+  .dark select optgroup {
+    background-color: #181b1f;
+    color: #f0f2f5;
+  }
+
+  body {
+    font-family: var(--font-sans);
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+    background-color: #f4f5f5;
+    color: #24292e;
+    font-size: 13px;
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  .dark body {
+    background-color: #111217;
+    color: #ccccdc;
+  }
+
+  h1,
+  h2,
+  h3 {
+    font-family: var(--font-display);
+    letter-spacing: -0.015em;
+  }
+
+  code,
+  pre,
+  .mono {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Grafana crisp slim scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(142, 149, 165, 0.3);
+  border-radius: 3px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(142, 149, 165, 0.5);
+}
+
+[data-sonner-toaster][data-theme="dark"] {
+  --normal-bg: #181b1f;
+  --normal-border: #2c3235;
+  --normal-text: #f0f2f5;
+  --success-bg: #14261d;
+  --success-border: #1f4d36;
+  --success-text: #73bf69;
+  --error-bg: #2a161a;
+  --error-border: #5c232d;
+  --error-text: #ff7383;
+  --warning-bg: #292014;
+  --warning-border: #593e18;
+  --warning-text: #ff9830;
+  --info-bg: #142033;
+  --info-border: #24406b;
+  --info-text: #5794f2;
+}
+
+[data-sonner-toaster][data-theme="light"] {
+  --normal-bg: #ffffff;
+  --normal-border: #e2e8f0;
+  --normal-text: #24292e;
+  --success-bg: #ecfdf5;
+  --success-border: #a7f3d0;
+  --success-text: #065f46;
+  --error-bg: #fff1f2;
+  --error-border: #fecdd3;
+  --error-text: #9f1239;
+  --warning-bg: #fffbeb;
+  --warning-border: #fde68a;
+  --warning-text: #92400e;
+  --info-bg: #edf4ff;
+  --info-border: #accbff;
+  --info-text: #1e40af;
+}
+
+.aurora-toast {
+  font-family: var(--font-sans) !important;
+  font-size: 13px !important;
+  border-radius: 6px !important;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28) !important;
+}

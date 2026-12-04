@@ -1,15 +1,18 @@
 package plugin
 
-import "github.com/gin-gonic/gin"
+import (
+	"github.com/gin-gonic/gin"
+	"github.com/phucle996/aurora-api-gateway/control-plane/internal/platform/middleware"
+)
 
-func RegisterRoutes(rg *gin.RouterGroup, svc *Service) {
+func RegisterRoutes(r gin.IRoutes, svc *Service, mw *middleware.Set) {
 	h := newHandler(svc)
-	g := rg.Group("/plugins")
-	g.GET("/catalog", h.catalog)
-	g.GET("", h.list)
-	g.POST("", h.create)
-	g.GET("/:id", h.getByID)
-	g.PUT("/:id", h.upsert)
-	g.PATCH("/:id/enabled", h.setEnabled)
-	g.DELETE("/:id", h.delete)
+
+	r.GET("/api/v1/plugins/catalog", mw.Admin, mw.Perm("plugins:read"), h.catalog)
+	r.GET("/api/v1/plugins", mw.Admin, mw.Perm("plugins:read"), h.list)
+	r.POST("/api/v1/plugins", mw.Admin, mw.Perm("plugins:write"), mw.Audit, h.create)
+	r.GET("/api/v1/plugins/:id", mw.Admin, mw.Perm("plugins:read"), h.getByID)
+	r.PUT("/api/v1/plugins/:id", mw.Admin, mw.Perm("plugins:write"), mw.Audit, h.upsert)
+	r.PATCH("/api/v1/plugins/:id/enabled", mw.Admin, mw.Perm("plugins:write"), mw.Audit, h.setEnabled)
+	r.DELETE("/api/v1/plugins/:id", mw.Admin, mw.Perm("plugins:write"), mw.Audit, h.delete)
 }

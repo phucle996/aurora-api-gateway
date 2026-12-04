@@ -70,9 +70,25 @@ func requireScope(svc *Service, required string) gin.HandlerFunc {
 			return
 		}
 
+		if required == ScopeAdmin && principal.MustChangePassword && !allowedDuringPasswordChange(c.Request.Method, c.Request.URL.Path) {
+			httpx.WriteError(c, httpx.Forbidden("password_change_required", "you must change your initial password before accessing the control plane"))
+			c.Abort()
+			return
+		}
+
 		c.Set(principalContextKey, *principal)
 		c.Next()
 	}
+}
+
+func allowedDuringPasswordChange(method, path string) bool {
+	if method == http.MethodGet && path == "/api/v1/auth/me" {
+		return true
+	}
+	if method == http.MethodPost && (path == "/api/v1/auth/password" || path == "/api/v1/auth/logout") {
+		return true
+	}
+	return false
 }
 
 func extractCredential(c *gin.Context) (token string, viaCookie bool) {

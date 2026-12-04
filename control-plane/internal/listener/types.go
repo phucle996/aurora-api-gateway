@@ -12,6 +12,7 @@ type UpsertRequest struct {
 	Bind                string    `json:"bind,omitempty"`
 	Port                int       `json:"port"`
 	Protocol            string    `json:"protocol"`
+	HTTP1               *bool     `json:"http1,omitempty"`
 	HTTP2               *bool     `json:"http2,omitempty"`
 	HTTP3               *bool     `json:"http3,omitempty"`
 	ProxyProtocol       bool      `json:"proxy_protocol,omitempty"`
@@ -35,6 +36,7 @@ type Listener struct {
 	Bind                string    `json:"bind"`
 	Port                int       `json:"port"`
 	Protocol            string    `json:"protocol"`
+	HTTP1               bool      `json:"http1"`
 	HTTP2               bool      `json:"http2"`
 	HTTP3               bool      `json:"http3"`
 	ProxyProtocol       bool      `json:"proxy_protocol"`
@@ -57,6 +59,7 @@ type record struct {
 	Bind                string
 	Port                int
 	Protocol            string
+	HTTP1               bool
 	HTTP2               bool
 	HTTP3               bool
 	ProxyProtocol       bool

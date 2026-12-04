@@ -53,6 +53,7 @@ type fullListenerRow struct {
 	Bind                string `json:"bind"`
 	Port                int    `json:"port"`
 	Protocol            string `json:"protocol"`
+	HTTP1               int    `json:"http1"`
 	HTTP2               int    `json:"http2"`
 	HTTP3               int    `json:"http3"`
 	ProxyProtocol       int    `json:"proxy_protocol"`
@@ -179,7 +180,7 @@ func readFullStateTx(ctx context.Context, tx *sql.Tx) (*fullStateSnapshot, error
 	}
 
 	if rows, err := tx.QueryContext(ctx, `
-		SELECT id, name, bind, port, protocol, http2, http3, proxy_protocol,
+		SELECT id, name, bind, port, protocol, http1, http2, http3, proxy_protocol,
 		       default_ssl_id, forward_target_type, upstream_id, direct_endpoint,
 		       acl_json, proxy_timeout, proxy_connect_timeout,
 		       enabled, version, created_at, updated_at
@@ -189,7 +190,7 @@ func readFullStateTx(ctx context.Context, tx *sql.Tx) (*fullStateSnapshot, error
 		defer rows.Close()
 		for rows.Next() {
 			var r fullListenerRow
-			if err := rows.Scan(&r.ID, &r.Name, &r.Bind, &r.Port, &r.Protocol, &r.HTTP2, &r.HTTP3,
+			if err := rows.Scan(&r.ID, &r.Name, &r.Bind, &r.Port, &r.Protocol, &r.HTTP1, &r.HTTP2, &r.HTTP3,
 				&r.ProxyProtocol, &r.DefaultSSLID, &r.ForwardTargetType, &r.UpstreamID,
 				&r.DirectEndpoint, &r.ACLJSON, &r.ProxyTimeout, &r.ProxyConnectTimeout,
 				&r.Enabled, &r.Version, &r.CreatedAt, &r.UpdatedAt); err != nil {
@@ -295,12 +296,12 @@ func restoreFullStateTx(ctx context.Context, tx *sql.Tx, st *fullStateSnapshot) 
 
 	for _, r := range st.Listeners {
 		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO listeners (id, name, bind, port, protocol, http2, http3, proxy_protocol,
+			INSERT INTO listeners (id, name, bind, port, protocol, http1, http2, http3, proxy_protocol,
 			                       default_ssl_id, forward_target_type, upstream_id, direct_endpoint,
 			                       acl_json, proxy_timeout, proxy_connect_timeout,
 			                       enabled, version, created_at, updated_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			r.ID, r.Name, r.Bind, r.Port, r.Protocol, r.HTTP2, r.HTTP3, r.ProxyProtocol,
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			r.ID, r.Name, r.Bind, r.Port, r.Protocol, r.HTTP1, r.HTTP2, r.HTTP3, r.ProxyProtocol,
 			r.DefaultSSLID, r.ForwardTargetType, r.UpstreamID, r.DirectEndpoint,
 			r.ACLJSON, r.ProxyTimeout, r.ProxyConnectTimeout,
 			r.Enabled, r.Version, r.CreatedAt, r.UpdatedAt); err != nil {

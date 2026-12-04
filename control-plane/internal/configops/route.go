@@ -1,11 +1,13 @@
 package configops
 
-import "github.com/gin-gonic/gin"
+import (
+	"github.com/gin-gonic/gin"
+	"github.com/phucle996/aurora-api-gateway/control-plane/internal/platform/middleware"
+)
 
-func RegisterRoutes(g *gin.RouterGroup, svc *Service) {
+func RegisterRoutes(r gin.IRoutes, svc *Service, mw *middleware.Set) {
 	h := newHandler(svc)
 
-	cfg := g.Group("/config")
-	cfg.GET("/export", h.exportConfig)
-	cfg.POST("/apply", h.applyConfig)
+	r.GET("/api/v1/config/export", mw.Admin, mw.Perm("config:read"), h.exportConfig)
+	r.POST("/api/v1/config/apply", mw.Admin, mw.Perm("config:write"), mw.Audit, h.applyConfig)
 }

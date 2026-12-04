@@ -23,6 +23,7 @@ type ListenerSpec struct {
 	Bind          string `json:"bind"`
 	Port          uint16 `json:"port"`
 	Protocol      string `json:"protocol"`
+	HTTP1         bool   `json:"http1"`
 	HTTP2         bool   `json:"http2"`
 	HTTP3         bool   `json:"http3"`
 	ProxyProtocol bool   `json:"proxy_protocol,omitempty"`
@@ -111,7 +112,9 @@ type L4ServerSpec struct {
 type L4ServiceSpec struct {
 	Name                string          `json:"name"`
 	Protocol            string          `json:"protocol"`
+	Bind                string          `json:"bind,omitempty"`
 	ListenPort          uint16          `json:"listen_port"`
+	ProxyProtocol       bool            `json:"proxy_protocol,omitempty"`
 	ForwardTargetType   string          `json:"forward_target_type,omitempty"`
 	Upstream            string          `json:"upstream,omitempty"`
 	Endpoint            string          `json:"endpoint,omitempty"`

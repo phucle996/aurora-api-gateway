@@ -263,6 +263,11 @@ fn render_listener_servers(
             ));
             if lis.http2 {
                 buf.push_str("    http2 on;\n");
+            } else {
+                buf.push_str("    http2 off;\n");
+            }
+            if !lis.http1 {
+                buf.push_str("    if ($server_protocol ~ \"^HTTP/1\\.\") { return 426; }\n");
             }
             render_locations_into(buf, &matching_locs, ctx.routing_dir);
             buf.push_str("}\n\n");
@@ -285,7 +290,12 @@ fn render_listener_servers(
 
         let cert_file = ctx.certs_dir.join(format!("{}.crt", cert.id));
         let key_file = ctx.certs_dir.join(format!("{}.key", cert.id));
-        let mut quic_line = String::new();
+        let needs_tcp = lis.http1 || lis.http2 || !lis.http3;
+
+        let mut listen_lines = String::new();
+        if needs_tcp {
+            listen_lines.push_str(&format!("    listen {listen_addr} ssl{pp_flag};\n"));
+        }
         if lis.http3 {
             let reuse = if ctx
                 .used_quic_ports
@@ -295,21 +305,38 @@ fn render_listener_servers(
             } else {
                 ""
             };
-            quic_line = format!("    listen {listen_addr} quic{reuse};\n");
+            listen_lines.push_str(&format!("    listen {listen_addr} quic{reuse};\n"));
         }
+
+        let ssl_protos = if !needs_tcp && lis.http3 {
+            "TLSv1.3"
+        } else {
+            "TLSv1.2 TLSv1.3"
+        };
+
         buf.push_str(&format!(
-            "server {{\n    listen {listen_addr} ssl{pp_flag};\n{quic_line}    server_name {server_name};\n    include /etc/nginx/gateway-pipeline.conf;\n\n    ssl_certificate {};\n    ssl_certificate_key {};\n    ssl_protocols TLSv1.2 TLSv1.3;\n    ssl_ciphers HIGH:!aNULL:!MD5;\n\n",
+            "server {{\n{listen_lines}    server_name {server_name};\n    include /etc/nginx/gateway-pipeline.conf;\n\n    ssl_certificate {};\n    ssl_certificate_key {};\n    ssl_protocols {ssl_protos};\n    ssl_ciphers HIGH:!aNULL:!MD5;\n\n",
             cert_file.display(),
             key_file.display()
         ));
-        if lis.http2 {
-            buf.push_str("    http2 on;\n");
+        if needs_tcp {
+            if lis.http2 {
+                buf.push_str("    http2 on;\n");
+            } else {
+                buf.push_str("    http2 off;\n");
+            }
         }
         if lis.http3 {
-            buf.push_str(&format!(
-                "    http3 on;\n    quic_retry on;\n    add_header Alt-Svc 'h3=\":{}\"; ma=86400' always;\n",
-                lis.port
-            ));
+            buf.push_str("    http3 on;\n    quic_retry on;\n");
+            if needs_tcp {
+                buf.push_str(&format!(
+                    "    add_header Alt-Svc 'h3=\":{}\"; ma=86400' always;\n",
+                    lis.port
+                ));
+            }
+        }
+        if needs_tcp && !lis.http1 {
+            buf.push_str("    if ($server_protocol ~ \"^HTTP/1\\.\") { return 426; }\n");
         }
         if cert.mtls_enabled && !cert.client_ca_pem.trim().is_empty() {
             let ca_file = ctx.certs_dir.join(format!("{}_ca.crt", cert.id));

@@ -28,6 +28,7 @@ const (
 	KindConflict
 	KindPreconditionFailed
 	KindTooManyRequests
+	KindBadGateway
 	KindInternal
 )
 
@@ -70,6 +71,10 @@ func TooManyRequests(code, msg string) error {
 	return &APIError{Kind: KindTooManyRequests, Code: code, Message: msg}
 }
 
+func BadGateway(code, msg string) error {
+	return &APIError{Kind: KindBadGateway, Code: code, Message: msg}
+}
+
 func Internal(msg string, err error) error {
 	if err != nil {
 		return &APIError{Kind: KindInternal, Code: "internal_error", Message: fmt.Sprintf("%s: %v", msg, err)}
@@ -96,6 +101,8 @@ func WriteError(c *gin.Context, err error) {
 			status = http.StatusPreconditionFailed
 		case KindTooManyRequests:
 			status = http.StatusTooManyRequests
+		case KindBadGateway:
+			status = http.StatusBadGateway
 		}
 		payload := gin.H{
 			"error":   ae.Code,

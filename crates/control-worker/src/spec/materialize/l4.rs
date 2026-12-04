@@ -52,7 +52,11 @@ pub struct L4ServiceSpec {
     pub name: String,
     #[serde(default = "default_tcp")]
     pub protocol: String,
+    #[serde(default)]
+    pub bind: String,
     pub listen_port: u16,
+    #[serde(default)]
+    pub proxy_protocol: bool,
     #[serde(default)]
     pub forward_target_type: Option<String>,
     #[serde(default)]
@@ -153,12 +157,26 @@ pub fn generate_l4_streams_conf(l4: &Option<L4Spec>) -> Result<String, String> {
             continue;
         }
         buf.push_str("server {\n");
-        let listen_opt = if svc.protocol.eq_ignore_ascii_case("udp") {
+        let is_udp = svc.protocol.eq_ignore_ascii_case("udp");
+        let bind_trimmed = svc.bind.trim();
+        let listen_target = if bind_trimmed.is_empty() || bind_trimmed == "0.0.0.0" {
+            svc.listen_port.to_string()
+        } else {
+            super::validate_nginx_token("l4 bind", bind_trimmed)?;
+            if bind_trimmed.contains(':') && !bind_trimmed.starts_with('[') {
+                format!("[{}]:{}", bind_trimmed, svc.listen_port)
+            } else {
+                format!("{}:{}", bind_trimmed, svc.listen_port)
+            }
+        };
+        let listen_opt = if is_udp {
             " udp"
+        } else if svc.proxy_protocol {
+            " proxy_protocol"
         } else {
             ""
         };
-        let _ = writeln!(buf, "    listen {}{};", svc.listen_port, listen_opt);
+        let _ = writeln!(buf, "    listen {}{};", listen_target, listen_opt);
 
         // Sort references without cloning underlying ACL rule strings
         let mut acl_refs: Vec<&_> = svc.acl.iter().collect();
@@ -236,4 +254,43 @@ pub fn generate_l4_streams_conf(l4: &Option<L4Spec>) -> Result<String, String> {
     }
 
     Ok(buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn l4_bind_and_proxy_protocol() {
+        let spec = Some(L4Spec {
+            upstreams: vec![],
+            services: vec![
+                L4ServiceSpec {
+                    name: "pg-tcp".into(),
+                    protocol: "tcp".into(),
+                    bind: "127.0.0.1".into(),
+                    listen_port: 5432,
+                    proxy_protocol: true,
+                    forward_target_type: Some("endpoint".into()),
+                    endpoint: Some("10.0.0.5:5432".into()),
+                    enabled: true,
+                    ..Default::default()
+                },
+                L4ServiceSpec {
+                    name: "dns-udp".into(),
+                    protocol: "udp".into(),
+                    bind: "::1".into(),
+                    listen_port: 5353,
+                    proxy_protocol: true,
+                    forward_target_type: Some("endpoint".into()),
+                    endpoint: Some("10.0.0.5:53".into()),
+                    enabled: true,
+                    ..Default::default()
+                },
+            ],
+        });
+        let conf = generate_l4_streams_conf(&spec).unwrap();
+        assert!(conf.contains("listen 127.0.0.1:5432 proxy_protocol;"), "{conf}");
+        assert!(conf.contains("listen [::1]:5353 udp;"), "{conf}");
+    }
 }
