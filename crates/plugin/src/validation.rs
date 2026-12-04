@@ -170,7 +170,7 @@ pub fn validate_plugin_config(plugin: &mut PluginConfig) -> Result<(), PluginErr
         }
         "rate_limit" => {
             let normalized =
-                crate::ingress::rate_limit::validation::validate_rate_limit_config(
+                crate::ingress::rate_limit::validate_rate_limit_config(
                     &plugin.config,
                 )?;
             plugin.config =

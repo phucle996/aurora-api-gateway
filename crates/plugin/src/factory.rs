@@ -89,6 +89,7 @@ impl LoadedPlugin {
     pub fn background_scope(&self) -> crate::background::BackgroundScope {
         match self {
             Self::Background(p) => p.scope(),
+            Self::PreUpstream(p) => p.background_scope(),
             _ => crate::background::BackgroundScope::PerWorker,
         }
     }

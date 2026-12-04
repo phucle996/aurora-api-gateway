@@ -1,71 +1,72 @@
-# Ingress Rate Limiting Plugin (`rate_limit`)
+# Ingress `rate_limit` Plugin
 
-## Architecture Overview
+Hierarchical, 3-tier ingress rate limiter designed for multi-worker NGINX deployments (`aurora-gateway`) and multi-node clusters.
+
+## Architecture
 
 ```text
-  Inbound L7 Request ──► RateLimitPlugin::on_upstream_request() [Hot Path: Zero IO / Zero Alloc]
-                               │
-                               ├─► 1. Lock-free sot_health check (Memory | Allow | Deny)
-                               ├─► 2. CompiledKeyExtractor (CSPRNG boot_salt SWAR hash)
-                               │       └─ Single strategy OR Hierarchical 4-tier cascade [H0, H0|H1, ...]
-                               ├─► 3. RateLimitArena:
-                               │       ├─ L1 CoreLane CAS micro-lease (~ns, zero lock)
-                               │       └─ 64-shard ShardSlab (16-way set-associative CLOCK eviction)
-                               ├─► Allowed (within burst or bounded overdraft grace)
-                               │       └─ Continue + x-ratelimit-limit / x-ratelimit-remaining
-                               └─► Exhausted (exceeds burst + overdraft_percent)
-                                       └─ Reject(TooManyRequests / 429) + bypass headers
-
-  Shadow Logistics Worker (when etp_id != null, pbww > 0):
-  ┌────────────────────────────────────────────────────────────────────────────────────────┐
-  │ collect_dirty_deltas() ──► RateLimitSotProvider (pure dispatch across 9 SoT ETPs):     │
-  │   redis | memcached | dynamodb | postgres | mysql | nats | clickhouse |                │
-  │   elasticsearch | s3   ──► atomic push + reconcile_cluster_totals()                    │
-  └────────────────────────────────────────────────────────────────────────────────────────┘
+  Request (NGINX worker)
+    │
+    ▼
+  [Tier 1] Per-Core L1 Micro-Quota Cache (TLS, 64 slots, 0 atomics, 0 locks)
+    │  miss / exhausted
+    ▼
+  [Tier 2] Node-Global SHM Arena (MAP_SHARED | MAP_ANON, 16-way CLOCK sets, per-set spin-bit)
+    │  NodeSingleton background sync (1 task/node when etp_id is set)
+    ▼
+  [Tier 3] Distributed SoT Provider (14 pluggable ETP backends)
 ```
 
-## 1. What This Plugin Does
+- **Tier 1 (L1 Micro-Quota)**: Thread-local per-worker cache; hot hits decrement a plain integer with zero atomics or cross-core cache-line bouncing. Unused leased tokens are refunded to SHM on L1 eviction, and `dirty_delta` tracks actual consumed tokens without lease inflation.
+- **Tier 2 (Node SHM)**: Allocated once in `aurora_master_init` (`MAP_SHARED | MAP_ANON`, Linux demand-paged — `0` RSS when unused) and inherited across `fork()`. All workers share one quota ceiling and one `sot_health` + `invalidate_gen` control word per plugin.
+- **Tier 3 (Distributed SoT)**: A single `NodeSingleton` background task drains `dirty_delta`, upserts into the configured ETP, reconciles peer counts, and probes health for automatic recovery from `FAIL_OPEN` / `FAIL_CLOSED`.
 
-`rate_limit` protects backend upstreams from traffic spikes, spam bursts, and credential/IP rotation floods across both single-node and multi-node deployments:
-- **Hierarchical Multi-Header Rate Limiting**: Evaluates single keys (`client_ip`, `header`, `route`, `priority`, `composite`) or cumulative cascading header tiers (`hierarchical`) such as `[x-tenant-id, x-api-key, client_ip]` so attackers rotating IPs or keys cannot bypass tenant quotas.
-- **Core-Local Micro-Leasing + Bounded Soft Overdraft**: Uses lock-free per-core L1 `CoreLane` micro-leases (`lease_batch` up to 16 when `burst_capacity >= 64`) over a 64-shard `CLOCK` `ShardArena`, plus configurable bounded `overdraft_percent` grace above `burst_capacity` to prevent false positives from cross-core skew or asynchronous cluster sync jitter.
-- **Multi-SoT ETP Storage Support**: Optionally syncs dirty request deltas and reconciles cluster-wide totals on the Shadow Worker (`pbww > 0`) against any of **9 State-of-Truth (SoT) storage ETPs**: `redis`, `memcached`, `dynamodb`, `postgres`, `mysql`, `nats`, `clickhouse`, `elasticsearch`, and `s3`.
+## Linear Formulas
 
-## 2. Where It Sits in Aurora Edge
+Given `burst_capacity` $C \ge 1$, `overdraft_percent` $p \in [0, 100]$, and worker count $W \ge 1$:
 
-- **Pipeline Stage**: `ingress` (`PreUpstreamPlugin`, executed after routing and authentication/WAF filters, before upstream connection acquisition).
-- **Worker Placement**:
-  - Request decision runs strictly synchronously on **Frontline Traffic Workers** (`on_upstream_request`) with zero network calls and zero heap allocations.
-  - Distributed SoT counter push/reconciliation runs asynchronously on **Shadow Logistics Workers** (`run_background`, when `etp_id` is configured and `pbww > 0`).
-- **Supported Protocols**: `SupportedProtocols::ALL_L7` (HTTP/1.1, HTTP/2, HTTP/3, gRPC).
+- **Linear Overdraft**:
+  $$O = \left\lfloor \frac{C \cdot p}{100} \right\rfloor, \qquad C_{\text{eff}} = C + O$$
+- **Linear Micro-Quota Batch**:
+  $$B_{\max}(C, W) = \operatorname{clamp}\!\left(\left\lfloor \frac{C}{8 \cdot W} \right\rfloor,\; 1,\; 64\right)$$
+  Given remaining SHM quota $A = C_{\text{eff}} - U_{\text{node}} - U_{\text{peer}}$:
+  $$b = \begin{cases} 0 & A = 0 \\ \min\!\left(B_{\max},\; \max\!\left(1,\; \left\lfloor \dfrac{A}{2 \cdot W} \right\rfloor\right)\right) & A > 0 \end{cases}$$
 
-## 3. Requirements & Prerequisites
+Small quotas ($C < 8W$) stay exact ($b = 1$). Large quotas batch per core and shrink linearly back to `1` near exhaustion so total node consumption never exceeds $C_{\text{eff}}$.
 
-- **Local-only mode (`etp_id: null`)**: Zero external dependencies; runs completely in RAM with `pbww = 0`.
-- **Cluster SoT mode (`etp_id: "<id>"`)**: Requires a matching entry in `etp.json` / `etp.bin` whose `kind` belongs to the 9 supported SoT storage ETPs (`redis`, `memcached`, `dynamodb`, `postgres`, `mysql`, `nats`, `clickhouse`, `elasticsearch`, `s3`). Non-SoT ETPs such as `kafka`, `loki`, or identity providers are rejected during `aurora-control-worker` validation and plugin ETP attachment.
+## Keying & Security Invariants
 
-## 4. Quick Start Configuration
+- **`client_ip`**: Hashes the kernel socket peer IP (`req.state.client_ip: u128`, ABI v9) directly—never trusts spoofable `X-Forwarded-For` / `X-Real-Ip` unless explicitly listed in `key_headers`.
+- **Cross-Node Consistency**: Local mode uses the master SHM CSPRNG `boot_salt` (HashDoS-safe and shared across all workers); distributed mode (`etp_id: Some(_)`) derives a deterministic salt from `key_prefix` so every worker and cluster node hits the exact same SoT key.
+- **Hierarchical Anti-Drain**: Multi-tier keys (`[tenant, tenant|api_key, ...]`) fast-check L1 exhaustion across all tiers and evaluate narrowest-to-broadest so a rate-limited IP cannot drain a tenant's outer quota.
+- **Response Headers**: On `429`, sets `Retry-After`, `X-RateLimit-Limit`, and `X-RateLimit-Remaining: 0` via bypass headers. Clean passing requests (`Action::Continue`) do not pollute upstream request headers.
 
-```json
-{
-  "id": "rate_limit",
-  "config": {
-    "algorithm": "token_bucket",
-    "etp_id": "redis-main",
-    "rate_per_second": 1000,
-    "burst_capacity": 2000,
-    "overdraft_percent": 5,
-    "key_strategy": "hierarchical",
-    "key_headers": ["x-tenant-id", "x-api-key", "client_ip"],
-    "fallback_behavior": "memory",
-    "sync_interval_ms": 200
-  }
-}
-```
+## Configuration
 
-## 5. Documentation Directory
+| Field | Default | Description |
+|---|---:|---|
+| `algorithm` | `token_bucket` | `token_bucket`, `sliding_window`, or `fixed_window` |
+| `rate_per_second` | `1000` | Sustained refill rate ($\ge 1$) |
+| `burst_capacity` | `1000` | Hard per-key burst capacity ($\ge 1$) |
+| `overdraft_percent` | `5` | Linear overdraft grace percentage (`0..=100`) |
+| `key_strategy` | `priority` | `client_ip`, `header`, `route`, `priority`, `composite`, `hierarchical` |
+| `key_headers` | `[]` | Ordered sources (`client_ip`, `route`, or HTTP header names; up to 4 tiers in `hierarchical`) |
+| `etp_id` | `null` | Attached SoT ETP ID (`null` = local SHM only, `task_weight = 0`) |
+| `fallback_behavior` | `memory` | On SoT failure: `memory`, `allow`, or `deny` (auto-recovers via health probe) |
+| `key_prefix` | `"velda:rl:"` | Key namespace in SoT storage |
+| `sync_interval_ms` | `200` | Background SoT sync interval (`10..=60000`) |
+| `max_entries` | `65536` | Local fallback arena capacity (`64..=4194304`) |
+| `task_weight` | `20` | Coordinator scheduling weight (`0..=100`, forced `0` when `etp_id` is `null`) |
 
-- [RUNBOOK.md](./RUNBOOK.md) — Complete configuration schema, scenarios, telemetry signals, and incident triage.
-- [ARCHITECTURE.md](./ARCHITECTURE.md) — Internal memory geometry (`CoreLane`, `ShardSlab`), CSPRNG SWAR hashing, and provider dispatch design.
-- [BENCHMARK.md](./BENCHMARK.md) — Standardized 5-tier benchmark matrix and x86-64-v3 assembly verification plan.
-- [TEST.md](./TEST.md) — Executed unit and integration test verification report.
+### Supported Distributed SoT Providers (`etp_id`)
+
+`redis`, `valkey`, `dragonfly`, `aws_elasticache`, `gcp_memorystore`, `upstash`, `memcached`, `nats`, `postgres`, `mysql`, `dynamodb`, `clickhouse`, `elasticsearch`, `s3`.
+
+## Module Layout
+
+- [mod.rs](mod.rs) — `RateLimitConfig`, validation, `RateLimitPlugin`, `PreUpstreamPlugin` hot path.
+- [key.rs](key.rs) — Pre-hashed `HeaderKey` / binary `client_ip` extractor and SWAR keyed hash.
+- [quota.rs](quota.rs) — Pure fixed-point `TokenBucket`, `SlidingWindow`, `FixedWindow`, linear overdraft, and dynamic micro-lease formulas.
+- [store.rs](store.rs) — Tier 1 TLS L1 cache and Tier 2 `MAP_SHARED` `SharedRateLimitPool`.
+- [sync.rs](sync.rs) — Unified `NodeSingleton` SoT sync loop and health-recovery probe.
+- [providers/](providers/mod.rs) — ETP validation, shared HTTP/1.1 & SigV4 primitives, unified RESP2 engine (`resp.rs`), and per-backend wire clients.

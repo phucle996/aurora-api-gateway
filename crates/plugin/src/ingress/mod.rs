@@ -90,6 +90,11 @@ pub trait PreRoutePlugin: Send + Sync {
 
     fn task_weight(&self) -> u8;
 
+    #[inline(always)]
+    fn background_scope(&self) -> crate::background::BackgroundScope {
+        crate::background::BackgroundScope::PerWorker
+    }
+
     #[inline]
     fn spawn_task(
         self: Arc<Self>,
@@ -128,6 +133,11 @@ pub trait PreUpstreamPlugin: Send + Sync {
     }
 
     fn task_weight(&self) -> u8;
+
+    #[inline(always)]
+    fn background_scope(&self) -> crate::background::BackgroundScope {
+        crate::background::BackgroundScope::PerWorker
+    }
 
     #[inline]
     fn body_hash_limit(&self) -> u64 {

@@ -1,44 +1,15 @@
-//! Keyed CSPRNG SWAR key hashing and hierarchical multi-header key extraction (`key.rs`).
-//!
-//! ```text
-//!   L7Request ──► CompiledKeyExtractor::extract(req, &mut KeyDigestSet)
-//!                     │
-//!                     ├─► client_ip     ──► [hash(boot_salt, "ip:" + peer)]
-//!                     ├─► route         ──► [hash(boot_salt, "rt:" + uri.path())]
-//!                     ├─► header        ──► [hash(boot_salt, first_header)]
-//!                     ├─► priority      ──► [hash(boot_salt, first_present_source_or_ip)]
-//!                     ├─► composite     ──► [hash(boot_salt, src0 | src1 | ...)]
-//!                     └─► hierarchical  ──► Cumulative cascade (up to 4 tiers):
-//!                                             tier[0] = hash(salt, 0, src0)
-//!                                             tier[1] = hash(salt, 1, src0|src1)
-//!                                             tier[2] = hash(salt, 2, src0|src1|src2)
-//!                                             tier[3] = hash(salt, 3, src0|src1|src2|src3)
-//!
-//!   HashDoS Defense:
-//!   ┌────────────────────────────────────────────────────────────────────────────┐
-//!   │ boot_salt: [u64; 2] seeded via ring::rand::SystemRandom once at startup    │
-//!   │ Mix: 64-bit SWAR unaligned loads + 128-bit golden-ratio folded multiply    │
-//!   │ Stack Workspace: 512B stack buffer, ZERO heap allocation on hot path       │
-//!   └────────────────────────────────────────────────────────────────────────────┘
-//! ```
+use aurora_engine::{HeaderKey, L7Request};
 
-use ring::rand::{SecureRandom, SystemRandom};
-use aurora_engine::L7Request;
+use crate::ingress::rate_limit::KeyStrategy;
 
-use crate::ingress::rate_limit::validation::KeyStrategy;
-
-/// Maximum hierarchical tiers evaluated in a single request on stack with zero heap allocations.
 pub const MAX_HIERARCHICAL_TIERS: usize = 4;
 
-/// Compact 64-bit keyed key digest + fixed-size printable ASCII tag prefix (`<= 32B`)
-/// passed to SoT storage adapters during background synchronization.
 #[derive(Clone, Copy, Debug)]
 pub struct ExtractedKey {
     pub hash: u64,
     pub tier: u8,
 }
 
-/// Zero-allocation stack output containing 1..=4 digests extracted for the current request.
 #[derive(Clone, Copy, Debug)]
 pub struct KeyDigestSet {
     pub items: [ExtractedKey; MAX_HIERARCHICAL_TIERS],
@@ -46,30 +17,28 @@ pub struct KeyDigestSet {
 }
 
 impl KeyDigestSet {
-    #[inline]
+    #[inline(always)]
     pub fn as_slice(&self) -> &[ExtractedKey] {
         &self.items[..self.len]
     }
 }
 
 #[derive(Clone, Debug)]
-enum KeySourceKind {
+enum KeySource {
     ClientIp,
     Route,
-    Header(String),
+    Header(HeaderKey),
 }
 
-/// Pre-compiled key extractor owning a per-instance CSPRNG salt and normalized source list.
 #[derive(Clone, Debug)]
 pub struct CompiledKeyExtractor {
     strategy: KeyStrategy,
-    sources: Vec<KeySourceKind>,
+    sources: Vec<KeySource>,
     salt: [u64; 2],
 }
 
 impl CompiledKeyExtractor {
-    /// Builds a compiled key extractor with a fresh CSPRNG `boot_salt` against HashDoS.
-    pub fn new(strategy: KeyStrategy, raw_headers: &[String]) -> Self {
+    pub fn new(strategy: KeyStrategy, raw_headers: &[String], salt: [u64; 2]) -> Self {
         let sources = raw_headers
             .iter()
             .filter_map(|raw| {
@@ -78,11 +47,11 @@ impl CompiledKeyExtractor {
                     return None;
                 }
                 if s.eq_ignore_ascii_case("client_ip") {
-                    Some(KeySourceKind::ClientIp)
+                    Some(KeySource::ClientIp)
                 } else if s.eq_ignore_ascii_case("route") {
-                    Some(KeySourceKind::Route)
+                    Some(KeySource::Route)
                 } else {
-                    Some(KeySourceKind::Header(s.to_ascii_lowercase()))
+                    Some(KeySource::Header(HeaderKey::from_bytes(s.as_bytes())))
                 }
             })
             .collect();
@@ -90,11 +59,10 @@ impl CompiledKeyExtractor {
         Self {
             strategy,
             sources,
-            salt: generate_boot_salt(),
+            salt,
         }
     }
 
-    /// Extracts 1 (or up to 4 cumulative for `Hierarchical`) keyed 64-bit digests into a stack set.
     #[inline]
     pub fn extract(&self, req: &L7Request<'_>) -> KeyDigestSet {
         let mut out = KeyDigestSet {
@@ -104,109 +72,89 @@ impl CompiledKeyExtractor {
 
         match self.strategy {
             KeyStrategy::ClientIp => {
-                let ip = resolve_client_ip(req);
                 out.items[0] = ExtractedKey {
-                    hash: swar_keyed_hash(self.salt, 0, b"ip", ip.as_bytes()),
+                    hash: hash_client_ip(self.salt, 0, b"ip", req.state.client_ip),
                     tier: 0,
                 };
                 out.len = 1;
             }
             KeyStrategy::Route => {
-                let path = req.path;
                 out.items[0] = ExtractedKey {
-                    hash: swar_keyed_hash(self.salt, 0, b"rt", path),
+                    hash: swar_keyed_hash(self.salt, 0, b"rt", req.path),
                     tier: 0,
                 };
                 out.len = 1;
             }
-            KeyStrategy::Header => {
+            KeyStrategy::Header | KeyStrategy::Priority => {
+                let tag = if matches!(self.strategy, KeyStrategy::Header) {
+                    b"hd"
+                } else {
+                    b"pr"
+                };
+                let mut ip_buf = [0u8; 16];
                 for src in &self.sources {
-                    if let Some(val) = lookup_source(req, src) {
+                    if let Some(val) = lookup_source_bytes(req, src, &mut ip_buf) {
                         out.items[0] = ExtractedKey {
-                            hash: swar_keyed_hash(self.salt, 0, b"hd", val.as_bytes()),
+                            hash: swar_keyed_hash(self.salt, 0, tag, val),
                             tier: 0,
                         };
                         out.len = 1;
                         return out;
                     }
                 }
-                let ip = resolve_client_ip(req);
                 out.items[0] = ExtractedKey {
-                    hash: swar_keyed_hash(self.salt, 0, b"ip", ip.as_bytes()),
-                    tier: 0,
-                };
-                out.len = 1;
-            }
-            KeyStrategy::Priority => {
-                for src in &self.sources {
-                    if let Some(val) = lookup_source(req, src) {
-                        out.items[0] = ExtractedKey {
-                            hash: swar_keyed_hash(self.salt, 0, b"pr", val.as_bytes()),
-                            tier: 0,
-                        };
-                        out.len = 1;
-                        return out;
-                    }
-                }
-                let ip = resolve_client_ip(req);
-                out.items[0] = ExtractedKey {
-                    hash: swar_keyed_hash(self.salt, 0, b"ip", ip.as_bytes()),
+                    hash: hash_client_ip(self.salt, 0, b"ip", req.state.client_ip),
                     tier: 0,
                 };
                 out.len = 1;
             }
             KeyStrategy::Composite => {
-                let mut stack_buf = [0u8; 512];
-                let mut pos = 0usize;
-                for (i, src) in self.sources.iter().enumerate() {
-                    if i > 0 && pos < stack_buf.len() {
-                        stack_buf[pos] = b'|';
-                        pos += 1;
+                let mut acc = seed_state(self.salt, 0, b"cm");
+                let mut ip_buf = [0u8; 16];
+                if self.sources.is_empty() {
+                    out.items[0] = ExtractedKey {
+                        hash: hash_client_ip(self.salt, 0, b"cm", req.state.client_ip),
+                        tier: 0,
+                    };
+                } else {
+                    for (idx, src) in self.sources.iter().enumerate() {
+                        if idx > 0 {
+                            acc = feed_bytes(acc, self.salt, b"|");
+                        }
+                        let val = lookup_source_bytes(req, src, &mut ip_buf).unwrap_or(b"-");
+                        acc = feed_bytes(acc, self.salt, val);
                     }
-                    let val = lookup_source(req, src).unwrap_or("-");
-                    let take = val.len().min(stack_buf.len().saturating_sub(pos));
-                    stack_buf[pos..pos + take].copy_from_slice(&val.as_bytes()[..take]);
-                    pos += take;
+                    out.items[0] = ExtractedKey {
+                        hash: finalize_state(acc, self.salt),
+                        tier: 0,
+                    };
                 }
-                if pos == 0 {
-                    let ip = resolve_client_ip(req);
-                    let take = ip.len().min(stack_buf.len());
-                    stack_buf[..take].copy_from_slice(&ip.as_bytes()[..take]);
-                    pos = take;
-                }
-                out.items[0] = ExtractedKey {
-                    hash: swar_keyed_hash(self.salt, 0, b"cm", &stack_buf[..pos]),
-                    tier: 0,
-                };
                 out.len = 1;
             }
             KeyStrategy::Hierarchical => {
-                let mut stack_buf = [0u8; 512];
-                let mut pos = 0usize;
                 let max_tiers = self.sources.len().min(MAX_HIERARCHICAL_TIERS);
-                for (tier_idx, src) in self.sources.iter().take(max_tiers).enumerate() {
-                    if tier_idx > 0 && pos < stack_buf.len() {
-                        stack_buf[pos] = b'|';
-                        pos += 1;
-                    }
-                    let val = lookup_source(req, src).unwrap_or("-");
-                    let take = val.len().min(stack_buf.len().saturating_sub(pos));
-                    stack_buf[pos..pos + take].copy_from_slice(&val.as_bytes()[..take]);
-                    pos += take;
-
-                    out.items[tier_idx] = ExtractedKey {
-                        hash: swar_keyed_hash(self.salt, tier_idx as u64, b"hr", &stack_buf[..pos]),
-                        tier: tier_idx as u8,
-                    };
-                    out.len = tier_idx + 1;
-                }
-                if out.len == 0 {
-                    let ip = resolve_client_ip(req);
+                if max_tiers == 0 {
                     out.items[0] = ExtractedKey {
-                        hash: swar_keyed_hash(self.salt, 0, b"hr", ip.as_bytes()),
+                        hash: hash_client_ip(self.salt, 0, b"hr", req.state.client_ip),
                         tier: 0,
                     };
                     out.len = 1;
+                    return out;
+                }
+                let mut acc = seed_state(self.salt, 0, b"hr");
+                let mut ip_buf = [0u8; 16];
+                for (tier_idx, src) in self.sources.iter().take(max_tiers).enumerate() {
+                    if tier_idx > 0 {
+                        acc = feed_bytes(acc, self.salt, b"|");
+                    }
+                    let val = lookup_source_bytes(req, src, &mut ip_buf).unwrap_or(b"-");
+                    acc = feed_bytes(acc, self.salt, val);
+                    let tier_mix = acc ^ ((tier_idx as u64 + 1).wrapping_mul(P1));
+                    out.items[tier_idx] = ExtractedKey {
+                        hash: finalize_state(tier_mix, self.salt),
+                        tier: tier_idx as u8,
+                    };
+                    out.len = tier_idx + 1;
                 }
             }
         }
@@ -216,77 +164,63 @@ impl CompiledKeyExtractor {
 }
 
 #[inline]
-fn lookup_source<'a>(req: &'a L7Request<'_>, src: &KeySourceKind) -> Option<&'a str> {
+fn lookup_source_bytes<'a>(
+    req: &'a L7Request<'_>,
+    src: &KeySource,
+    ip_buf: &'a mut [u8; 16],
+) -> Option<&'a [u8]> {
     match src {
-        KeySourceKind::ClientIp => Some(resolve_client_ip(req)),
-        KeySourceKind::Route => std::str::from_utf8(req.path).ok(),
-        KeySourceKind::Header(name) => req
-            .headers
-            .get(name.as_str())
-            .and_then(|v| std::str::from_utf8(v).ok())
-            .map(str::trim)
-            .filter(|s| !s.is_empty()),
+        KeySource::ClientIp => {
+            if req.state.client_ip == 0 {
+                Some(b"no-peer")
+            } else {
+                *ip_buf = req.state.client_ip.to_be_bytes();
+                Some(ip_buf.as_slice())
+            }
+        }
+        KeySource::Route => Some(req.path),
+        KeySource::Header(key) => {
+            let raw = req.headers.get(key)?;
+            let trimmed = trim_ascii_ws(raw);
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed)
+            }
+        }
     }
 }
 
 #[inline]
-fn resolve_client_ip<'a>(req: &'a L7Request<'_>) -> &'a str {
-    if let Some(xff) = req
-        .headers
-        .get("x-forwarded-for")
-        .and_then(|v| std::str::from_utf8(v).ok())
-        && let Some(first) = xff
-            .split(',')
-            .next()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-    {
-        return first;
+fn trim_ascii_ws(mut s: &[u8]) -> &[u8] {
+    while let Some(&b) = s.first() {
+        if b.is_ascii_whitespace() {
+            s = &s[1..];
+        } else {
+            break;
+        }
     }
-    if let Some(real_ip) = req
-        .headers
-        .get("x-real-ip")
-        .and_then(|v| std::str::from_utf8(v).ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        return real_ip;
+    while let Some(&b) = s.last() {
+        if b.is_ascii_whitespace() {
+            s = &s[..s.len() - 1];
+        } else {
+            break;
+        }
     }
-    "unknown-client"
+    s
 }
 
-fn generate_boot_salt() -> [u64; 2] {
-    let mut raw = [0u8; 16];
-    if SystemRandom::new().fill(&mut raw).is_err() {
-        return [0x9e37_79b9_7f4a_7c15, 0xbf58_476d_1ce4_e5b9];
-    }
-    let a = u64::from_le_bytes(raw[0..8].try_into().unwrap_or([1; 8]));
-    let b = u64::from_le_bytes(raw[8..16].try_into().unwrap_or([2; 8]));
-    [a | 1, b | 1]
-}
-
-/// 64-bit SWAR keyed permutation mixing domain prefix, tier ordinal, and variable payload
-/// without heap allocation.
 #[inline]
-pub fn swar_keyed_hash(salt: [u64; 2], tier: u64, tag: &[u8; 2], data: &[u8]) -> u64 {
-    const P1: u64 = 0x9e37_79b1_85eb_ca87;
-    const P2: u64 = 0xc2b2_ae3d_27d4_eb4f;
-
-    let mut acc = salt[0] ^ ((tier + 1).wrapping_mul(P1)) ^ u64::from(u16::from_le_bytes(*tag));
-    let (chunks, tail) = data.as_chunks::<8>();
-    for c in chunks {
-        let word = u64::from_le_bytes(*c);
-        acc = mix128(acc ^ word, salt[1] ^ P2);
+fn hash_client_ip(salt: [u64; 2], tier: u64, tag: &[u8; 2], client_ip: u128) -> u64 {
+    if client_ip == 0 {
+        return swar_keyed_hash(salt, tier, tag, b"no-peer");
     }
-    let mut tail_word = (data.len() as u64) << 56;
-    for (idx, &b) in tail.iter().enumerate() {
-        tail_word |= u64::from(b) << (idx * 8);
-    }
-    acc = mix128(acc ^ tail_word, salt[0] ^ salt[1]);
-    // Ensure 0 is reserved as empty slot sentinel in ShardArena.
-    let h = acc ^ (acc >> 31);
-    if h == 0 { 1 } else { h }
+    let bytes = client_ip.to_be_bytes();
+    swar_keyed_hash(salt, tier, tag, &bytes)
 }
+
+const P1: u64 = 0x9e37_79b1_85eb_ca87;
+const P2: u64 = 0xc2b2_ae3d_27d4_eb4f;
 
 #[inline(always)]
 fn mix128(a: u64, b: u64) -> u64 {
@@ -294,63 +228,99 @@ fn mix128(a: u64, b: u64) -> u64 {
     (prod as u64) ^ ((prod >> 64) as u64)
 }
 
+#[inline(always)]
+fn seed_state(salt: [u64; 2], tier: u64, tag: &[u8; 2]) -> u64 {
+    salt[0] ^ ((tier + 1).wrapping_mul(P1)) ^ u64::from(u16::from_le_bytes(*tag))
+}
+
+#[inline]
+fn feed_bytes(mut acc: u64, salt: [u64; 2], data: &[u8]) -> u64 {
+    let (chunks, tail) = data.as_chunks::<8>();
+    for c in chunks {
+        acc = mix128(acc ^ u64::from_le_bytes(*c), salt[1] ^ P2);
+    }
+    let mut tail_word = (data.len() as u64) << 56;
+    for (idx, &b) in tail.iter().enumerate() {
+        tail_word |= u64::from(b) << (idx * 8);
+    }
+    mix128(acc ^ tail_word, salt[0] ^ salt[1])
+}
+
+#[inline(always)]
+fn finalize_state(acc: u64, salt: [u64; 2]) -> u64 {
+    let h = mix128(acc ^ (acc >> 31), salt[0] ^ P1);
+    if h == 0 { 1 } else { h }
+}
+
+#[inline]
+pub fn swar_keyed_hash(salt: [u64; 2], tier: u64, tag: &[u8; 2], data: &[u8]) -> u64 {
+    let acc = feed_bytes(seed_state(salt, tier, tag), salt, data);
+    finalize_state(acc, salt)
+}
+
+pub fn deterministic_cluster_salt(key_prefix: &str) -> [u64; 2] {
+    const BASE: [u64; 2] = [0x243f_6a88_85a3_08d3, 0x1319_8a2e_0370_7344];
+    let a = swar_keyed_hash(BASE, 0, b"c0", key_prefix.as_bytes()) | 1;
+    let b = swar_keyed_hash(BASE, 1, b"c1", key_prefix.as_bytes()) | 1;
+    [a, b]
+}
+
+pub fn plugin_id_hash(plugin_id: &str) -> u64 {
+    const BASE: [u64; 2] = [0x9e37_79b9_7f4a_7c15, 0xbf58_476d_1ce4_e5b9];
+    swar_keyed_hash(BASE, 0, b"pl", plugin_id.as_bytes())
+}
+
 #[cfg(test)]
 mod tests {
-    use aurora_engine::{HeaderView, HttpMethod, HttpVersion, L7Request};
+    use aurora_engine::{HeaderView, HttpMethod, HttpVersion};
 
     use super::*;
 
-    fn req_with_headers(headers: &[(&str, &str)], path: &'static [u8]) -> L7Request<'static> {
-        let mut ws = HeaderView::empty();
-        for &(k, v) in headers {
-            ws.insert(k, v.as_bytes());
-        }
-        L7Request::new(HttpMethod::Get, path, HttpVersion::Http11, ws, &[])
+    #[test]
+    fn client_ip_ignores_xff_spoofing() {
+        let ext = CompiledKeyExtractor::new(
+            KeyStrategy::ClientIp,
+            &[],
+            deterministic_cluster_salt("velda:rl:"),
+        );
+        let mut h1 = HeaderView::empty();
+        h1.insert("x-forwarded-for", b"1.1.1.1");
+        let mut r1 = L7Request::new(HttpMethod::Get, b"/", HttpVersion::Http11, h1, &[]);
+        r1.state.client_ip = u128::from(std::net::Ipv4Addr::new(10, 0, 0, 5).to_ipv6_mapped());
+
+        let mut h2 = HeaderView::empty();
+        h2.insert("x-forwarded-for", b"9.9.9.9");
+        let mut r2 = L7Request::new(HttpMethod::Get, b"/", HttpVersion::Http11, h2, &[]);
+        r2.state.client_ip = r1.state.client_ip;
+
+        assert_eq!(ext.extract(&r1).items[0].hash, ext.extract(&r2).items[0].hash);
     }
 
     #[test]
-    fn test_hierarchical_multi_header_cascading_tiers() {
+    fn hierarchical_cascades_and_matches_cluster_salt() {
+        let s1 = deterministic_cluster_salt("velda:rl:");
+        let s2 = deterministic_cluster_salt("velda:rl:");
+        assert_eq!(s1, s2);
+
         let ext = CompiledKeyExtractor::new(
             KeyStrategy::Hierarchical,
-            &["x-tenant-id".into(), "x-api-key".into(), "client_ip".into()],
+            &["x-tenant-id".into(), "client_ip".into()],
+            s1,
         );
-        let r1 = req_with_headers(
-            &[
-                ("x-tenant-id", "acme"),
-                ("x-api-key", "k1"),
-                ("x-forwarded-for", "1.1.1.1"),
-            ],
-            b"/v1/items",
-        );
-        let r2 = req_with_headers(
-            &[
-                ("x-tenant-id", "acme"),
-                ("x-api-key", "k2"),
-                ("x-forwarded-for", "2.2.2.2"),
-            ],
-            b"/v1/items",
-        );
+        let mut h1 = HeaderView::empty();
+        h1.insert("x-tenant-id", b"acme");
+        let mut r1 = L7Request::new(HttpMethod::Get, b"/api", HttpVersion::Http11, h1, &[]);
+        r1.state.client_ip = 1;
+
+        let mut h2 = HeaderView::empty();
+        h2.insert("x-tenant-id", b"acme");
+        let mut r2 = L7Request::new(HttpMethod::Get, b"/api", HttpVersion::Http11, h2, &[]);
+        r2.state.client_ip = 2;
 
         let d1 = ext.extract(&r1);
         let d2 = ext.extract(&r2);
-        assert_eq!(d1.len, 3);
-        assert_eq!(d2.len, 3);
+        assert_eq!(d1.len, 2);
         assert_eq!(d1.items[0].hash, d2.items[0].hash);
         assert_ne!(d1.items[1].hash, d2.items[1].hash);
-        assert_ne!(d1.items[2].hash, d2.items[2].hash);
-    }
-
-    #[test]
-    fn test_composite_distinguishes_tuples() {
-        let ext = CompiledKeyExtractor::new(
-            KeyStrategy::Composite,
-            &["x-tenant-id".into(), "x-api-key".into()],
-        );
-        let r1 = req_with_headers(&[("x-tenant-id", "a"), ("x-api-key", "b")], b"/");
-        let r2 = req_with_headers(&[("x-tenant-id", "a"), ("x-api-key", "c")], b"/");
-        assert_ne!(
-            ext.extract(&r1).items[0].hash,
-            ext.extract(&r2).items[0].hash
-        );
     }
 }

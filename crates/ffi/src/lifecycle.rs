@@ -6,9 +6,10 @@ use aurora_observability::{
     init_global_metrics, init_global_telemetry_store,
 };
 use aurora_plugin::{
-    CompiledGatewaySpace, LoadedPlugin, WorkerTopology, compile_bundle_from_shm,
-    create_plugin_task_state, create_task_handle, reconcile_plugin_tasks_for_worker,
-    set_core_shadow_handle, set_supervisor_handle, shutdown_plugin_tasks,
+    CompiledGatewaySpace, LoadedPlugin, SharedRateLimitPool, WorkerTopology,
+    compile_bundle_from_shm, create_plugin_task_state, create_task_handle,
+    init_global_rate_limit_pool, reconcile_plugin_tasks_for_worker, set_core_shadow_handle,
+    set_supervisor_handle, shutdown_plugin_tasks,
 };
 use parking_lot::{Mutex, RwLock};
 use std::cell::RefCell;
@@ -30,6 +31,7 @@ static SYNC_BUF: Mutex<Vec<u8>> = Mutex::new(Vec::new());
 
 static SHARED_METRICS_PTR: AtomicPtr<u8> = AtomicPtr::new(std::ptr::null_mut());
 static SHARED_TELEMETRY_PTR: AtomicPtr<u8> = AtomicPtr::new(std::ptr::null_mut());
+static SHARED_RATE_LIMIT_PTR: AtomicPtr<u8> = AtomicPtr::new(std::ptr::null_mut());
 static WORKER_COUNT: AtomicU32 = AtomicU32::new(1);
 static WORKER_ID: AtomicU32 = AtomicU32::new(0);
 static MASTER_ARENAS_MUTEX: Mutex<()> = Mutex::new(());
@@ -213,6 +215,9 @@ pub extern "C" fn aurora_master_init(worker_count: u32) -> u32 {
     else {
         return 1;
     };
+    let Ok(rate_limit_pool) = SharedRateLimitPool::allocate(workers) else {
+        return 1;
+    };
 
     let _guard = MASTER_ARENAS_MUTEX.lock();
     WORKER_COUNT.store(workers as u32, Ordering::Release);
@@ -227,6 +232,12 @@ pub extern "C" fn aurora_master_init(worker_count: u32) -> u32 {
     if !prev_telemetry.is_null() {
         // SAFETY: `prev_telemetry` came from `SharedTelemetryArena::into_raw` under `MASTER_ARENAS_MUTEX`.
         drop(unsafe { SharedTelemetryArena::from_raw_owned(prev_telemetry) });
+    }
+
+    let prev_rl = SHARED_RATE_LIMIT_PTR.swap(rate_limit_pool.into_raw(), Ordering::AcqRel);
+    if !prev_rl.is_null() {
+        // SAFETY: `prev_rl` came from `SharedRateLimitPool::into_raw` under `MASTER_ARENAS_MUTEX`.
+        drop(unsafe { SharedRateLimitPool::from_raw_owned(prev_rl) });
     }
 
     0
@@ -245,6 +256,11 @@ pub extern "C" fn aurora_master_exit() {
     if !prev_telemetry.is_null() {
         // SAFETY: `prev_telemetry` came from `SharedTelemetryArena::into_raw` under `MASTER_ARENAS_MUTEX`.
         drop(unsafe { SharedTelemetryArena::from_raw_owned(prev_telemetry) });
+    }
+    let prev_rl = SHARED_RATE_LIMIT_PTR.swap(std::ptr::null_mut(), Ordering::AcqRel);
+    if !prev_rl.is_null() {
+        // SAFETY: `prev_rl` came from `SharedRateLimitPool::into_raw` under `MASTER_ARENAS_MUTEX`.
+        drop(unsafe { SharedRateLimitPool::from_raw_owned(prev_rl) });
     }
 }
 
@@ -280,6 +296,14 @@ pub(crate) fn init_worker_with_shm_path(worker_id: u32, path_str: &str) -> u32 {
         TelemetryStore::single_worker()
     };
     let _ = init_global_telemetry_store(Arc::new(telemetry_store));
+
+    let rl_ptr = SHARED_RATE_LIMIT_PTR.load(Ordering::Acquire);
+    if !rl_ptr.is_null() {
+        // SAFETY: Master allocated `rl_ptr` via `SharedRateLimitPool::into_raw` prior to `fork()`.
+        if let Some(pool) = unsafe { SharedRateLimitPool::attach_inherited(rl_ptr) } {
+            init_global_rate_limit_pool(pool);
+        }
+    }
 
     let worker_count = WORKER_COUNT.load(Ordering::Acquire).max(1) as usize;
     let topology = WorkerTopology::new(worker_id as usize, worker_count);

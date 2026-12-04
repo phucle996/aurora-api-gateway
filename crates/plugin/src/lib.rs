@@ -42,6 +42,7 @@ pub use hook::{
     set_core_shadow_handle, set_current_worker_lane, set_supervisor_handle,
     traffic_runtime_handles, try_dispatch_shadow, try_dispatch_supervisor,
 };
+pub use ingress::rate_limit::{SharedRateLimitPool, init_global_rate_limit_pool};
 pub use ingress::{
     IngressPlugin, PreRoutePlugin, PreUpstreamPlugin, TARGET_UNASSIGNED, TARGETS_CANCELLED,
     run_ingress_ids, run_pre_route_plugins, run_pre_upstream_plugins,
