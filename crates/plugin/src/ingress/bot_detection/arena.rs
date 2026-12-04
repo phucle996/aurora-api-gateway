@@ -1,294 +1,139 @@
-//! Two-Tier Progressive Escalation Memory: L1 Single-Cache-Line 448-Bit Bitfilter + L2 64-Shard Exact `(client_ip, ja4)` CLOCK Arena.
-//!
-//! ```text
-//! ┌─────────────────────────────────────────────────────────────────────────────────────────┐
-//! │            L1 448-BIT BITFILTER + EPOCH (STRICT 64B = 1 CACHE LINE) + L2 ARENA          │
-//! ├─────────────────────────────────────────────────────────────────────────────────────────┤
-//! │  mix64(client_ip, ja4)                                                                  │
-//! │    │                                                                                    │
-//! │    ▼ L1BitFilter: [AtomicU64; 7] (448b) + epoch_tick_100ms: AtomicU64 (8B) = 64 bytes   │
-//! │    │   Lemire fast-range maps u32 halves into [0, 448) -> word = b >> 6, bit = b & 63   │
-//! │    ├── L1 miss (0) AND not suspicious (score < delay_score):                            │
-//! │    │     └──► Bypass L2 completely (1 cache-line load, zero writes, zero L2 contention) │
-//! │    └── L1 hit (1) OR suspicious (score >= delay_score):                                 │
-//! │          └──► L2 64-Shard CLOCK Arena (stores exact `client_ip: u128` + `ja4: u64`):    │
-//! │                 ├── Exact match + active window:                                        │
-//! │                 │     decayed_strike = strike - elapsed_100ms / decay_100ms             │
-//! │                 │     suspicious -> strike = min(decayed + 1, 15), set L1 bits          │
-//! │                 │     clean      -> keep decayed strike (stops mixed-request evasion)   │
-//! │                 └── Miss -> if suspicious: insert/CLOCK evict + set L1 bits             │
-//! └─────────────────────────────────────────────────────────────────────────────────────────┘
-//! ```
-
-use std::sync::Mutex;
+use std::collections::hash_map::RandomState;
+use std::hash::BuildHasher;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::ingress::bot_detection::config::BotEscalationConfig;
 
-const L1_WORDS: usize = 7;
-const L1_BITS: u64 = (L1_WORDS * 64) as u64;
-const NUM_SHARDS: usize = 64;
-const SET_WAYS: usize = 8;
+const WAYS: usize = 4;
+const MAX_STRIKE: u16 = 15;
+const CAS_RETRIES: usize = 4;
 
-/// Strict single 64-byte cache-line L1 Bloom-style bitfilter (`448` filter bits + `8`-byte epoch).
-///
-/// Clean requests only execute `AtomicU64::load(Relaxed)` within this single cache line, keeping it
-/// in the MESI `Shared` state across all worker cores with zero cross-core cache bouncing.
+// Each slot is a self-contained AtomicU64 (tag32 | epoch16 | strikes16); Relaxed ordering is sufficient.
 #[repr(C, align(64))]
-struct L1BitFilter {
-    words: [AtomicU64; L1_WORDS],
-    epoch_tick_100ms: AtomicU64,
+struct StrikeSet {
+    ways: [AtomicU64; WAYS],
+    _pad: [u64; 4],
 }
 
-const _: () = assert!(std::mem::size_of::<L1BitFilter>() == 64);
-const _: () = assert!(std::mem::align_of::<L1BitFilter>() == 64);
+const _: () = assert!(std::mem::size_of::<StrikeSet>() == 64);
+const _: () = assert!(std::mem::align_of::<StrikeSet>() == 64);
 
-impl L1BitFilter {
-    fn new(now_tick_100ms: u64) -> Self {
+impl StrikeSet {
+    fn new() -> Self {
         Self {
-            words: std::array::from_fn(|_| AtomicU64::new(0)),
-            epoch_tick_100ms: AtomicU64::new(now_tick_100ms),
-        }
-    }
-
-    #[inline(always)]
-    fn probe_coords(key_hash: u64) -> (usize, u64, usize, u64) {
-        let b1 = (((key_hash & 0xffff_ffff).wrapping_mul(L1_BITS)) >> 32) as usize;
-        let b2 = ((((key_hash >> 32) & 0xffff_ffff).wrapping_mul(L1_BITS)) >> 32) as usize;
-        (b1 >> 6, 1u64 << (b1 & 63), b2 >> 6, 1u64 << (b2 & 63))
-    }
-
-    #[inline(always)]
-    fn maybe_present(&self, key_hash: u64, now_tick_100ms: u64, window_ticks: u64) -> bool {
-        let epoch = self.epoch_tick_100ms.load(Ordering::Relaxed);
-        if now_tick_100ms.saturating_sub(epoch) >= window_ticks {
-            // Best-effort generation clear on window rollover so stale bits do not saturate 448 bits.
-            if self
-                .epoch_tick_100ms
-                .compare_exchange(epoch, now_tick_100ms, Ordering::Relaxed, Ordering::Relaxed)
-                .is_ok()
-            {
-                for w in &self.words {
-                    w.store(0, Ordering::Relaxed);
-                }
-            }
-            return false;
-        }
-
-        let (w1, m1, w2, m2) = Self::probe_coords(key_hash);
-        let v1 = self.words[w1].load(Ordering::Relaxed);
-        if (v1 & m1) == 0 {
-            return false;
-        }
-        let v2 = if w2 == w1 {
-            v1
-        } else {
-            self.words[w2].load(Ordering::Relaxed)
-        };
-        (v2 & m2) != 0
-    }
-
-    #[inline(always)]
-    fn mark(&self, key_hash: u64) {
-        let (w1, m1, w2, m2) = Self::probe_coords(key_hash);
-        if w1 == w2 {
-            let mask = m1 | m2;
-            if (self.words[w1].load(Ordering::Relaxed) & mask) != mask {
-                self.words[w1].fetch_or(mask, Ordering::Relaxed);
-            }
-        } else {
-            if (self.words[w1].load(Ordering::Relaxed) & m1) == 0 {
-                self.words[w1].fetch_or(m1, Ordering::Relaxed);
-            }
-            if (self.words[w2].load(Ordering::Relaxed) & m2) == 0 {
-                self.words[w2].fetch_or(m2, Ordering::Relaxed);
-            }
+            ways: std::array::from_fn(|_| AtomicU64::new(0)),
+            _pad: [0; 4],
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, Default)]
-struct L2Slot {
-    client_ip: u128,
-    ja4: u64,
-    last_tick_100ms: u32,
-    strike: u8,
-    occupied: bool,
+#[inline(always)]
+const fn pack_slot(tag: u32, epoch: u16, strikes: u16) -> u64 {
+    ((tag as u64) << 32) | ((epoch as u64) << 16) | (strikes as u64)
 }
 
-#[derive(Debug, Clone)]
-struct L2Set {
-    slots: [L2Slot; SET_WAYS],
-    ref_mask: u8,
-    clock_hand: u8,
+#[inline(always)]
+const fn unpack_slot(word: u64) -> (u32, u16, u16) {
+    ((word >> 32) as u32, (word >> 16) as u16, word as u16)
 }
 
-impl Default for L2Set {
-    fn default() -> Self {
-        Self {
-            slots: [L2Slot::default(); SET_WAYS],
-            ref_mask: 0,
-            clock_hand: 0,
-        }
-    }
+macro_rules! sipround {
+    ($v0:expr, $v1:expr, $v2:expr, $v3:expr) => {
+        $v0 = $v0.wrapping_add($v1);
+        $v1 = $v1.rotate_left(13);
+        $v1 ^= $v0;
+        $v0 = $v0.rotate_left(32);
+        $v2 = $v2.wrapping_add($v3);
+        $v3 = $v3.rotate_left(16);
+        $v3 ^= $v2;
+        $v0 = $v0.wrapping_add($v3);
+        $v3 = $v3.rotate_left(21);
+        $v3 ^= $v0;
+        $v2 = $v2.wrapping_add($v1);
+        $v1 = $v1.rotate_left(17);
+        $v1 ^= $v2;
+        $v2 = $v2.rotate_left(32);
+    };
 }
 
-struct L2Shard {
-    sets: Box<[L2Set]>,
-    set_mask: usize,
+#[inline(always)]
+fn siphash24_ip_ja4(k0: u64, k1: u64, client_ip: u128, ja4: u64) -> u64 {
+    let mut v0 = k0 ^ 0x736f_6d65_7073_6575;
+    let mut v1 = k1 ^ 0x646f_7261_6e64_6f6d;
+    let mut v2 = k0 ^ 0x6c79_6765_6e65_7261;
+    let mut v3 = k1 ^ 0x7465_6462_7974_6573;
+
+    let m0 = client_ip as u64;
+    v3 ^= m0;
+    sipround!(v0, v1, v2, v3);
+    sipround!(v0, v1, v2, v3);
+    v0 ^= m0;
+
+    let m1 = (client_ip >> 64) as u64;
+    v3 ^= m1;
+    sipround!(v0, v1, v2, v3);
+    sipround!(v0, v1, v2, v3);
+    v0 ^= m1;
+
+    v3 ^= ja4;
+    sipround!(v0, v1, v2, v3);
+    sipround!(v0, v1, v2, v3);
+    v0 ^= ja4;
+
+    let b = 24u64 << 56;
+    v3 ^= b;
+    sipround!(v0, v1, v2, v3);
+    sipround!(v0, v1, v2, v3);
+    v0 ^= b;
+
+    v2 ^= 0xff;
+    sipround!(v0, v1, v2, v3);
+    sipround!(v0, v1, v2, v3);
+    sipround!(v0, v1, v2, v3);
+    sipround!(v0, v1, v2, v3);
+
+    v0 ^ v1 ^ v2 ^ v3
 }
 
-#[derive(Clone, Copy)]
-struct L2Timing {
-    now_tick: u32,
-    window_ticks: u32,
-    decay_ticks: u32,
-}
-
-impl L2Shard {
-    fn new(min_slots: usize) -> Self {
-        let num_sets = min_slots.div_ceil(SET_WAYS).max(1).next_power_of_two();
-        Self {
-            sets: vec![L2Set::default(); num_sets].into_boxed_slice(),
-            set_mask: num_sets - 1,
-        }
-    }
-
-    /// Evaluates and updates L2 state cleanly for exact `(client_ip, ja4)`.
-    /// Returns `(current_strike, is_repeat_offender)`.
-    fn record_or_check(
-        &mut self,
-        key_hash: u64,
-        client_ip: u128,
-        ja4: u64,
-        suspicious: bool,
-        timing: L2Timing,
-    ) -> (u8, bool) {
-        let now_tick_100ms = timing.now_tick;
-        let window_ticks = timing.window_ticks;
-        let decay_ticks = timing.decay_ticks;
-        let set_idx = ((key_hash >> 6) as usize) & self.set_mask;
-        let set = &mut self.sets[set_idx];
-
-        let mut empty_way: Option<usize> = None;
-        let mut expired_way: Option<usize> = None;
-
-        for way in 0..SET_WAYS {
-            let slot = &mut set.slots[way];
-            if !slot.occupied {
-                if empty_way.is_none() {
-                    empty_way = Some(way);
-                }
-                continue;
-            }
-
-            let elapsed = now_tick_100ms.wrapping_sub(slot.last_tick_100ms);
-            if elapsed >= window_ticks {
-                if slot.client_ip == client_ip && slot.ja4 == ja4 {
-                    if !suspicious {
-                        slot.occupied = false;
-                        return (0, false);
-                    }
-                    slot.last_tick_100ms = now_tick_100ms;
-                    slot.strike = 0;
-                    set.ref_mask |= 1u8 << way;
-                    return (0, true);
-                }
-                if expired_way.is_none() {
-                    expired_way = Some(way);
-                }
-                continue;
-            }
-
-            if slot.client_ip == client_ip && slot.ja4 == ja4 {
-                let decay_steps = (elapsed / decay_ticks.max(1)).min(15) as u8;
-                let decayed = slot.strike.saturating_sub(decay_steps);
-                set.ref_mask |= 1u8 << way;
-
-                if suspicious {
-                    let next = (decayed.saturating_add(1)).min(15);
-                    slot.strike = next;
-                    slot.last_tick_100ms = now_tick_100ms;
-                    return (next, true);
-                } else {
-                    // Preserve active penalty while honoring decay so mixed clean/dirty traffic still slows down.
-                    return (decayed, decayed > 0);
-                }
-            }
-        }
-
-        if !suspicious {
-            return (0, false);
-        }
-
-        // First active strike for this `(client_ip, ja4)` inside window: allocate empty, expired, or CLOCK-evicted slot.
-        let target_way = if let Some(w) = empty_way {
-            w
-        } else if let Some(w) = expired_way {
-            w
-        } else {
-            let mut hand = set.clock_hand as usize;
-            let chosen = loop {
-                let bit = 1u8 << hand;
-                if (set.ref_mask & bit) == 0 {
-                    break hand;
-                }
-                set.ref_mask &= !bit;
-                hand = (hand + 1) & (SET_WAYS - 1);
-            };
-            set.clock_hand = ((chosen + 1) & (SET_WAYS - 1)) as u8;
-            chosen
-        };
-
-        set.slots[target_way] = L2Slot {
-            client_ip,
-            ja4,
-            last_tick_100ms: now_tick_100ms,
-            strike: 0,
-            occupied: true,
-        };
-        set.ref_mask |= 1u8 << target_way;
-        (0, true)
-    }
-}
-
-/// Bounded L1 (448-bit Cache-Line Bitfilter + 8B Epoch = 64B) + L2 (64-Shard Exact `(client_ip, ja4)` Arena).
 pub(crate) struct EscalationArena {
-    l1: L1BitFilter,
-    shards: Box<[Mutex<L2Shard>]>,
-    window_ticks_100ms: u32,
-    decay_ticks_100ms: u32,
+    sets: Box<[StrikeSet]>,
+    set_mask: usize,
+    k0: u64,
+    k1: u64,
+    window_ticks: u16,
+    decay_ticks: u16,
 }
 
 impl std::fmt::Debug for EscalationArena {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("EscalationArena")
-            .field("shards", &self.shards.len())
-            .field("window_ticks_100ms", &self.window_ticks_100ms)
-            .field("decay_ticks_100ms", &self.decay_ticks_100ms)
+            .field("sets", &self.sets.len())
+            .field("window_ticks", &self.window_ticks)
+            .field("decay_ticks", &self.decay_ticks)
             .finish()
     }
 }
 
 impl EscalationArena {
     pub(crate) fn new(cfg: &BotEscalationConfig) -> Self {
-        let now_tick = monotonic_tick_100ms();
-        let per_shard = (cfg.max_entries / NUM_SHARDS).max(SET_WAYS);
-        let shards = (0..NUM_SHARDS)
-            .map(|_| Mutex::new(L2Shard::new(per_shard)))
+        let num_sets = cfg.max_entries.div_ceil(WAYS).max(1).next_power_of_two();
+        let sets = (0..num_sets)
+            .map(|_| StrikeSet::new())
             .collect::<Vec<_>>()
             .into_boxed_slice();
+        let rs = RandomState::new();
+        let k0 = rs.hash_one(0x243f_6a88_85a3_08d3u64);
+        let k1 = rs.hash_one(0x1319_8a2e_0370_7344u64);
         Self {
-            l1: L1BitFilter::new(now_tick),
-            shards,
-            window_ticks_100ms: (cfg.window_secs * 10).min(u32::MAX as u64) as u32,
-            decay_ticks_100ms: (cfg.decay_secs * 10).min(u32::MAX as u64) as u32,
+            sets,
+            set_mask: num_sets - 1,
+            k0,
+            k1,
+            window_ticks: (cfg.window_secs * 10).min(u16::MAX as u64) as u16,
+            decay_ticks: (cfg.decay_secs * 10).clamp(1, u16::MAX as u64) as u16,
         }
     }
 
-    /// Evaluates L1 448-bit filter first; touches L2 exact arena only when `suspicious` or L1 bit hits.
-    ///
-    /// Returns `(strike_level_0_to_15, has_active_history)`.
     #[inline]
     pub(crate) fn observe(
         &self,
@@ -297,52 +142,138 @@ impl EscalationArena {
         suspicious: bool,
         now_tick_100ms: u64,
     ) -> (u8, bool) {
-        let h = mix_ip_ja4(client_ip, ja4);
-        let maybe_in_l2 = self
-            .l1
-            .maybe_present(h, now_tick_100ms, self.window_ticks_100ms as u64);
+        let h = siphash24_ip_ja4(self.k0, self.k1, client_ip, ja4);
+        let set = &self.sets[(h as usize) & self.set_mask];
+        let raw_tag = (h >> 32) as u32;
+        let tag = if raw_tag == 0 { 1 } else { raw_tag };
+        let now = now_tick_100ms as u16;
 
-        if !suspicious && !maybe_in_l2 {
+        let mut snapshot = [0u64; WAYS];
+        let mut matched_way: Option<usize> = None;
+        let mut empty_way: Option<usize> = None;
+        let mut victim_way: usize = 0;
+        let mut max_age: u16 = 0;
+
+        for (w, slot) in set.ways.iter().enumerate() {
+            let val = slot.load(Ordering::Relaxed);
+            snapshot[w] = val;
+            if val == 0 {
+                if empty_way.is_none() {
+                    empty_way = Some(w);
+                }
+                continue;
+            }
+            let (slot_tag, slot_epoch, _) = unpack_slot(val);
+            if slot_tag == tag {
+                matched_way = Some(w);
+                break;
+            }
+            let age = now.wrapping_sub(slot_epoch);
+            if age >= max_age {
+                max_age = age;
+                victim_way = w;
+            }
+        }
+
+        if let Some(w) = matched_way {
+            let old = snapshot[w];
+            let (_, slot_epoch, slot_strikes) = unpack_slot(old);
+            let elapsed = now.wrapping_sub(slot_epoch);
+            if elapsed >= self.window_ticks {
+                if !suspicious {
+                    let _ =
+                        set.ways[w].compare_exchange(old, 0, Ordering::Relaxed, Ordering::Relaxed);
+                    return (0, false);
+                }
+                let desired = pack_slot(tag, now, 0);
+                let _ = set.ways[w].compare_exchange(
+                    old,
+                    desired,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                );
+                return (0, true);
+            }
+
+            let decay_steps = (elapsed / self.decay_ticks).min(MAX_STRIKE);
+            let decayed = slot_strikes.saturating_sub(decay_steps).min(MAX_STRIKE);
+
+            if !suspicious {
+                return (decayed as u8, decayed > 0);
+            }
+
+            let fallback_next = decayed.saturating_add(1).min(MAX_STRIKE) as u8;
+            let mut cur = old;
+            for _ in 0..CAS_RETRIES {
+                let (cur_tag, cur_epoch, cur_strikes) = unpack_slot(cur);
+                if cur_tag != tag {
+                    break;
+                }
+                let cur_elapsed = now.wrapping_sub(cur_epoch);
+                let next_strike = if cur_elapsed >= self.window_ticks {
+                    0u16
+                } else {
+                    let steps = (cur_elapsed / self.decay_ticks).min(MAX_STRIKE);
+                    cur_strikes
+                        .saturating_sub(steps)
+                        .saturating_add(1)
+                        .min(MAX_STRIKE)
+                };
+                let desired = pack_slot(tag, now, next_strike);
+                match set.ways[w].compare_exchange_weak(
+                    cur,
+                    desired,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => return (next_strike as u8, true),
+                    Err(actual) => cur = actual,
+                }
+            }
+            return (fallback_next, true);
+        }
+
+        if !suspicious {
             return (0, false);
         }
 
-        let shard_idx = (h as usize) & (NUM_SHARDS - 1);
-        let (strike, active) = {
-            let mut shard = self.shards[shard_idx].lock().unwrap();
-            shard.record_or_check(
-                h,
-                client_ip,
-                ja4,
-                suspicious,
-                L2Timing {
-                    now_tick: now_tick_100ms as u32,
-                    window_ticks: self.window_ticks_100ms,
-                    decay_ticks: self.decay_ticks_100ms,
-                },
-            )
-        };
-
-        if suspicious || active {
-            self.l1.mark(h);
-        }
-        (strike, active)
+        let target = empty_way.unwrap_or(victim_way);
+        let desired = pack_slot(tag, now, 0);
+        let _ = set.ways[target].compare_exchange(
+            snapshot[target],
+            desired,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        );
+        (0, true)
     }
 }
 
-/// Returns coarse `100ms` ticks from `aurora_engine::clock::coarse_millis()`.
 #[inline(always)]
 pub(crate) fn monotonic_tick_100ms() -> u64 {
     aurora_engine::clock::coarse_millis() / 100
 }
 
-#[inline(always)]
-fn mix_ip_ja4(client_ip: u128, ja4: u64) -> u64 {
-    let mut x =
-        (client_ip as u64) ^ ((client_ip >> 64) as u64).rotate_left(17) ^ ja4.rotate_left(31);
-    x ^= x >> 30;
-    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    x ^= x >> 27;
-    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
-    x ^= x >> 31;
-    x
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strike_arena() {
+        let cfg = BotEscalationConfig {
+            window_secs: 30,
+            decay_secs: 10,
+            max_entries: 256,
+            strike_block_threshold: Some(4),
+        };
+        let arena = EscalationArena::new(&cfg);
+        assert_eq!(arena.observe(0x0a00_0001, 0xabcd, false, 100), (0, false));
+        assert_eq!(arena.observe(0x0a00_0001, 0xabcd, true, 101), (0, true));
+        assert_eq!(arena.observe(0x0a00_0001, 0xabcd, true, 102), (1, true));
+        assert_eq!(arena.observe(0x0a00_0001, 0xabcd, true, 103), (2, true));
+        assert_eq!(arena.observe(0x0a00_0001, 0xabcd, false, 104), (2, true));
+        assert_eq!(arena.observe(0x0a00_0002, 0xabcd, false, 105), (0, false));
+        assert_eq!(arena.observe(0x0a00_0001, 0xabcd, false, 203), (1, true));
+        assert_eq!(arena.observe(0x0a00_0001, 0xabcd, false, 500), (0, false));
+    }
 }

@@ -1,33 +1,21 @@
-//! Boot-Time SoA Rule Compiler & Fusion Engine for `bot_detection`.
-//!
-//! ```text
-//! ┌─────────────────────────────────────────────────────────────────────────────────────────┐
-//! │                 BOT_DETECTION BOOT-TIME FUSION COMPILER                                 │
-//! ├─────────────────────────────────────────────────────────────────────────────────────────┤
-//! │  Preset + Custom Rules -> Contradiction Check -> Global Header Demand Registry (0..64)  │
-//! │    -> Fuse identical bitmask predicates (sum scores) -> Sort descending by score        │
-//! │    -> Contiguous SoA vectors for branchless single-pass request scoring                 │
-//! └─────────────────────────────────────────────────────────────────────────────────────────┘
-//! ```
-
 use aurora_engine::HeaderKey;
 use aurora_engine::lut::HttpMethod;
+
 use super::traits::*;
 use super::user_agent::{UA_FAMILY_NAMES, UaFamily};
-
 use crate::error::PluginError;
 use crate::ingress::bot_detection::config::{BotDetectionConfig, BotRuleConfig, preset_rules};
-use crate::ingress::ja4_filter::config::parse_ja4_entry;
+use crate::ingress::ja4_filter::parse_ja4_entry;
 
-pub(crate) const GRP_HTTP_VER_SHIFT: u32 = 0; // 4 bits
-pub(crate) const GRP_TLS_VER_SHIFT: u32 = 4; // 4 bits
-pub(crate) const GRP_TLS_ALPN_SHIFT: u32 = 8; // 5 bits
-pub(crate) const GRP_CIPHER_BKT_SHIFT: u32 = 13; // 4 bits
-pub(crate) const GRP_EXT_BKT_SHIFT: u32 = 17; // 4 bits
-pub(crate) const GRP_PSEUDO_SHIFT: u32 = 21; // 6 bits
-pub(crate) const GRP_INIT_WIN_SHIFT: u32 = 27; // 9 bits
-pub(crate) const GRP_CONN_WIN_SHIFT: u32 = 36; // 6 bits
-pub(crate) const GRP_METHOD_SHIFT: u32 = 42; // 10 bits
+pub(crate) const GRP_HTTP_VER_SHIFT: u32 = 0;
+pub(crate) const GRP_TLS_VER_SHIFT: u32 = 4;
+pub(crate) const GRP_TLS_ALPN_SHIFT: u32 = 8;
+pub(crate) const GRP_CIPHER_BKT_SHIFT: u32 = 13;
+pub(crate) const GRP_EXT_BKT_SHIFT: u32 = 17;
+pub(crate) const GRP_PSEUDO_SHIFT: u32 = 21;
+pub(crate) const GRP_INIT_WIN_SHIFT: u32 = 27;
+pub(crate) const GRP_CONN_WIN_SHIFT: u32 = 36;
+pub(crate) const GRP_METHOD_SHIFT: u32 = 42;
 
 const ALL_HTTP_VER_BITS: u64 = 0xF << GRP_HTTP_VER_SHIFT;
 const ALL_TLS_VER_BITS: u64 = 0xF << GRP_TLS_VER_SHIFT;
@@ -51,39 +39,46 @@ pub(crate) const ALL_GROUPS_MASK: u64 = ALL_HTTP_VER_BITS
 
 pub(crate) const ALL_UA_FAMILIES_MASK: u64 = (1u64 << UaFamily::COUNT) - 1;
 
-pub(crate) const BOOL_IS_TLS: u64 = 1 << 0;
-pub(crate) const BOOL_TLS_HAS_SNI: u64 = 1 << 1;
-pub(crate) const BOOL_TLS_HAS_GREASE: u64 = 1 << 2;
-pub(crate) const BOOL_TLS_HAS_CERT_COMPRESS: u64 = 1 << 3;
-pub(crate) const BOOL_TLS_HAS_ALPS: u64 = 1 << 4;
-pub(crate) const BOOL_WIRE_ODD_SETTINGS: u64 = 1 << 5;
-pub(crate) const BOOL_WIRE_NO_RFC7540: u64 = 1 << 6;
+pub(crate) const BOOL_IS_TLS: u8 = 1 << 0;
+pub(crate) const BOOL_TLS_HAS_SNI: u8 = 1 << 1;
+pub(crate) const BOOL_TLS_HAS_GREASE: u8 = 1 << 2;
+pub(crate) const BOOL_TLS_HAS_CERT_COMPRESS: u8 = 1 << 3;
+pub(crate) const BOOL_TLS_HAS_ALPS: u8 = 1 << 4;
+pub(crate) const BOOL_WIRE_ODD_SETTINGS: u8 = 1 << 5;
+pub(crate) const BOOL_WIRE_NO_RFC7540: u8 = 1 << 6;
+pub(crate) const BOOL_WIRE_OBSERVED: u8 = 1 << 7;
 
 #[inline(always)]
 pub(crate) fn pseudo_code_to_slot(code: u8) -> u32 {
     (code.wrapping_sub(1) as u32).min(5)
 }
 
-/// Optional per-rule JA4 set matchers stored in a side table when referenced.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Ja4SetMatcher {
     pub(crate) ja4_in: Box<[u64]>,
     pub(crate) ja4_not_in: Box<[u64]>,
 }
 
-/// Structure-of-Arrays compiled & fused rule set for branchless hot-path evaluation.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CompiledRule {
+    pub(crate) group_allow: u64,
+    pub(crate) ua_allow: u64,
+    pub(crate) hdr_mask: u64,
+    pub(crate) hdr_val: u64,
+    pub(crate) ua_min: u16,
+    pub(crate) ua_max: u16,
+    pub(crate) ja4_index: u16,
+    pub(crate) bool_mask: u8,
+    pub(crate) bool_val: u8,
+    pub(crate) score: u8,
+}
+
+const _: () = assert!(std::mem::size_of::<CompiledRule>() == 48);
+
 #[derive(Debug, Clone)]
 pub(crate) struct CompiledRuleSet {
-    pub(crate) bool_masks: Box<[u64]>,
-    pub(crate) bool_vals: Box<[u64]>,
-    pub(crate) group_allows: Box<[u64]>,
-    pub(crate) ua_allows: Box<[u64]>,
-    pub(crate) ua_mins: Box<[u16]>,
-    pub(crate) ua_maxs: Box<[u16]>,
-    pub(crate) hdr_masks: Box<[u64]>,
-    pub(crate) hdr_vals: Box<[u64]>,
-    pub(crate) ja4_indices: Box<[u16]>,
-    pub(crate) scores: Box<[u8]>,
+    pub(crate) rules: Box<[CompiledRule]>,
     pub(crate) ja4_matchers: Box<[Ja4SetMatcher]>,
     pub(crate) header_keys: Box<[HeaderKey]>,
     pub(crate) needs_ua: bool,
@@ -92,8 +87,8 @@ pub(crate) struct CompiledRuleSet {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct IntermediateRule {
-    bool_mask: u64,
-    bool_val: u64,
+    bool_mask: u8,
+    bool_val: u8,
     group_allow: u64,
     ua_allow: u64,
     ua_min: u16,
@@ -105,7 +100,6 @@ struct IntermediateRule {
     score: u8,
 }
 
-/// Validates and fuses preset + custom rules into contiguous SoA bitmasks at boot/reload time.
 pub(crate) fn compile_ruleset(
     plugin_id: &str,
     cfg: &BotDetectionConfig,
@@ -154,7 +148,6 @@ pub(crate) fn compile_ruleset(
 
         let compiled = compile_single_rule(plugin_id, rule, &mut header_names, &mut header_keys)?;
 
-        // Fuse identical predicate tuples into one entry with summed score.
         if let Some(existing) = intermediate.iter_mut().find(|r| {
             r.bool_mask == compiled.bool_mask
                 && r.bool_val == compiled.bool_val
@@ -175,17 +168,7 @@ pub(crate) fn compile_ruleset(
 
     intermediate.sort_unstable_by_key(|a| std::cmp::Reverse(a.score));
 
-    let n = intermediate.len();
-    let mut bool_masks = Vec::with_capacity(n);
-    let mut bool_vals = Vec::with_capacity(n);
-    let mut group_allows = Vec::with_capacity(n);
-    let mut ua_allows = Vec::with_capacity(n);
-    let mut ua_mins = Vec::with_capacity(n);
-    let mut ua_maxs = Vec::with_capacity(n);
-    let mut hdr_masks = Vec::with_capacity(n);
-    let mut hdr_vals = Vec::with_capacity(n);
-    let mut ja4_indices = Vec::with_capacity(n);
-    let mut scores = Vec::with_capacity(n);
+    let mut rules = Vec::with_capacity(intermediate.len());
     let mut ja4_matchers = Vec::new();
     let mut needs_ua = false;
 
@@ -193,17 +176,8 @@ pub(crate) fn compile_ruleset(
         if r.ua_allow != ALL_UA_FAMILIES_MASK || r.ua_min > 0 || r.ua_max < u16::MAX {
             needs_ua = true;
         }
-        bool_masks.push(r.bool_mask);
-        bool_vals.push(r.bool_val);
-        group_allows.push(r.group_allow);
-        ua_allows.push(r.ua_allow);
-        ua_mins.push(r.ua_min);
-        ua_maxs.push(r.ua_max);
-        hdr_masks.push(r.hdr_mask);
-        hdr_vals.push(r.hdr_val);
-        scores.push(r.score);
-        if r.ja4_in.is_empty() && r.ja4_not_in.is_empty() {
-            ja4_indices.push(u16::MAX);
+        let ja4_index = if r.ja4_in.is_empty() && r.ja4_not_in.is_empty() {
+            u16::MAX
         } else {
             let idx = ja4_matchers.len();
             if idx >= u16::MAX as usize {
@@ -215,22 +189,25 @@ pub(crate) fn compile_ruleset(
                 ja4_in: r.ja4_in.into_boxed_slice(),
                 ja4_not_in: r.ja4_not_in.into_boxed_slice(),
             });
-            ja4_indices.push(idx as u16);
-        }
+            idx as u16
+        };
+        rules.push(CompiledRule {
+            group_allow: r.group_allow,
+            ua_allow: r.ua_allow,
+            hdr_mask: r.hdr_mask,
+            hdr_val: r.hdr_val,
+            ua_min: r.ua_min,
+            ua_max: r.ua_max,
+            ja4_index,
+            bool_mask: r.bool_mask,
+            bool_val: r.bool_val,
+            score: r.score,
+        });
     }
 
     let has_ja4_matchers = !ja4_matchers.is_empty();
     Ok(CompiledRuleSet {
-        bool_masks: bool_masks.into_boxed_slice(),
-        bool_vals: bool_vals.into_boxed_slice(),
-        group_allows: group_allows.into_boxed_slice(),
-        ua_allows: ua_allows.into_boxed_slice(),
-        ua_mins: ua_mins.into_boxed_slice(),
-        ua_maxs: ua_maxs.into_boxed_slice(),
-        hdr_masks: hdr_masks.into_boxed_slice(),
-        hdr_vals: hdr_vals.into_boxed_slice(),
-        ja4_indices: ja4_indices.into_boxed_slice(),
-        scores: scores.into_boxed_slice(),
+        rules: rules.into_boxed_slice(),
         ja4_matchers: ja4_matchers.into_boxed_slice(),
         header_keys: header_keys.into_boxed_slice(),
         needs_ua,
@@ -247,9 +224,9 @@ fn compile_single_rule(
     let w = &rule.when;
     let rid = &rule.id;
 
-    let mut bool_mask = 0u64;
-    let mut bool_val = 0u64;
-    let mut push_bool = |bit: u64, opt: Option<bool>| {
+    let mut bool_mask = 0u8;
+    let mut bool_val = 0u8;
+    let mut push_bool = |bit: u8, opt: Option<bool>| {
         if let Some(v) = opt {
             bool_mask |= bit;
             if v {
@@ -264,6 +241,17 @@ fn compile_single_rule(
     push_bool(BOOL_TLS_HAS_ALPS, w.tls_has_alps);
     push_bool(BOOL_WIRE_ODD_SETTINGS, w.wire_odd_settings);
     push_bool(BOOL_WIRE_NO_RFC7540, w.wire_no_rfc7540_priorities);
+
+    let uses_wire_trait = w.wire_pseudo_order_in.is_some()
+        || w.wire_pseudo_order_not_in.is_some()
+        || w.wire_odd_settings.is_some()
+        || w.wire_no_rfc7540_priorities.is_some()
+        || w.wire_init_window_in.is_some()
+        || w.wire_conn_window_in.is_some();
+    if uses_wire_trait {
+        bool_mask |= BOOL_WIRE_OBSERVED;
+        bool_val |= BOOL_WIRE_OBSERVED;
+    }
 
     let mut group_allow = ALL_GROUPS_MASK;
 

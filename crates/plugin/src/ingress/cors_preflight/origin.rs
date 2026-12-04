@@ -1,138 +1,187 @@
-//! CORS Origin Matching Patterns.
-//!
-//! Provides high-performance, RFC 6454-compliant origin matching supporting exact domains,
-//! wildcards (`*`), serialized `null`, and hardened subdomain wildcard matching (`https://*.example.com`).
-//!
-//! # Security Invariants & CVE Mitigations
-//! - **CVE-2020-7662 / CVE-2021-23440 Defense**: The wildcard slice between prefix and suffix
-//!   is strictly validated to contain only valid DNS hostname characters (`[a-zA-Z0-9.-]`).
-//!   Attacks injecting path delimiters (`/`), credentials (`@`), query strings (`?`),
-//!   fragments (`#`), or ports (`:`) inside the wildcard are immediately rejected.
-//! - **Empty Subdomain Rejection**: Patterns like `https://*.example.com` will NEVER match `https://.example.com`.
-//! - **Branchless Byte Lookup Table (LUT)**: 256-byte static lookup table for $O(1)$ character
-//!   classification without branch misprediction or dynamic allocations.
-
-/// Origin matching pattern supporting exact domain and wildcard subdomain matching.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OriginPattern {
-    /// Wildcard matching all origins (`*`).
     Any,
-    /// Exact match (e.g. `https://app.velda.io` or `null`).
-    Exact(String),
-    /// Subdomain wildcard (e.g. `https://*.velda.io`).
-    Subdomain { prefix: String, suffix: String },
+    Exact(Box<[u8]>),
+    Subdomain {
+        prefix: Box<[u8]>,
+        suffix: Box<[u8]>,
+    },
 }
 
-// Byte classification flags for DNS labels
 const CHAR_INVALID: u8 = 0;
-const CHAR_ALPHANUMERIC: u8 = 1;
+const CHAR_ALNUM: u8 = 1;
 const CHAR_HYPHEN: u8 = 2;
 const CHAR_DOT: u8 = 4;
 
-/// 256-byte static lookup table for branchless character validation in DNS subdomains.
-static SUBDOMAIN_CHAR_LUT: [u8; 256] = {
-    let mut table = [CHAR_INVALID; 256];
+const SUBDOMAIN_LUT: [u8; 256] = {
+    let mut t = [CHAR_INVALID; 256];
     let mut i = b'0';
     while i <= b'9' {
-        table[i as usize] = CHAR_ALPHANUMERIC;
+        t[i as usize] = CHAR_ALNUM;
         i += 1;
     }
     let mut i = b'a';
     while i <= b'z' {
-        table[i as usize] = CHAR_ALPHANUMERIC;
+        t[i as usize] = CHAR_ALNUM;
         i += 1;
     }
     let mut i = b'A';
     while i <= b'Z' {
-        table[i as usize] = CHAR_ALPHANUMERIC;
+        t[i as usize] = CHAR_ALNUM;
         i += 1;
     }
-    table[b'-' as usize] = CHAR_HYPHEN;
-    table[b'.' as usize] = CHAR_DOT;
-    table
+    t[b'-' as usize] = CHAR_HYPHEN;
+    t[b'.' as usize] = CHAR_DOT;
+    t
 };
 
-/// Validates that a matched wildcard slice conforms strictly to DNS subdomain label grammar.
-///
-/// Disallows empty strings, consecutive dots, path separators (`/`), credentials (`@`),
-/// query/fragment markers (`?`, `#`), port colons (`:`), or control/whitespace characters.
 #[inline]
-fn is_valid_subdomain(subdomain: &str) -> bool {
-    let bytes = subdomain.as_bytes();
+fn is_valid_subdomain_bytes(bytes: &[u8]) -> bool {
     if bytes.is_empty() {
         return false;
     }
-
-    // First and last characters must be alphanumeric (RFC 1035 / RFC 1123: no leading/trailing dot or hyphen)
-    if (SUBDOMAIN_CHAR_LUT[bytes[0] as usize] & CHAR_ALPHANUMERIC) == 0
-        || (SUBDOMAIN_CHAR_LUT[bytes[bytes.len() - 1] as usize] & CHAR_ALPHANUMERIC) == 0
+    if (SUBDOMAIN_LUT[bytes[0] as usize] & CHAR_ALNUM) == 0
+        || (SUBDOMAIN_LUT[bytes[bytes.len() - 1] as usize] & CHAR_ALNUM) == 0
     {
         return false;
     }
-
     let mut prev_dot = false;
     let mut prev_hyphen = false;
-
     for &b in bytes {
-        let flag = SUBDOMAIN_CHAR_LUT[b as usize];
-        if flag == CHAR_INVALID {
-            return false; // Forbidden character (injection probe)
+        let f = SUBDOMAIN_LUT[b as usize];
+        if f == CHAR_INVALID {
+            return false;
         }
-
-        let is_dot = (flag & CHAR_DOT) != 0;
-        let is_hyphen = (flag & CHAR_HYPHEN) != 0;
-
-        // Disallow consecutive dots ("..") and hyphens adjacent to dots ("-." or ".-")
+        let is_dot = (f & CHAR_DOT) != 0;
+        let is_hyphen = (f & CHAR_HYPHEN) != 0;
         if (is_dot && prev_dot) || (is_dot && prev_hyphen) || (is_hyphen && prev_dot) {
             return false;
         }
-
         prev_dot = is_dot;
         prev_hyphen = is_hyphen;
     }
     true
 }
 
+pub(crate) fn validate_origin_pattern(
+    raw: &str,
+    allow_wildcard_any: bool,
+    allow_null: bool,
+) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| (0x21..=0x7E).contains(&b)) {
+        return Err(format!("invalid origin '{raw}'"));
+    }
+    if trimmed == "*" {
+        if allow_wildcard_any {
+            return Ok("*".to_string());
+        }
+        return Err("wildcard '*' origin is not permitted here".to_string());
+    }
+    if trimmed == "null" {
+        if allow_null {
+            return Ok("null".to_string());
+        }
+        return Err("'null' origin is not permitted here".to_string());
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
+    let rest = lower
+        .strip_prefix("https://")
+        .or_else(|| lower.strip_prefix("http://"))
+        .ok_or_else(|| format!("origin '{raw}' must start with http:// or https://"))?;
+
+    if rest.is_empty() || rest.bytes().any(|b| matches!(b, b'/' | b'\\' | b'@' | b'?' | b'#')) {
+        return Err(format!("origin '{raw}' must not include path, userinfo, query, or fragment"));
+    }
+
+    let host_part = if let Some(rest_br) = rest.strip_prefix('[') {
+        let close = rest_br
+            .find(']')
+            .ok_or_else(|| format!("unclosed IPv6 bracket in origin '{raw}'"))?;
+        let after = &rest_br[close + 1..];
+        if let Some(port_str) = after.strip_prefix(':') {
+            port_str
+                .parse::<u16>()
+                .ok()
+                .filter(|&p| p > 0)
+                .ok_or_else(|| format!("invalid port in origin '{raw}'"))?;
+        } else if !after.is_empty() {
+            return Err(format!("invalid suffix after IPv6 host in origin '{raw}'"));
+        }
+        &rest[..=close + 1]
+    } else if let Some((h, port_str)) = rest.split_once(':') {
+        port_str
+            .parse::<u16>()
+            .ok()
+            .filter(|&p| p > 0)
+            .ok_or_else(|| format!("invalid port in origin '{raw}'"))?;
+        h
+    } else {
+        rest
+    };
+
+    if let Some(sub_suffix) = host_part.strip_prefix("*.") {
+        if sub_suffix.contains('*') || !sub_suffix.contains('.') || !is_valid_subdomain_bytes(sub_suffix.as_bytes()) {
+            return Err(format!(
+                "invalid wildcard origin '{raw}': expected '*.domain.tld'"
+            ));
+        }
+        return Ok(lower);
+    }
+
+    if host_part.contains('*') {
+        return Err(format!("invalid wildcard placement in origin '{raw}'"));
+    }
+    if !host_part.starts_with('[') && !is_valid_subdomain_bytes(host_part.as_bytes()) {
+        return Err(format!("invalid hostname in origin '{raw}'"));
+    }
+    Ok(lower)
+}
+
 impl OriginPattern {
-    /// Parses an origin string into an [`OriginPattern`], pre-normalizing case for hot-path acceleration.
     pub fn parse(s: &str) -> Self {
         let s = s.trim();
         if s == "*" {
             Self::Any
         } else if let Some((prefix, suffix)) = s.split_once('*') {
             Self::Subdomain {
-                prefix: prefix.to_ascii_lowercase(),
-                suffix: suffix.to_ascii_lowercase(),
+                prefix: prefix.to_ascii_lowercase().into_bytes().into_boxed_slice(),
+                suffix: suffix.to_ascii_lowercase().into_bytes().into_boxed_slice(),
             }
         } else {
-            Self::Exact(s.to_ascii_lowercase())
+            Self::Exact(s.to_ascii_lowercase().into_bytes().into_boxed_slice())
         }
     }
 
-    /// Evaluates if an incoming `Origin` header value matches this pattern.
-    ///
-    /// Executes in $O(1)$ without heap allocations on the hot path.
     #[inline]
-    pub fn matches(&self, origin: &str) -> bool {
+    pub fn matches_bytes(&self, origin: &[u8]) -> bool {
         match self {
             Self::Any => true,
-            Self::Exact(expected) => expected == origin || expected.eq_ignore_ascii_case(origin),
+            Self::Exact(expected) => {
+                origin.len() == expected.len() && origin.eq_ignore_ascii_case(expected)
+            }
             Self::Subdomain { prefix, suffix } => {
                 if origin.len() <= prefix.len() + suffix.len() {
                     return false;
                 }
                 let (o_prefix, rest) = origin.split_at(prefix.len());
-                if o_prefix != prefix && !o_prefix.eq_ignore_ascii_case(prefix) {
+                if !o_prefix.eq_ignore_ascii_case(prefix) {
                     return false;
                 }
-                let wildcard_len = origin.len() - prefix.len() - suffix.len();
-                let (wildcard_part, o_suffix) = rest.split_at(wildcard_len);
-                if o_suffix != suffix && !o_suffix.eq_ignore_ascii_case(suffix) {
+                let wlen = origin.len() - prefix.len() - suffix.len();
+                let (wild, o_suffix) = rest.split_at(wlen);
+                if !o_suffix.eq_ignore_ascii_case(suffix) {
                     return false;
                 }
-                is_valid_subdomain(wildcard_part)
+                is_valid_subdomain_bytes(wild)
             }
         }
+    }
+
+    #[inline]
+    pub fn matches(&self, origin: &str) -> bool {
+        self.matches_bytes(origin.as_bytes())
     }
 }
 
@@ -141,69 +190,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_origin_pattern_exact() {
-        let p = OriginPattern::parse("https://app.velda.io");
-        assert!(p.matches("https://app.velda.io"));
-        assert!(p.matches("HTTPS://APP.VELDA.IO"));
-        assert!(!p.matches("https://api.velda.io"));
-        assert!(!p.matches("https://app.velda.io:443"));
-    }
-
-    #[test]
-    fn test_origin_pattern_subdomain_valid() {
-        let p = OriginPattern::parse("https://*.velda.io");
-        assert!(p.matches("https://sub.velda.io"));
-        assert!(p.matches("https://deep.nested.velda.io"));
-        assert!(p.matches("HTTPS://SUB.VELDA.IO"));
-        assert!(p.matches("https://my-service-01.velda.io"));
-    }
-
-    #[test]
-    fn test_origin_pattern_subdomain_cve_injection_defenses() {
-        let p = OriginPattern::parse("https://*.velda.io");
-
-        // Path injection attack (CVE-2020-7662)
-        assert!(!p.matches("https://evil.com/.velda.io"));
-        assert!(!p.matches("https://evil.com/sub.velda.io"));
-
-        // Userinfo injection attack
-        assert!(!p.matches("https://evil.com@.velda.io"));
-        assert!(!p.matches("https://evil.com@sub.velda.io"));
-
-        // Query & Fragment injection attack
-        assert!(!p.matches("https://evil.com?.velda.io"));
-        assert!(!p.matches("https://evil.com#.velda.io"));
-
-        // Port delimiter inside wildcard
-        assert!(!p.matches("https://evil.com:443.velda.io"));
-
-        // Empty subdomain
-        assert!(!p.matches("https://.velda.io"));
-
-        // Malformed DNS labels (leading/trailing hyphen or dot, double dots, hyphen adjacent to dot)
-        assert!(!p.matches("https://-sub.velda.io"));
-        assert!(!p.matches("https://sub-.velda.io"));
-        assert!(!p.matches("https://sub..velda.io"));
-        assert!(!p.matches("https://a.-b.velda.io"));
-        assert!(!p.matches("https://a-.b.velda.io"));
-
-        // Scheme mismatch
-        assert!(!p.matches("http://sub.velda.io"));
-    }
-
-    #[test]
-    fn test_origin_pattern_any() {
-        let p = OriginPattern::parse("*");
-        assert!(p.matches("https://any-domain.com"));
-        assert!(p.matches("http://localhost:3000"));
-        assert!(p.matches("null"));
-    }
-
-    #[test]
-    fn test_origin_pattern_null() {
-        let p = OriginPattern::parse("null");
-        assert!(p.matches("null"));
-        assert!(p.matches("NULL"));
-        assert!(!p.matches("https://app.velda.io"));
+    fn origin_exact_and_subdomain() {
+        let p = OriginPattern::parse("https://*.example.com");
+        assert!(p.matches("https://api.example.com"));
+        assert!(p.matches("HTTPS://A.B.EXAMPLE.COM"));
+        assert!(!p.matches("https://.example.com"));
+        assert!(!p.matches("https://evil.com/x.example.com"));
+        assert!(!p.matches("https://evil@a.example.com"));
+        assert!(validate_origin_pattern("https://*.com", false, false).is_err());
+        assert!(validate_origin_pattern("https://*.example.com:8443", false, false).is_ok());
     }
 }

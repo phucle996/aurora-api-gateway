@@ -1,5 +1,3 @@
-//! Semantic Configuration Validation for `bot_detection` (`ingress`).
-
 use serde_json::Value;
 
 use crate::error::PluginError;
@@ -8,10 +6,8 @@ use crate::ingress::bot_detection::config::{
     BotDetectionConfig, parse_strict_bot_detection_config,
 };
 
-/// Upper cap (10 seconds) preventing accidental Slowloris-like socket exhaustion via tarpit delay.
 pub const MAX_SAFE_TARPIT_DELAY_MS: u64 = 10_000;
 
-/// Validates `thresholds` and `escalation` invariants cleanly (shared by both `validation` and `from_config`).
 pub(crate) fn validate_thresholds_and_escalation(
     plugin_id: &str,
     cfg: &BotDetectionConfig,
@@ -92,7 +88,6 @@ pub(crate) fn validate_thresholds_and_escalation(
     Ok(())
 }
 
-/// Validates full `bot_detection` configuration for config staging and hot-reload.
 pub fn validate_bot_detection_config(
     plugin_id: &str,
     raw_config: &Value,

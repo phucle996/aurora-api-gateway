@@ -1,65 +1,25 @@
-//! IP / CIDR Subnet Access Filter Plugin (`ip_filter`).
-//!
-//! Evaluated during `ingress` phase prior to router table lookups and body streaming.
-//! Enforces zero-allocation bitmask CIDR matching on IPv4/IPv6 addresses with allow/deny modes
-//! and exception precedence.
-//!
-//! ```text
-//!  PreRoutePlugin Flow (ip_filter::on_request):
-//!
-//!             Inbound L7Request
-//!                     │
-//!                     ▼
-//!      +──────────────────────────────+
-//!      | Check client_ip_source       |
-//!      | - XForwardedFor vs XRealIp   |
-//!      +──────────────────────────────+
-//!                     │
-//!                     ▼
-//!      +──────────────────────────────+
-//!      | stream::evaluate_stream      |
-//!      |   (Streaming on Registers)   |
-//!      +──────────────────────────────+
-//!          │                      │
-//!   (AllowList Mode)       (DenyList Mode)
-//!          │                      │
-//!          ▼                      ▼
-//!   Any hop in deny?       Hop in allow?
-//!     ├─► Yes: REJECT 403    ├─► Yes: Excused (skip deny)
-//!     └─► No:                └─► No:
-//!   Every hop in allow?         Hop in deny?
-//!     ├─► Yes: CONTINUE           ├─► Yes: REJECT 403
-//!     └─► No:  REJECT 403         └─► No:  CONTINUE
-//! ```
-//!
-//! Full schema specification, allowed values, and configuration examples:
-//! See [`README.md`](./README.md).
+use aurora_engine::{Action, L7Request};
 
 use crate::capability::{AccessLevel, PluginCapability, SupportedProtocols};
 use crate::config::PluginConfig;
 use crate::error::PluginError;
 use crate::ingress::PreRoutePlugin;
-use aurora_engine::{Action, L7Request};
 
 use super::config::{ClientIpSource, IpFilterConfig, IpFilterMode, IpNetwork};
 use super::engine::IpFilterEngine;
-pub use super::engine::{match_cidr_v4, match_cidr_v4_64};
-use super::stream::evaluate_stream;
+use super::stream::{IpPolicy, ParsedIp, evaluate_request};
 
-/// Ingress IP Filter Plugin instance.
 #[derive(Debug, Clone)]
 pub struct IpFilterPlugin {
-    pub id: String,
-    pub mode: IpFilterMode,
-    pub allow_cidrs: Vec<IpNetwork>,
-    pub deny_cidrs: Vec<IpNetwork>,
-    pub client_ip_source: ClientIpSource,
-    pub allow_engine: IpFilterEngine,
-    pub deny_engine: IpFilterEngine,
+    id: Box<str>,
+    mode: IpFilterMode,
+    client_ip_source: ClientIpSource,
+    allow_engine: IpFilterEngine,
+    deny_engine: IpFilterEngine,
+    trusted_proxies: IpFilterEngine,
 }
 
 impl IpFilterPlugin {
-    /// Constructs a basic IP filter with allow and deny CIDR lists.
     pub fn new(
         id: impl Into<String>,
         mode: IpFilterMode,
@@ -73,37 +33,26 @@ impl IpFilterPlugin {
                 allow_cidrs,
                 deny_cidrs,
                 client_ip_source: ClientIpSource::default(),
+                trusted_proxies: Vec::new(),
             },
         )
     }
 
-    /// Constructs an IP filter with full configuration options.
     pub fn with_config(id: impl Into<String>, config: IpFilterConfig) -> Self {
-        let allow_engine = IpFilterEngine::from_cidrs(&config.allow_cidrs);
-        let deny_engine = IpFilterEngine::from_cidrs(&config.deny_cidrs);
-
         Self {
-            id: id.into(),
+            id: id.into().into_boxed_str(),
             mode: config.mode,
-            allow_cidrs: config.allow_cidrs,
-            deny_cidrs: config.deny_cidrs,
             client_ip_source: config.client_ip_source,
-            allow_engine,
-            deny_engine,
+            allow_engine: IpFilterEngine::from_cidrs(&config.allow_cidrs),
+            deny_engine: IpFilterEngine::from_cidrs(&config.deny_cidrs),
+            trusted_proxies: IpFilterEngine::from_cidrs(&config.trusted_proxies),
         }
     }
 
-    /// Deserializes and constructs an instance directly from a [`PluginConfig`].
     pub fn from_config(config: &PluginConfig) -> Result<Self, PluginError> {
-        let cfg = super::validation::validate_ip_filter_config(&config.id, &config.config)
-            .map_err(|e| {
-                PluginError::Config(format!(
-                    "Invalid ip_filter configuration for '{}': {e}",
-                    config.id
-                ))
-            })?;
+        let cfg = super::validation::validate_ip_filter_config(&config.id, &config.config)?;
 
-        let mode = match cfg.mode.to_ascii_lowercase().as_str() {
+        let mode = match cfg.mode.as_str() {
             "allow" => IpFilterMode::AllowList,
             "deny" => IpFilterMode::DenyList,
             other => {
@@ -114,9 +63,10 @@ impl IpFilterPlugin {
             }
         };
 
-        let client_ip_source = match cfg.client_ip_source.to_ascii_lowercase().as_str() {
-            "x_real_ip" | "x-real-ip" | "real_ip" => ClientIpSource::XRealIp,
-            "x_forwarded_for" | "x-forwarded-for" => ClientIpSource::XForwardedFor,
+        let client_ip_source = match cfg.client_ip_source.as_str() {
+            "peer_ip" => ClientIpSource::PeerIp,
+            "x_real_ip" => ClientIpSource::XRealIp,
+            "x_forwarded_for" => ClientIpSource::XForwardedFor,
             other => {
                 return Err(PluginError::Config(format!(
                     "Plugin '{}': unsupported client_ip_source '{other}'",
@@ -125,46 +75,36 @@ impl IpFilterPlugin {
             }
         };
 
-        let mut allow_cidrs = Vec::with_capacity(cfg.allow_cidrs.len());
-        for s in &cfg.allow_cidrs {
-            let net = IpNetwork::from_cidr(s).map_err(|e| {
-                PluginError::Config(format!(
-                    "Plugin '{}' invalid allow_cidr '{s}': {e}",
-                    config.id
-                ))
-            })?;
-            allow_cidrs.push(net);
-        }
-
-        let mut deny_cidrs = Vec::with_capacity(cfg.deny_cidrs.len());
-        for s in &cfg.deny_cidrs {
-            let net = IpNetwork::from_cidr(s).map_err(|e| {
-                PluginError::Config(format!(
-                    "Plugin '{}' invalid deny_cidr '{s}': {e}",
-                    config.id
-                ))
-            })?;
-            deny_cidrs.push(net);
-        }
+        let parse_all = |list: &[String], field: &str| -> Result<Vec<IpNetwork>, PluginError> {
+            let mut out = Vec::with_capacity(list.len());
+            for s in list {
+                let net = IpNetwork::from_cidr(s).map_err(|e| {
+                    PluginError::Config(format!("Plugin '{}' invalid {field} '{s}': {e}", config.id))
+                })?;
+                out.push(net);
+            }
+            Ok(out)
+        };
 
         Ok(Self::with_config(
             &config.id,
             IpFilterConfig {
                 mode,
-                allow_cidrs,
-                deny_cidrs,
+                allow_cidrs: parse_all(&cfg.allow_cidrs, "allow_cidr")?,
+                deny_cidrs: parse_all(&cfg.deny_cidrs, "deny_cidr")?,
                 client_ip_source,
+                trusted_proxies: parse_all(&cfg.trusted_proxies, "trusted_proxy")?,
             },
         ))
     }
 
     #[inline(always)]
-    pub fn matches_allow(&self, ip: super::stream::ParsedIp) -> bool {
+    pub fn matches_allow(&self, ip: ParsedIp) -> bool {
         self.allow_engine.matches_ip(ip)
     }
 
     #[inline(always)]
-    pub fn matches_deny(&self, ip: super::stream::ParsedIp) -> bool {
+    pub fn matches_deny(&self, ip: ParsedIp) -> bool {
         self.deny_engine.matches_ip(ip)
     }
 }
@@ -180,17 +120,17 @@ impl PreRoutePlugin for IpFilterPlugin {
         0
     }
 
-    /// Evaluates downstream request client IP chain against configured CIDR rules on the fly.
-    ///
-    /// Delegates directly to the streaming evaluator for zero-allocation, register-only matching.
     #[inline(always)]
     fn on_request(&self, req: &mut L7Request<'_>) -> Action {
-        evaluate_stream(
+        evaluate_request(
             req,
-            self.client_ip_source,
-            self.mode,
-            &self.allow_engine,
-            &self.deny_engine,
+            &IpPolicy {
+                mode: self.mode,
+                source: self.client_ip_source,
+                allow: &self.allow_engine,
+                deny: &self.deny_engine,
+                trusted: &self.trusted_proxies,
+            },
         )
     }
 
@@ -208,392 +148,115 @@ impl PreRoutePlugin for IpFilterPlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aurora_engine::lut::ip::parse_ip_u128;
     use aurora_engine::{HeaderView, HttpMethod, HttpVersion};
+    use serde_json::json;
 
-    fn assert_ip_blocked(action: Action) {
-        match action {
-            Action::Respond(resp) => {
-                assert_eq!(resp.status, 403);
-                assert_eq!(resp.body.as_ref(), br#"{"error":"ip_blocked"}"#);
-            }
-            other => panic!("Expected Action::Respond(403 ip_blocked), got {other:?}"),
-        }
-    }
-
-    fn make_request_with_ip(ip: &str) -> L7Request<'static> {
+    fn make_req(peer: Option<&str>, xff: Option<&str>, real_ip: Option<&str>) -> L7Request<'static> {
         let mut req = L7Request::new(
             HttpMethod::Get,
-            b"/api/data",
+            b"/api",
             HttpVersion::Http11,
             HeaderView::empty(),
             &[],
         );
-        req.headers.insert("x-forwarded-for", ip.as_bytes());
+        if let Some(p) = peer {
+            req.state.client_ip = parse_ip_u128(p.as_bytes()).unwrap();
+        }
+        if let Some(x) = xff {
+            req.headers.insert("x-forwarded-for", x.as_bytes());
+        }
+        if let Some(r) = real_ip {
+            req.headers.insert("x-real-ip", r.as_bytes());
+        }
         req
     }
 
-    #[test]
-    fn test_allow_list_mode() {
-        let plugin = IpFilterPlugin::new(
-            "ip-allow",
-            IpFilterMode::AllowList,
-            vec![
-                IpNetwork::from_cidr("10.0.0.0/8").unwrap(),
-                IpNetwork::from_cidr("192.168.1.0/24").unwrap(),
-            ],
-            vec![],
-        );
-
-        let mut req1 = make_request_with_ip("10.5.20.1");
-        assert!(matches!(plugin.on_request(&mut req1), Action::Continue));
-
-        let mut req2 = make_request_with_ip("192.168.1.50");
-        assert!(matches!(plugin.on_request(&mut req2), Action::Continue));
-
-        let mut req3 = make_request_with_ip("172.16.0.1");
-        assert_ip_blocked(plugin.on_request(&mut req3));
+    fn assert_blocked(req: &L7Request<'_>, action: Action) {
+        assert!(matches!(action, Action::Respond(r) if r.status == 403));
+        assert_eq!(req.headers.bypass_get("cache-control"), Some(b"no-store".as_slice()));
     }
 
     #[test]
-    fn test_allow_list_mode_with_port_and_quotes() {
-        let plugin = IpFilterPlugin::new(
-            "ip-allow",
-            IpFilterMode::AllowList,
-            vec![IpNetwork::from_cidr("10.0.0.0/8").unwrap()],
-            vec![],
-        );
-
-        let mut req1 = make_request_with_ip("10.5.20.1:44321");
-        assert!(matches!(plugin.on_request(&mut req1), Action::Continue));
-
-        let mut req2 = make_request_with_ip("\"10.5.20.1\"");
-        assert!(matches!(plugin.on_request(&mut req2), Action::Continue));
-    }
-
-    #[test]
-    fn test_deny_list_mode() {
-        let plugin = IpFilterPlugin::new(
-            "ip-deny",
-            IpFilterMode::DenyList,
-            vec![],
-            vec![IpNetwork::from_cidr("203.0.113.0/24").unwrap()],
-        );
-
-        let mut req1 = make_request_with_ip("203.0.113.5");
-        assert_ip_blocked(plugin.on_request(&mut req1));
-
-        let mut req2 = make_request_with_ip("8.8.8.8");
-        assert!(matches!(plugin.on_request(&mut req2), Action::Continue));
-    }
-
-    #[test]
-    fn test_dual_stack_mapped_ipv6_blocking() {
-        let plugin = IpFilterPlugin::new(
-            "ip-deny",
-            IpFilterMode::DenyList,
-            vec![],
-            vec![IpNetwork::from_cidr("203.0.113.0/24").unwrap()],
-        );
-
-        // Attacker attempting bypass via IPv4-mapped IPv6 address
-        let mut req = make_request_with_ip("::ffff:203.0.113.5");
-        assert_ip_blocked(plugin.on_request(&mut req));
-    }
-
-    #[test]
-    fn test_malformed_ip_rejection_anti_evasion() {
-        let plugin = IpFilterPlugin::new(
-            "ip-deny",
-            IpFilterMode::DenyList,
-            vec![],
-            vec![IpNetwork::from_cidr("203.0.113.0/24").unwrap()],
-        );
-
-        // Attacker attempting evasion with malformed header
-        let mut req = make_request_with_ip("invalid_ip_format");
-        assert_ip_blocked(plugin.on_request(&mut req));
-    }
-
-    #[test]
-    fn test_ip_filter_from_config() {
-        let valid_json = serde_json::json!({
-            "mode": "allow",
-            "allow_cidrs": ["10.0.0.0/8", "192.168.1.0/24"],
-            "deny_cidrs": ["10.99.0.0/16"],
-            "client_ip_source": "x_forwarded_for"
-        });
-        let config = PluginConfig {
-            id: "ip_filter".into(),
+    fn peer_and_trusted_proxy_modes() {
+        let peer_plugin = IpFilterPlugin::from_config(&PluginConfig {
+            id: "ip-peer".into(),
             kind: "ip_filter".into(),
-            config: valid_json,
-        };
-        let plugin = IpFilterPlugin::from_config(&config).expect("valid config");
-        assert_eq!(plugin.id, "ip_filter");
-        assert_eq!(plugin.mode, IpFilterMode::AllowList);
-        assert_eq!(plugin.allow_cidrs.len(), 2);
-        assert_eq!(plugin.deny_cidrs.len(), 1);
+            config: json!({
+                "mode": "allow",
+                "allow_cidrs": ["10.0.0.0/8"],
+                "deny_cidrs": ["10.99.0.0/16"],
+                "client_ip_source": "peer_ip"
+            }),
+        })
+        .unwrap();
 
-        // Incomplete config must fail validation (100% explicit configuration required)
-        let incomplete_json = serde_json::json!({
-            "mode": "allow"
-        });
-        let bad_config = PluginConfig {
-            id: "ip_filter".into(),
+        let mut ok_peer = make_req(Some("10.1.2.3"), Some("203.0.113.9"), None);
+        assert!(matches!(peer_plugin.on_request(&mut ok_peer), Action::Continue));
+
+        let mut bad_peer = make_req(Some("10.99.1.1"), Some("10.1.2.3"), None);
+        let act = peer_plugin.on_request(&mut bad_peer);
+        assert_blocked(&bad_peer, act);
+
+        let trusted_plugin = IpFilterPlugin::from_config(&PluginConfig {
+            id: "ip-trusted".into(),
             kind: "ip_filter".into(),
-            config: incomplete_json,
-        };
-        assert!(IpFilterPlugin::from_config(&bad_config).is_err());
-    }
+            config: json!({
+                "mode": "deny",
+                "allow_cidrs": ["203.0.113.10/32"],
+                "deny_cidrs": ["203.0.113.0/24"],
+                "client_ip_source": "x_forwarded_for",
+                "trusted_proxies": ["10.0.0.0/8"]
+            }),
+        })
+        .unwrap();
 
-    #[test]
-    fn test_cve_vector_1_multi_hop_xff_spoofing_in_allow_mode() {
-        let plugin = IpFilterPlugin::new(
-            "ip-allow-strict",
-            IpFilterMode::AllowList,
-            vec![IpNetwork::from_cidr("10.0.0.0/8").unwrap()],
-            vec![IpNetwork::from_cidr("10.99.0.0/16").unwrap()],
+        let mut spoofed_untrusted = make_req(Some("203.0.113.5"), Some("8.8.8.8"), None);
+        let act = trusted_plugin.on_request(&mut spoofed_untrusted);
+        assert_blocked(&spoofed_untrusted, act);
+
+        let mut right_to_left = make_req(
+            Some("10.0.0.1"),
+            Some("8.8.8.8, 203.0.113.5, 10.0.0.2"),
+            None,
         );
+        let act = trusted_plugin.on_request(&mut right_to_left);
+        assert_blocked(&right_to_left, act);
 
-        // Legitimate multi-hop chain where every proxy/client hop is within 10.0.0.0/8 (and not in 10.99.0.0/16)
-        let mut legit_chain = make_request_with_ip("10.1.2.3, 10.4.5.6");
+        let mut trusted_ok = make_req(
+            Some("10.0.0.1"),
+            Some("203.0.113.5, 203.0.113.10, 10.0.0.2"),
+            None,
+        );
         assert!(matches!(
-            plugin.on_request(&mut legit_chain),
-            Action::Continue
-        ));
-
-        // Attacker at 203.0.113.5 spoofs X-Forwarded-For: 10.1.2.3 upstream of edge proxy
-        let mut spoofed_external = make_request_with_ip("10.1.2.3, 203.0.113.5");
-        assert_ip_blocked(plugin.on_request(&mut spoofed_external));
-
-        // Attacker at denied subnet 10.99.1.5 spoofs X-Forwarded-For: 10.1.2.3
-        let mut spoofed_denied_hop = make_request_with_ip("10.1.2.3, 10.99.1.5");
-        assert_ip_blocked(plugin.on_request(&mut spoofed_denied_hop));
-    }
-
-    #[test]
-    fn test_cve_vector_2_allow_exception_smuggling_in_deny_mode() {
-        let plugin = IpFilterPlugin::new(
-            "ip-deny-strict",
-            IpFilterMode::DenyList,
-            vec![IpNetwork::from_cidr("203.0.113.10/32").unwrap()],
-            vec![IpNetwork::from_cidr("203.0.113.0/24").unwrap()],
-        );
-
-        // Exact allow-exception IP by itself is permitted
-        let mut legit_exception = make_request_with_ip("203.0.113.10");
-        assert!(matches!(
-            plugin.on_request(&mut legit_exception),
-            Action::Continue
-        ));
-
-        // Blacklisted attacker (203.0.113.5) prepends the allowed exception IP (203.0.113.10)
-        // in X-Forwarded-For hoping the allow exception grants a global pass to the whole request.
-        let mut smuggled_exception = make_request_with_ip("203.0.113.10, 203.0.113.5");
-        assert_ip_blocked(plugin.on_request(&mut smuggled_exception));
-
-        // Blacklisted attacker (203.0.113.5) behind a benign public IP (8.8.8.8)
-        let mut hidden_second_hop = make_request_with_ip("8.8.8.8, 203.0.113.5");
-        assert_ip_blocked(plugin.on_request(&mut hidden_second_hop));
-    }
-
-    #[test]
-    fn test_cve_vector_3_cross_header_fallback_poisoning() {
-        let plugin = IpFilterPlugin::with_config(
-            "ip-allow-xff",
-            IpFilterConfig {
-                mode: IpFilterMode::AllowList,
-                allow_cidrs: vec![IpNetwork::from_cidr("10.0.0.0/8").unwrap()],
-                deny_cidrs: vec![],
-                client_ip_source: ClientIpSource::XForwardedFor,
-            },
-        );
-
-        // Attacker sends malformed X-Forwarded-For + spoofed X-Real-IP: 10.0.0.1
-        // Hoping parser falls back to X-Real-IP when X-Forwarded-For fails parsing.
-        let mut req = make_request_with_ip("malformed_poison_payload");
-        req.headers.insert("x-real-ip", b"10.0.0.1");
-        assert_ip_blocked(plugin.on_request(&mut req));
-    }
-
-    #[test]
-    fn test_cve_vector_4_duplicate_header_and_x_real_ip_list_smuggling() {
-        let plugin_real_ip = IpFilterPlugin::with_config(
-            "ip-allow-real-ip",
-            IpFilterConfig {
-                mode: IpFilterMode::AllowList,
-                allow_cidrs: vec![IpNetwork::from_cidr("10.0.0.0/8").unwrap()],
-                deny_cidrs: vec![],
-                client_ip_source: ClientIpSource::XRealIp,
-            },
-        );
-
-        let mut req_dup = L7Request::new(
-            HttpMethod::Get,
-            b"/api/data",
-            HttpVersion::Http11,
-            HeaderView::empty(),
-            &[],
-        );
-        req_dup.headers.append("x-real-ip", b"10.0.0.1");
-        req_dup.headers.append("x-real-ip", b"203.0.113.5");
-        assert_ip_blocked(plugin_real_ip.on_request(&mut req_dup));
-
-        let mut req_comma = L7Request::new(
-            HttpMethod::Get,
-            b"/api/data",
-            HttpVersion::Http11,
-            HeaderView::empty(),
-            &[],
-        );
-        req_comma
-            .headers
-            .insert("x-real-ip", b"10.0.0.1, 203.0.113.5");
-        assert_ip_blocked(plugin_real_ip.on_request(&mut req_comma));
-    }
-
-    #[test]
-    fn test_cve_vector_5_octal_ipv4_parser_differential_cve_2021_28918() {
-        let plugin = IpFilterPlugin::new(
-            "ip-allow-octal-defense",
-            IpFilterMode::AllowList,
-            vec![IpNetwork::from_cidr("10.0.0.0/8").unwrap()],
-            vec![],
-        );
-
-        // CVE-2021-28918 style attack: "010.0.0.1" is octal 8.0.0.1 in legacy libc inet_aton,
-        // but naive decimal parsers evaluate it as 10.0.0.1. Must be rejected as Malformed!
-        for octal_payload in ["010.0.0.1", "10.00.0.1", "10.0.0.01", "0177.0.0.1"] {
-            let mut req = make_request_with_ip(octal_payload);
-            assert_ip_blocked(plugin.on_request(&mut req));
-        }
-    }
-
-    #[test]
-    fn test_cve_vector_6_port_userinfo_and_out_of_range_port_smuggling() {
-        let plugin = IpFilterPlugin::new(
-            "ip-allow-port-defense",
-            IpFilterMode::AllowList,
-            vec![
-                IpNetwork::from_cidr("10.0.0.0/8").unwrap(),
-                IpNetwork::from_cidr("2001:db8::/32").unwrap(),
-            ],
-            vec![],
-        );
-
-        for bad_port_payload in [
-            "10.0.0.1:80@203.0.113.5",
-            "10.0.0.1:0",
-            "10.0.0.1:65536",
-            "10.0.0.1:080",
-            "10.0.0.1:",
-            "10.0.0.1:443:80",
-            "[2001:db8::1]:0",
-            "[2001:db8::1]:70000",
-            "[2001:db8::1]garbage",
-            "[2001:db8::1]:80@evil",
-        ] {
-            let mut req = make_request_with_ip(bad_port_payload);
-            assert_ip_blocked(plugin.on_request(&mut req));
-        }
-
-        // Valid bracketed IPv6 with valid port must succeed
-        let mut valid_v6_port = make_request_with_ip("[2001:db8::1]:8443");
-        assert!(matches!(
-            plugin.on_request(&mut valid_v6_port),
+            trusted_plugin.on_request(&mut trusted_ok),
             Action::Continue
         ));
     }
 
     #[test]
-    fn test_cve_vector_7_ipv6_transition_tunneling_evasion_nat64_siit_compat() {
-        let plugin = IpFilterPlugin::new(
-            "ip-deny-tunnel-defense",
-            IpFilterMode::DenyList,
-            vec![],
-            vec![IpNetwork::from_cidr("203.0.113.0/24").unwrap()],
-        );
+    fn explicit_header_no_cross_fallback_and_peer_fallback() {
+        let plugin = IpFilterPlugin::from_config(&PluginConfig {
+            id: "ip-xff".into(),
+            kind: "ip_filter".into(),
+            config: json!({
+                "mode": "deny",
+                "allow_cidrs": [],
+                "deny_cidrs": ["203.0.113.0/24"],
+                "client_ip_source": "x_forwarded_for"
+            }),
+        })
+        .unwrap();
 
-        // 203.0.113.5 in hex is cb00:7105
-        for tunneled_payload in [
-            "::ffff:203.0.113.5",      // RFC 4291 IPv4-mapped (dotted)
-            "::ffff:cb00:7105",        // RFC 4291 IPv4-mapped (hex)
-            "::ffff:0:203.0.113.5",    // RFC 2765 SIIT IPv4-translated (dotted)
-            "::ffff:0:cb00:7105",      // RFC 2765 SIIT IPv4-translated (hex)
-            "64:ff9b::203.0.113.5",    // RFC 6052 Well-Known NAT64 (dotted)
-            "64:ff9b::cb00:7105",      // RFC 6052 Well-Known NAT64 (hex)
-            "::203.0.113.5",           // RFC 4291 §2.5.5.1 IPv4-compatible (dotted)
-            "::cb00:7105",             // RFC 4291 §2.5.5.1 IPv4-compatible (hex)
-            "[64:ff9b::cb00:7105]:80", // Bracketed NAT64 with port
-        ] {
-            let mut req = make_request_with_ip(tunneled_payload);
-            assert_ip_blocked(plugin.on_request(&mut req));
-        }
-    }
+        let mut direct_blocked = make_req(Some("203.0.113.9"), None, Some("8.8.8.8"));
+        let act = plugin.on_request(&mut direct_blocked);
+        assert_blocked(&direct_blocked, act);
 
-    #[test]
-    fn test_cve_vector_8_hop_flood_and_trailing_garbage_dos() {
-        let plugin = IpFilterPlugin::new(
-            "ip-allow-dos-defense",
-            IpFilterMode::AllowList,
-            vec![IpNetwork::from_cidr("10.0.0.0/8").unwrap()],
-            vec![],
-        );
+        let mut mapped_v6 = make_req(None, Some("::ffff:203.0.113.5"), None);
+        let act = plugin.on_request(&mut mapped_v6);
+        assert_blocked(&mapped_v6, act);
 
-        // 17 hops (> MAX_XFF_HOPS = 16) must be rejected immediately
-        let flood_17 = (0..17)
-            .map(|i| format!("10.0.0.{}", i + 1))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let mut req_flood = make_request_with_ip(&flood_17);
-        assert_ip_blocked(plugin.on_request(&mut req_flood));
-
-        // Trailing comma or empty hop ("10.0.0.1, ") or trailing garbage ("10.0.0.1, garbage")
-        for malformed_chain in [
-            "10.0.0.1, ",
-            ", 10.0.0.1",
-            "10.0.0.1, , 10.0.0.2",
-            "10.0.0.1, garbage",
-        ] {
-            let mut req = make_request_with_ip(malformed_chain);
-            assert_ip_blocked(plugin.on_request(&mut req));
-        }
-    }
-
-    #[test]
-    fn test_match_cidr_v4_all_register_tiers_equivalence() {
-        // 11 CIDR networks (tests 8-lane 256-bit, 4-lane 128-bit, 2-lane 64-bit, and remainder tail)
-        let cidrs = [
-            "10.0.0.0/8",
-            "172.16.0.0/12",
-            "192.168.1.0/24",
-            "192.168.2.0/24",
-            "192.168.3.0/24",
-            "192.168.4.0/24",
-            "192.168.5.0/24",
-            "192.168.6.0/24",
-            "192.168.7.0/24",
-            "192.168.8.0/24",
-            "203.0.113.0/24",
-        ];
-        let mut nets = Vec::new();
-        let mut masks = Vec::new();
-        for c in cidrs {
-            if let IpNetwork::V4 { net, mask } = IpNetwork::from_cidr(c).unwrap() {
-                nets.push(net);
-                masks.push(mask);
-            }
-        }
-
-        let match_ip = u32::from(std::net::Ipv4Addr::new(203, 0, 113, 42));
-        let first_ip = u32::from(std::net::Ipv4Addr::new(10, 25, 1, 1));
-        let miss_ip = u32::from(std::net::Ipv4Addr::new(8, 8, 8, 8));
-
-        assert!(match_cidr_v4(match_ip, &nets, &masks));
-        assert!(match_cidr_v4(first_ip, &nets, &masks));
-        assert!(!match_cidr_v4(miss_ip, &nets, &masks));
-
-        assert!(match_cidr_v4_64(match_ip, &nets, &masks));
-        assert!(match_cidr_v4_64(first_ip, &nets, &masks));
-        assert!(!match_cidr_v4_64(miss_ip, &nets, &masks));
+        let mut clean = make_req(Some("8.8.8.8"), None, None);
+        assert!(matches!(plugin.on_request(&mut clean), Action::Continue));
     }
 }

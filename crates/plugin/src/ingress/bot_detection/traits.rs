@@ -1,4 +1,4 @@
-// Bit layouts mirror `AURORA_TLS_*` and `AURORA_WIRE_*` in `adapters/nginx/include/ffi.h`.
+// QUIRK: Bit layouts mirror `AURORA_TLS_*` and `AURORA_WIRE_*` in `adapters/nginx/include/ffi.h`.
 
 pub const TLS_VER_MASK: u16 = 0x0007;
 pub const TLS_VER_NONE: u16 = 0;

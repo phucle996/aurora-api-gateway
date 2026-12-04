@@ -1,75 +1,48 @@
-//! Strict Declarative Configuration Schema & Built-in Presets for `bot_detection`.
-//!
-//! Every JSON field (including nullable fields inside `thresholds`, `escalation`, and each rule's
-//! `when` block) must be explicitly declared — omitted keys are rejected during validation/load.
-
 use serde::{Deserialize, Serialize};
 
 use crate::error::PluginError;
 
-/// Execution mode for `bot_detection`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BotDetectionMode {
-    /// Applies computed delay / optional hard-block actions when threshold scores match.
     Enforce,
-    /// Evaluates risk scores without delaying or blocking traffic.
     Monitor,
 }
 
-/// Built-in cross-layer detection rule presets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BotDetectionPreset {
-    /// Only rules explicitly supplied in `rules` are active.
     None,
-    /// Core cross-layer browser consistency rules tuned against low false-positives.
     BalancedBrowser,
-    /// Stricter browser rules including missing User-Agent and Chrome `NO_RFC7540_PRIORITIES`.
     StrictBrowser,
 }
 
-/// Delay-first graduated mitigation thresholds on the `0..=100` risk scale.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BotDetectionThresholds {
-    /// Minimum score (`1..=100`) triggering progressive delay, or `null` to disable delay.
     pub delay_score: Option<u8>,
-    /// Minimum tarpit delay in milliseconds (`> 0`) at `delay_score`, or `null`.
     pub min_delay_ms: Option<u64>,
-    /// Maximum tarpit delay cap in milliseconds (`>= min_delay_ms`, `<= 10_000`), or `null`.
     pub max_delay_ms: Option<u64>,
-    /// Optional high-confidence hard-block threshold (`1..=100`), or `null` for delay-only mode.
     pub block_score: Option<u8>,
 }
 
-/// Optional L1 (448-bit 64B Cache-Line Filter) + L2 (Exact `(client_ip, ja4)`) progressive delay escalation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BotEscalationConfig {
-    /// Active strike tracking window in seconds (`1..=3600`).
     pub window_secs: u64,
-    /// Elapsed interval in seconds (`1..=window_secs`) per 1-step strike decay.
     pub decay_secs: u64,
-    /// Fixed bounded capacity for L2 exact-key slots allocated once at boot (`256..=1_048_576`).
     pub max_entries: usize,
-    /// Optional consecutive strike count (`1..=15`) elevating mitigation to `403`, or `null` for delay-only.
     pub strike_block_threshold: Option<u8>,
 }
 
-/// Declarative weighted anomaly rule.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BotRuleConfig {
-    /// Unique rule identifier (`rules` entry with same `id` overrides matching preset rule).
     pub id: String,
-    /// Anomaly score added when `when` matches (`1..=100`).
     pub score: u8,
-    /// Uniform fixed-schema predicate block (every key mandatory; unused keys = `null`).
     pub when: BotRuleWhen,
 }
 
-/// Strict uniform fixed-schema rule condition block (`26` fixed fields).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BotRuleWhen {
@@ -102,7 +75,6 @@ pub struct BotRuleWhen {
 }
 
 impl BotRuleWhen {
-    /// Unconstrained template (`null` in every field) for built-in preset construction.
     pub fn all_null() -> Self {
         Self {
             is_tls: None,
@@ -135,7 +107,6 @@ impl BotRuleWhen {
     }
 }
 
-/// Top-level configuration for `bot_detection`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BotDetectionConfig {
@@ -185,8 +156,6 @@ const REQUIRED_WHEN_KEYS: [&str; 26] = [
     "ja4_not_in",
 ];
 
-/// Parses JSON strictly requiring EVERY key in `thresholds`, optional `escalation`, and each
-/// rule's `when` object to be explicitly present (even when `null`).
 pub(crate) fn parse_strict_bot_detection_config(
     plugin_id: &str,
     raw: &serde_json::Value,
@@ -247,7 +216,6 @@ fn s_vec(items: &[&str]) -> Option<Vec<String>> {
     Some(items.iter().map(|s| (*s).to_string()).collect())
 }
 
-/// Expands a built-in preset into canonical rules.
 pub(crate) fn preset_rules(preset: BotDetectionPreset) -> Vec<BotRuleConfig> {
     if preset == BotDetectionPreset::None {
         return Vec::new();
