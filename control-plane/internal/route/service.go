@@ -20,8 +20,8 @@ func NewService(repo *Repository, reconciler notify.Triggerer) *Service {
 	return &Service{repo: repo, reconciler: reconciler}
 }
 
-func (s *Service) List(ctx context.Context) ([]Route, error) {
-	return s.repo.List(ctx)
+func (s *Service) List(ctx context.Context, page httpx.PageQuery, host string) ([]Route, int, error) {
+	return s.repo.List(ctx, page, strings.ToLower(strings.TrimSpace(host)))
 }
 
 func (s *Service) GetByID(ctx context.Context, id string) (*Route, error) {
@@ -45,12 +45,12 @@ func (s *Service) Create(ctx context.Context, req UpsertRequest) (*Route, error)
 	return item, nil
 }
 
-func (s *Service) Upsert(ctx context.Context, id string, req UpsertRequest) (*Route, bool, error) {
+func (s *Service) Upsert(ctx context.Context, id string, req UpsertRequest, expectedVersion *int64) (*Route, bool, error) {
 	in, err := validateUpsert(strings.TrimSpace(id), req)
 	if err != nil {
 		return nil, false, err
 	}
-	item, created, err := s.repo.Upsert(ctx, in)
+	item, created, err := s.repo.Upsert(ctx, in, expectedVersion)
 	if err != nil {
 		return nil, false, err
 	}
@@ -58,8 +58,8 @@ func (s *Service) Upsert(ctx context.Context, id string, req UpsertRequest) (*Ro
 	return item, created, nil
 }
 
-func (s *Service) SetEnabled(ctx context.Context, id string, enabled bool) (*Route, error) {
-	item, err := s.repo.SetEnabled(ctx, id, enabled)
+func (s *Service) SetEnabled(ctx context.Context, id string, enabled bool, expectedVersion *int64) (*Route, error) {
+	item, err := s.repo.SetEnabled(ctx, id, enabled, expectedVersion)
 	if err != nil {
 		return nil, err
 	}

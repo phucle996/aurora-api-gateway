@@ -9,6 +9,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -25,6 +26,7 @@ const (
 	KindForbidden
 	KindNotFound
 	KindConflict
+	KindPreconditionFailed
 	KindTooManyRequests
 	KindInternal
 )
@@ -60,6 +62,10 @@ func Conflict(code, msg string, details any) error {
 	return &APIError{Kind: KindConflict, Code: code, Message: msg, Details: details}
 }
 
+func PreconditionFailed(code, msg string) error {
+	return &APIError{Kind: KindPreconditionFailed, Code: code, Message: msg}
+}
+
 func TooManyRequests(code, msg string) error {
 	return &APIError{Kind: KindTooManyRequests, Code: code, Message: msg}
 }
@@ -86,6 +92,8 @@ func WriteError(c *gin.Context, err error) {
 			status = http.StatusNotFound
 		case KindConflict:
 			status = http.StatusConflict
+		case KindPreconditionFailed:
+			status = http.StatusPreconditionFailed
 		case KindTooManyRequests:
 			status = http.StatusTooManyRequests
 		}
@@ -179,6 +187,60 @@ func AccessLogger() gin.HandlerFunc {
 		c.Next()
 		log.Printf("[HTTP] %s %s -> %d (%s)", c.Request.Method, c.Request.URL.Path, c.Writer.Status(), time.Since(start).Round(time.Microsecond))
 	}
+}
+
+func SetVersionETag(c *gin.Context, version int64) {
+	c.Header("ETag", `"`+strconv.FormatInt(version, 10)+`"`)
+}
+
+func ParseIfMatchVersion(c *gin.Context) (*int64, error) {
+	raw := strings.TrimSpace(c.GetHeader("If-Match"))
+	if raw == "" {
+		return nil, nil
+	}
+	raw = strings.TrimPrefix(raw, "W/")
+	raw = strings.TrimPrefix(raw, "w/")
+	raw = strings.Trim(strings.TrimSpace(raw), `"`)
+	v, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || v < 1 {
+		return nil, Validation("invalid_if_match", "If-Match header must be a positive integer version")
+	}
+	return &v, nil
+}
+
+type PageQuery struct {
+	Limit      int
+	Offset     int
+	EnabledInt int // -1 = all, 0 = false, 1 = true
+}
+
+func ParsePageQuery(c *gin.Context) (PageQuery, error) {
+	q := PageQuery{Limit: 100, Offset: 0, EnabledInt: -1}
+	if raw := strings.TrimSpace(c.Query("limit")); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 1 || n > 500 {
+			return PageQuery{}, Validation("invalid_limit", "limit must be an integer between 1 and 500")
+		}
+		q.Limit = n
+	}
+	if raw := strings.TrimSpace(c.Query("offset")); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 0 {
+			return PageQuery{}, Validation("invalid_offset", "offset must be a non-negative integer")
+		}
+		q.Offset = n
+	}
+	if raw := strings.TrimSpace(c.Query("enabled")); raw != "" {
+		switch strings.ToLower(raw) {
+		case "true", "1":
+			q.EnabledInt = 1
+		case "false", "0":
+			q.EnabledInt = 0
+		default:
+			return PageQuery{}, Validation("invalid_enabled_filter", "enabled filter must be true or false")
+		}
+	}
+	return q, nil
 }
 
 func isSlugStart(b byte) bool {

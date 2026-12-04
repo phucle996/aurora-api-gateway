@@ -20,8 +20,8 @@ func NewService(repo *Repository, reconciler notify.Triggerer) *Service {
 	return &Service{repo: repo, reconciler: reconciler}
 }
 
-func (s *Service) List(ctx context.Context) ([]SSL, error) {
-	return s.repo.List(ctx)
+func (s *Service) List(ctx context.Context, page httpx.PageQuery) ([]SSL, int, error) {
+	return s.repo.List(ctx, page)
 }
 
 func (s *Service) GetByID(ctx context.Context, id string) (*SSL, error) {
@@ -46,7 +46,7 @@ func (s *Service) Create(ctx context.Context, req UpsertRequest) (*SSL, error) {
 	return created, nil
 }
 
-func (s *Service) Upsert(ctx context.Context, id string, req UpsertRequest) (*SSL, bool, error) {
+func (s *Service) Upsert(ctx context.Context, id string, req UpsertRequest, expectedVersion *int64) (*SSL, bool, error) {
 	id = strings.TrimSpace(id)
 	existingKey := ""
 	if _, keyPEM, err := s.repo.GetByID(ctx, id); err == nil {
@@ -56,7 +56,7 @@ func (s *Service) Upsert(ctx context.Context, id string, req UpsertRequest) (*SS
 	if err != nil {
 		return nil, false, err
 	}
-	item, created, err := s.repo.Upsert(ctx, in)
+	item, created, err := s.repo.Upsert(ctx, in, expectedVersion)
 	if err != nil {
 		return nil, false, err
 	}
@@ -64,8 +64,8 @@ func (s *Service) Upsert(ctx context.Context, id string, req UpsertRequest) (*SS
 	return item, created, nil
 }
 
-func (s *Service) SetEnabled(ctx context.Context, id string, enabled bool) (*SSL, error) {
-	item, err := s.repo.SetEnabled(ctx, id, enabled)
+func (s *Service) SetEnabled(ctx context.Context, id string, enabled bool, expectedVersion *int64) (*SSL, error) {
+	item, err := s.repo.SetEnabled(ctx, id, enabled, expectedVersion)
 	if err != nil {
 		return nil, err
 	}

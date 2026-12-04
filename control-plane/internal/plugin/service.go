@@ -20,12 +20,12 @@ func NewService(repo *Repository, reconciler notify.Triggerer) *Service {
 	return &Service{repo: repo, reconciler: reconciler}
 }
 
-func (s *Service) List(ctx context.Context, phase string) ([]Plugin, error) {
+func (s *Service) List(ctx context.Context, page httpx.PageQuery, phase, kind string) ([]Plugin, int, error) {
 	p := strings.ToLower(strings.TrimSpace(phase))
 	if p != "" && p != PhaseIngress && p != PhaseEgress && p != PhaseBackground {
-		return nil, httpx.Validation("invalid_phase", "phase filter must be ingress, egress, or background")
+		return nil, 0, httpx.Validation("invalid_phase", "phase filter must be ingress, egress, or background")
 	}
-	return s.repo.List(ctx, p)
+	return s.repo.List(ctx, page, p, strings.TrimSpace(kind))
 }
 
 func (s *Service) GetByID(ctx context.Context, id string) (*Plugin, error) {
@@ -49,12 +49,12 @@ func (s *Service) Create(ctx context.Context, req UpsertRequest) (*Plugin, error
 	return item, nil
 }
 
-func (s *Service) Upsert(ctx context.Context, id string, req UpsertRequest) (*Plugin, bool, error) {
+func (s *Service) Upsert(ctx context.Context, id string, req UpsertRequest, expectedVersion *int64) (*Plugin, bool, error) {
 	in, err := validateUpsert(strings.TrimSpace(id), req)
 	if err != nil {
 		return nil, false, err
 	}
-	item, created, err := s.repo.Upsert(ctx, in)
+	item, created, err := s.repo.Upsert(ctx, in, expectedVersion)
 	if err != nil {
 		return nil, false, err
 	}
@@ -62,8 +62,8 @@ func (s *Service) Upsert(ctx context.Context, id string, req UpsertRequest) (*Pl
 	return item, created, nil
 }
 
-func (s *Service) SetEnabled(ctx context.Context, id string, enabled bool) (*Plugin, error) {
-	item, err := s.repo.SetEnabled(ctx, id, enabled)
+func (s *Service) SetEnabled(ctx context.Context, id string, enabled bool, expectedVersion *int64) (*Plugin, error) {
+	item, err := s.repo.SetEnabled(ctx, id, enabled, expectedVersion)
 	if err != nil {
 		return nil, err
 	}

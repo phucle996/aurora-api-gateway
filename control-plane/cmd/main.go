@@ -10,7 +10,10 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/phucle996/aurora-api-gateway/control-plane/internal/audit"
 	"github.com/phucle996/aurora-api-gateway/control-plane/internal/auth"
+	"github.com/phucle996/aurora-api-gateway/control-plane/internal/backup"
+	"github.com/phucle996/aurora-api-gateway/control-plane/internal/configops"
 	"github.com/phucle996/aurora-api-gateway/control-plane/internal/etp"
 	"github.com/phucle996/aurora-api-gateway/control-plane/internal/listener"
 	"github.com/phucle996/aurora-api-gateway/control-plane/internal/platform/config"
@@ -130,7 +133,18 @@ func newRouter(
 	syncGroup := api.Group("", auth.RequireSync(authSvc))
 	syncbranch.RegisterSyncRoutes(syncGroup, scheduler, syncRepo)
 
-	adminGroup := api.Group("", auth.RequireAdmin(authSvc))
+	auditRepo := audit.NewRepository(pools)
+	adminGroup := api.Group("", auth.RequireAdmin(authSvc), audit.Middleware(auditRepo, func(c *gin.Context) audit.Actor {
+		p, ok := auth.PrincipalFromContext(c)
+		if !ok {
+			return audit.Actor{}
+		}
+		name := p.Username
+		if name == "" {
+			name = p.Name
+		}
+		return audit.Actor{Type: p.Type, ID: p.ID, Name: name}
+	}))
 	auth.RegisterProtectedRoutes(adminGroup, authSvc)
 	ssl.RegisterRoutes(adminGroup, ssl.NewService(ssl.NewRepository(pools), scheduler))
 	upstream.RegisterRoutes(adminGroup, upstream.NewService(upstream.NewRepository(pools), scheduler))
@@ -139,6 +153,9 @@ func newRouter(
 	plugin.RegisterRoutes(adminGroup, plugin.NewService(plugin.NewRepository(pools), scheduler))
 	route.RegisterRoutes(adminGroup, route.NewService(route.NewRepository(pools), scheduler))
 	syncbranch.RegisterAdminRoutes(adminGroup, scheduler, syncRepo)
+	audit.RegisterRoutes(adminGroup, auditRepo)
+	configops.RegisterRoutes(adminGroup, configops.NewService(configops.NewRepository(pools), scheduler))
+	backup.RegisterRoutes(adminGroup, backup.NewService(backup.NewRepository(pools), scheduler))
 
 	return r
 }

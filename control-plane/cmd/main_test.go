@@ -656,3 +656,232 @@ func TestNativeTLSAndMTLS(t *testing.T) {
 		t.Fatalf("unexpected mTLS config: %v %v", mcfg, err)
 	}
 }
+
+func doReqWithHeaders(t *testing.T, h http.Handler, method, path, bearer string, headers map[string]string, body any) *httptest.ResponseRecorder {
+	t.Helper()
+	var buf bytes.Buffer
+	if body != nil {
+		if err := json.NewEncoder(&buf).Encode(body); err != nil {
+			t.Fatalf("encode json: %v", err)
+		}
+	}
+	req := httptest.NewRequest(method, path, &buf)
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if bearer != "" {
+		req.Header.Set("Authorization", "Bearer "+bearer)
+	}
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	return rec
+}
+
+func TestGroup2Operations(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	pools, err := db.Open(filepath.Join(t.TempDir(), "ops.db"))
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer func() { _ = pools.Close() }()
+
+	authSvc := auth.NewService(auth.NewRepository(pools), auth.Options{SessionTTL: time.Hour})
+	if err := authSvc.SeedBootstrapIfEmpty(context.Background(), "admin", "StrongPassword!123"); err != nil {
+		t.Fatalf("seed admin: %v", err)
+	}
+	syncRepo := syncbranch.NewRepository(pools)
+	scheduler := syncbranch.NewScheduler(syncRepo, 0)
+	router := newRouter(pools, authSvc, nil, scheduler, syncRepo)
+
+	loginRec := doReq(t, router, http.MethodPost, "/api/v1/auth/login", "", map[string]any{
+		"username": "admin",
+		"password": "StrongPassword!123",
+	})
+	var loginRes auth.LoginResponse
+	_ = json.Unmarshal(loginRec.Body.Bytes(), &loginRes)
+	tok := loginRes.Token
+
+	certPEM, keyPEM := generateTestCert(t, "ops.example.com")
+
+	// 1. Atomic declarative apply (replace)
+	applyPayload := map[string]any{
+		"mode": "replace",
+		"ssls": []map[string]any{
+			{"id": "ops-tls", "cert_pem": certPEM, "key_pem": keyPEM},
+		},
+		"upstreams": []map[string]any{
+			{"id": "up-a", "servers": []map[string]any{{"addr": "10.0.0.1:8080"}}},
+			{"id": "up-b", "servers": []map[string]any{{"addr": "10.0.0.2:8080"}}},
+		},
+		"listeners": []map[string]any{
+			{"id": "http-80", "bind": "0.0.0.0", "port": 8080, "protocol": "http"},
+			{"id": "https-443", "bind": "0.0.0.0", "port": 8443, "protocol": "https", "default_ssl_id": "ops-tls"},
+		},
+		"routes": []map[string]any{
+			{"id": "r-a", "host": "a.example.com", "path": "/", "listener_ids": []string{"http-80"}, "upstream_id": "up-a"},
+			{"id": "r-b", "host": "b.example.com", "path": "/", "listener_ids": []string{"https-443"}, "upstream_id": "up-b"},
+		},
+	}
+	rec := doReq(t, router, http.MethodPost, "/api/v1/config/apply", tok, applyPayload)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("config apply = %d: %s", rec.Code, rec.Body.String())
+	}
+	var applyResp struct {
+		Mode    string `json:"mode"`
+		Applied struct {
+			Upstreams int `json:"upstreams"`
+			Routes    int `json:"routes"`
+		} `json:"applied"`
+		Release struct {
+			Generation uint64 `json:"generation"`
+		} `json:"release"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &applyResp)
+	if applyResp.Applied.Upstreams != 2 || applyResp.Applied.Routes != 2 || applyResp.Release.Generation != 1 {
+		t.Fatalf("unexpected apply response: %+v", applyResp)
+	}
+
+	// Failed atomic apply (bad upstream ref) must roll back completely
+	badApply := doReq(t, router, http.MethodPost, "/api/v1/config/apply", tok, map[string]any{
+		"mode": "replace",
+		"routes": []map[string]any{
+			{"id": "broken", "host": "x.example.com", "path": "/", "upstream_id": "missing-up"},
+		},
+	})
+	if badApply.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on broken declarative apply, got %d: %s", badApply.Code, badApply.Body.String())
+	}
+	// Previous routes must remain intact after failed replace
+	if chk := doReq(t, router, http.MethodGet, "/api/v1/routes/r-a", tok, nil); chk.Code != http.StatusOK {
+		t.Fatalf("expected r-a intact after rolled-back apply, got %d", chk.Code)
+	}
+
+	// 2. Pagination & filters
+	pageRec := doReq(t, router, http.MethodGet, "/api/v1/routes?limit=1&offset=1", tok, nil)
+	if pageRec.Code != http.StatusOK {
+		t.Fatalf("paginated routes = %d: %s", pageRec.Code, pageRec.Body.String())
+	}
+	var pageResp struct {
+		Items  []map[string]any `json:"items"`
+		Total  int              `json:"total"`
+		Limit  int              `json:"limit"`
+		Offset int              `json:"offset"`
+	}
+	_ = json.Unmarshal(pageRec.Body.Bytes(), &pageResp)
+	if pageResp.Total != 2 || len(pageResp.Items) != 1 || pageResp.Limit != 1 || pageResp.Offset != 1 {
+		t.Fatalf("unexpected page response: %+v", pageResp)
+	}
+	hostRec := doReq(t, router, http.MethodGet, "/api/v1/routes?host=b.example.com", tok, nil)
+	_ = json.Unmarshal(hostRec.Body.Bytes(), &pageResp)
+	if pageResp.Total != 1 || len(pageResp.Items) != 1 {
+		t.Fatalf("unexpected host filter response: %+v", pageResp)
+	}
+
+	// 3. Optimistic locking via ETag / If-Match
+	getR := doReq(t, router, http.MethodGet, "/api/v1/routes/r-a", tok, nil)
+	etag := getR.Header().Get("ETag")
+	if etag != `"1"` {
+		t.Fatalf("expected ETag \"1\", got %q", etag)
+	}
+	stalePatch := doReqWithHeaders(t, router, http.MethodPatch, "/api/v1/routes/r-a/enabled", tok,
+		map[string]string{"If-Match": `"99"`}, map[string]any{"enabled": false})
+	if stalePatch.Code != http.StatusPreconditionFailed {
+		t.Fatalf("expected 412 for stale If-Match, got %d: %s", stalePatch.Code, stalePatch.Body.String())
+	}
+	okPatch := doReqWithHeaders(t, router, http.MethodPatch, "/api/v1/routes/r-a/enabled", tok,
+		map[string]string{"If-Match": `"1"`}, map[string]any{"enabled": false})
+	if okPatch.Code != http.StatusOK || okPatch.Header().Get("ETag") != `"2"` {
+		t.Fatalf("expected 200 ETag \"2\", got %d etag=%q", okPatch.Code, okPatch.Header().Get("ETag"))
+	}
+
+	// 4. Declarative export (redacted vs include_secrets)
+	expDefault := doReq(t, router, http.MethodGet, "/api/v1/config/export", tok, nil)
+	if expDefault.Code != http.StatusOK {
+		t.Fatalf("export default = %d: %s", expDefault.Code, expDefault.Body.String())
+	}
+	var expDoc struct {
+		SSLs []struct {
+			ID     string `json:"id"`
+			KeyPEM string `json:"key_pem"`
+		} `json:"ssls"`
+	}
+	_ = json.Unmarshal(expDefault.Body.Bytes(), &expDoc)
+	if len(expDoc.SSLs) != 1 || expDoc.SSLs[0].KeyPEM != "" {
+		t.Fatalf("expected redacted key_pem in default export, got %+v", expDoc.SSLs)
+	}
+
+	expFull := doReq(t, router, http.MethodGet, "/api/v1/config/export?include_secrets=true", tok, nil)
+	_ = json.Unmarshal(expFull.Body.Bytes(), &expDoc)
+	if len(expDoc.SSLs) != 1 || expDoc.SSLs[0].KeyPEM == "" {
+		t.Fatalf("expected key_pem present with include_secrets=true")
+	}
+
+	// 5. SQLite backup download & verified restore
+	dlRec := doReq(t, router, http.MethodGet, "/api/v1/backup/download", tok, nil)
+	if dlRec.Code != http.StatusOK || dlRec.Body.Len() < 4096 {
+		t.Fatalf("backup download = %d len=%d", dlRec.Code, dlRec.Body.Len())
+	}
+	backupBytes := append([]byte(nil), dlRec.Body.Bytes()...)
+
+	// Mutate state after backup (delete route r-b)
+	if del := doReq(t, router, http.MethodDelete, "/api/v1/routes/r-b", tok, nil); del.Code != http.StatusNoContent {
+		t.Fatalf("delete r-b = %d", del.Code)
+	}
+	if _, err := scheduler.ReconcileNow(context.Background()); err != nil {
+		t.Fatalf("reconcile after delete: %v", err)
+	}
+
+	// Invalid backup payload rejected with 400
+	badRestoreReq := httptest.NewRequest(http.MethodPost, "/api/v1/backup/restore", bytes.NewBufferString("not-a-sqlite-db"))
+	badRestoreReq.Header.Set("Authorization", "Bearer "+tok)
+	badRestoreRec := httptest.NewRecorder()
+	router.ServeHTTP(badRestoreRec, badRestoreReq)
+	if badRestoreRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid backup upload, got %d", badRestoreRec.Code)
+	}
+
+	// Valid backup restore brings r-b back and bumps generation monotonically
+	restoreReq := httptest.NewRequest(http.MethodPost, "/api/v1/backup/restore", bytes.NewReader(backupBytes))
+	restoreReq.Header.Set("Authorization", "Bearer "+tok)
+	restoreRec := httptest.NewRecorder()
+	router.ServeHTTP(restoreRec, restoreReq)
+	if restoreRec.Code != http.StatusOK {
+		t.Fatalf("backup restore = %d: %s", restoreRec.Code, restoreRec.Body.String())
+	}
+	var restoreResp struct {
+		Restored struct {
+			Routes int `json:"routes"`
+		} `json:"restored"`
+		Release struct {
+			Generation uint64 `json:"generation"`
+		} `json:"release"`
+	}
+	_ = json.Unmarshal(restoreRec.Body.Bytes(), &restoreResp)
+	if restoreResp.Restored.Routes != 2 || restoreResp.Release.Generation < 3 {
+		t.Fatalf("unexpected restore response: %+v", restoreResp)
+	}
+	if chk := doReq(t, router, http.MethodGet, "/api/v1/routes/r-b", tok, nil); chk.Code != http.StatusOK {
+		t.Fatalf("expected r-b restored, got %d", chk.Code)
+	}
+
+	// 6. Audit logs captured all admin mutations
+	auditRec := doReq(t, router, http.MethodGet, "/api/v1/audit/logs?resource=routes&actor=admin", tok, nil)
+	if auditRec.Code != http.StatusOK {
+		t.Fatalf("audit logs = %d: %s", auditRec.Code, auditRec.Body.String())
+	}
+	var auditResp struct {
+		Items []struct {
+			ActorName string `json:"actor_name"`
+			Resource  string `json:"resource"`
+			Method    string `json:"method"`
+		} `json:"items"`
+		Total int `json:"total"`
+	}
+	_ = json.Unmarshal(auditRec.Body.Bytes(), &auditResp)
+	if auditResp.Total < 3 || len(auditResp.Items) < 3 {
+		t.Fatalf("expected >=3 route audit entries, got total=%d len=%d", auditResp.Total, len(auditResp.Items))
+	}
+}

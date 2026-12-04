@@ -20,8 +20,12 @@ func NewService(repo *Repository, reconciler notify.Triggerer) *Service {
 	return &Service{repo: repo, reconciler: reconciler}
 }
 
-func (s *Service) List(ctx context.Context) ([]Listener, error) {
-	return s.repo.List(ctx)
+func (s *Service) List(ctx context.Context, page httpx.PageQuery, protocol string) ([]Listener, int, error) {
+	p := strings.ToLower(strings.TrimSpace(protocol))
+	if p != "" && p != "http" && p != "https" && p != "tcp" && p != "udp" {
+		return nil, 0, httpx.Validation("invalid_protocol", "protocol filter must be http, https, tcp, or udp")
+	}
+	return s.repo.List(ctx, page, p)
 }
 
 func (s *Service) GetByID(ctx context.Context, id string) (*Listener, error) {
@@ -45,12 +49,12 @@ func (s *Service) Create(ctx context.Context, req UpsertRequest) (*Listener, err
 	return item, nil
 }
 
-func (s *Service) Upsert(ctx context.Context, id string, req UpsertRequest) (*Listener, bool, error) {
+func (s *Service) Upsert(ctx context.Context, id string, req UpsertRequest, expectedVersion *int64) (*Listener, bool, error) {
 	in, err := validateUpsert(strings.TrimSpace(id), req)
 	if err != nil {
 		return nil, false, err
 	}
-	item, created, err := s.repo.Upsert(ctx, in)
+	item, created, err := s.repo.Upsert(ctx, in, expectedVersion)
 	if err != nil {
 		return nil, false, err
 	}
@@ -58,8 +62,8 @@ func (s *Service) Upsert(ctx context.Context, id string, req UpsertRequest) (*Li
 	return item, created, nil
 }
 
-func (s *Service) SetEnabled(ctx context.Context, id string, enabled bool) (*Listener, error) {
-	item, err := s.repo.SetEnabled(ctx, id, enabled)
+func (s *Service) SetEnabled(ctx context.Context, id string, enabled bool, expectedVersion *int64) (*Listener, error) {
+	item, err := s.repo.SetEnabled(ctx, id, enabled, expectedVersion)
 	if err != nil {
 		return nil, err
 	}

@@ -16,12 +16,17 @@ func newHandler(svc *Service) *handler {
 }
 
 func (h *handler) list(c *gin.Context) {
-	items, err := h.svc.List(c.Request.Context())
+	page, err := httpx.ParsePageQuery(c)
 	if err != nil {
 		httpx.WriteError(c, err)
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"items": items, "total": len(items)})
+	items, total, err := h.svc.List(c.Request.Context(), page, c.Query("host"))
+	if err != nil {
+		httpx.WriteError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"items": items, "total": total, "limit": page.Limit, "offset": page.Offset})
 }
 
 func (h *handler) create(c *gin.Context) {
@@ -35,6 +40,7 @@ func (h *handler) create(c *gin.Context) {
 		httpx.WriteError(c, err)
 		return
 	}
+	httpx.SetVersionETag(c, item.Version)
 	c.JSON(http.StatusCreated, item)
 }
 
@@ -44,16 +50,22 @@ func (h *handler) getByID(c *gin.Context) {
 		httpx.WriteError(c, err)
 		return
 	}
+	httpx.SetVersionETag(c, item.Version)
 	c.JSON(http.StatusOK, item)
 }
 
 func (h *handler) upsert(c *gin.Context) {
+	expectedVer, err := httpx.ParseIfMatchVersion(c)
+	if err != nil {
+		httpx.WriteError(c, err)
+		return
+	}
 	var req UpsertRequest
 	if err := httpx.BindJSON(c, &req); err != nil {
 		httpx.WriteError(c, err)
 		return
 	}
-	item, created, err := h.svc.Upsert(c.Request.Context(), c.Param("id"), req)
+	item, created, err := h.svc.Upsert(c.Request.Context(), c.Param("id"), req, expectedVer)
 	if err != nil {
 		httpx.WriteError(c, err)
 		return
@@ -62,20 +74,27 @@ func (h *handler) upsert(c *gin.Context) {
 	if created {
 		status = http.StatusCreated
 	}
+	httpx.SetVersionETag(c, item.Version)
 	c.JSON(status, item)
 }
 
 func (h *handler) setEnabled(c *gin.Context) {
+	expectedVer, err := httpx.ParseIfMatchVersion(c)
+	if err != nil {
+		httpx.WriteError(c, err)
+		return
+	}
 	var req ToggleRequest
 	if err := httpx.BindJSON(c, &req); err != nil {
 		httpx.WriteError(c, err)
 		return
 	}
-	item, err := h.svc.SetEnabled(c.Request.Context(), c.Param("id"), req.Enabled)
+	item, err := h.svc.SetEnabled(c.Request.Context(), c.Param("id"), req.Enabled, expectedVer)
 	if err != nil {
 		httpx.WriteError(c, err)
 		return
 	}
+	httpx.SetVersionETag(c, item.Version)
 	c.JSON(http.StatusOK, item)
 }
 

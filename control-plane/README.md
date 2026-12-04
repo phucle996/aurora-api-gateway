@@ -1,0 +1,123 @@
+# Aurora Control Plane
+
+Go + Gin + SQLite (WAL) configuration authority for Aurora API Gateway. Compiles six object domains into immutable **Spec v5** releases served over HTTP(S) with Brotli compression and ETag/`304 Not Modified` caching.
+
+Dataplanes are strictly stateless: `aurora-control-worker` polls `/api/v1/sync/spec` using a `sync`-scoped token and reports apply outcomes to `/api/v1/sync/spec/report`. The Control Plane stores no per-node inventory or node-local state.
+
+## Architecture
+
+Each domain is an isolated vertical slice under `internal/<branch>/` with a dedicated `route.go` route table, `handler.go` handlers, `service.go` workflow logic, `validate.go` fail-fast validation, and CTE-first SQLite queries in `repo.go`.
+
+```text
+Admin API (RequireAdmin + Audit)         Dataplane Sync API (RequireSync)
+  |-- ssl / upstream / etp                 |-- GET  /api/v1/sync/spec (Brotli + ETag/304)
+  |-- listener / plugin / route            '-> POST /api/v1/sync/spec/report
+  |-- config (export / apply)
+  |-- backup (VACUUM / ATTACH restore)           ^
+  |-- sync (releases / rollback / validate)      |
+  '-> audit (logs)                               |
+          |                                      |
+          '--> SQLite WAL --> SyncScheduler (Spec v5 + monotonic generation)
+```
+
+## Build & Run
+
+```bash
+make controller
+./build/bin/aurora-controller
+```
+
+### Environment Variables
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `AURORA_CP_ADDR` | `:8080` | HTTP/HTTPS listen address |
+| `AURORA_CP_DB_PATH` | `./data/control-plane.db` | SQLite database path (WAL enabled automatically) |
+| `AURORA_CP_SYNC_DEBOUNCE_MS` | `50` | Reconcile debounce window in ms (`0..10000`) |
+| `GIN_MODE` | `release` | Gin runtime mode |
+| `AURORA_ADMIN_TOKEN_FILE` | *(empty)* | File containing static `admin` Bearer token |
+| `AURORA_SYNC_TOKEN_FILE` | *(empty)* | File containing static `sync`-only Bearer token for dataplanes |
+| `AURORA_ADMIN_USER` | *(empty)* | Optional bootstrap admin username (seeded only when `users` is empty) |
+| `AURORA_ADMIN_PASSWORD` | *(empty)* | Optional bootstrap admin password (`>= 12` chars; hashed with Argon2id) |
+| `AURORA_CP_SESSION_TTL_HOURS` | `24` | Login session TTL (`1..720`) |
+| `AURORA_CP_COOKIE_SECURE` | `true` when TLS enabled | `Secure` flag on `aurora_session` cookie |
+| `AURORA_CP_TLS_CERT_FILE` | *(empty)* | Server TLS certificate PEM (must pair with key) |
+| `AURORA_CP_TLS_KEY_FILE` | *(empty)* | Server TLS private key PEM (TLS 1.2 minimum) |
+| `AURORA_CP_TLS_CLIENT_CA_FILE` | *(empty)* | Client CA bundle PEM; enables mandatory mTLS |
+
+## Authentication & Concurrency
+
+- **Scopes**: `admin` (full control plane access) and `sync` (`/api/v1/sync/spec` and `/api/v1/sync/spec/report` only).
+- **Credentials**: `Authorization: Bearer <token>` or `aurora_session` HttpOnly cookie (cookie mutations enforce `Origin`/`Sec-Fetch-Site` CSRF checks). Query-string tokens are rejected.
+- **Optimistic Locking**: `GET`, `POST`, `PUT`, and `PATCH .../enabled` on the six core objects return `ETag: "<version>"`. Sending `If-Match: "<version>"` on `PUT` or `PATCH .../enabled` returns `412 Precondition Failed` on version drift.
+- **Pagination & Filters**: All six list endpoints and `/api/v1/audit/logs` accept `?limit=1..500&offset=0..N`. Object lists also accept `?enabled=true|false`, plus `?kind=` (`etps`, `plugins`), `?protocol=` (`listeners`), `?phase=` (`plugins`), and `?host=` (`routes`).
+
+## HTTP API Reference
+
+### Health (Public)
+- `GET /healthz` — liveness probe
+- `GET /readyz` — SQLite readiness probe
+
+### Auth
+- `GET /api/v1/auth/status` — check whether initial admin bootstrap is required
+- `POST /api/v1/auth/bootstrap` — create the first admin user (only when `users` is empty)
+- `POST /api/v1/auth/login` — authenticate with username/password (rate-limited: 5 req/min/IP)
+- `GET /api/v1/auth/me` *(admin)* — current principal
+- `POST /api/v1/auth/logout` *(admin)* — revoke active session
+- `POST /api/v1/auth/password` *(admin)* — change password (revokes existing sessions)
+- `GET /api/v1/auth/tokens`, `POST /api/v1/auth/tokens`, `DELETE /api/v1/auth/tokens/:id` *(admin)* — manage revocable `admin`/`sync` API tokens
+
+### Core Objects *(admin)*
+Each object supports `GET /`, `POST /`, `GET /:id`, `PUT /:id`, `PATCH /:id/enabled`, `DELETE /:id`:
+- `/api/v1/ssls` — TLS certificates, SNIs, client-CA mTLS (private keys never returned in API responses)
+- `/api/v1/upstreams` — backend server pools, balancing algorithm, keepalive, origin TLS/mTLS
+- `/api/v1/etps` + `GET /api/v1/etps/catalog` — 28 External Transport Provider kinds (`plain`/`tls`/`mtls`/`start_tls`)
+- `/api/v1/listeners` — L7 (`http`/`https`, HTTP/2, HTTP/3) and L4 (`tcp`/`udp`, ACLs, upstream or direct endpoint)
+- `/api/v1/plugins` + `GET /api/v1/plugins/catalog` — 32 validated plugins across `ingress`, `egress`, and `background` phases
+- `/api/v1/routes` — L7 routing rules binding listeners, upstreams, and ordered ingress/egress plugin chains
+
+### Sync & Releases
+- `GET /api/v1/sync/spec` *(sync)* — active Spec v5 (`?current_hash=<sha256>` returns `304`; honors `Accept-Encoding: br`)
+- `POST /api/v1/sync/spec/report` *(sync)* — persist dataplane apply report
+- `GET /api/v1/sync/status` *(admin)* — active release digest/generation and recent reports
+- `POST /api/v1/sync/validate` *(admin)* — dry-run Spec v5 compile check
+- `POST /api/v1/sync/reconcile` *(admin)* — force immediate compile/publish
+- `GET /api/v1/sync/releases` *(admin)* — list release history
+- `GET /api/v1/sync/releases/:generation` *(admin)* — inspect release metadata and Spec v5 document
+- `POST /api/v1/sync/releases/:generation/rollback` *(admin)* — restore object state from a prior release and publish a new monotonic generation
+
+### Operations *(admin)*
+- `GET /api/v1/config/export` — consistent JSON export of all 6 object collections (`?include_secrets=true` includes private keys; default redacts them)
+- `POST /api/v1/config/apply` — atomic single-transaction bulk apply (`mode: "merge" | "replace"`) with full schema, cross-reference, and port-conflict verification plus immediate reconcile
+- `GET /api/v1/backup/download` — consistent SQLite snapshot created via `VACUUM INTO`
+- `POST /api/v1/backup/restore` — verified SQLite restore (`<= 64 MiB`, `PRAGMA integrity_check`, `ATTACH DATABASE` copy inside one transaction without replacing live WAL file descriptors, preserves auth/audit/monotonic generations, reconciles immediately)
+- `GET /api/v1/audit/logs` — query recent admin mutations (`?resource=&actor=&limit=&offset=`, retains latest 2000 rows)
+
+## Quickstart (`curl`)
+
+```bash
+export CP="http://127.0.0.1:8080"
+
+# 1. Bootstrap first admin user and capture Bearer token
+TOKEN=$(curl -sS -X POST "$CP/api/v1/auth/bootstrap" \
+  -H "Content-Type: application/json" \
+  -d '{"username":"admin","password":"ChangeMe-StrongPass123!"}' | jq -r .token)
+
+# 2. Mint a scoped sync token for aurora-control-worker
+SYNC_TOKEN=$(curl -sS -X POST "$CP/api/v1/auth/tokens" \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"name":"edge-gw","scope":"sync"}' | jq -r .token)
+
+# 3. Declaratively apply an upstream, HTTP listener, and route atomically
+curl -sS -X POST "$CP/api/v1/config/apply" \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{
+    "mode": "replace",
+    "upstreams": [{"id":"backend","servers":[{"addr":"127.0.0.1:9000"}]}],
+    "listeners": [{"id":"http_8081","bind":"0.0.0.0","port":8081,"protocol":"http"}],
+    "routes": [{"id":"api_root","host":"*","path":"/","listener_ids":["http_8081"],"upstream_id":"backend"}]
+  }' | jq
+
+# 4. Pull Spec v5 as the dataplane worker
+curl -sS "$CP/api/v1/sync/spec" -H "Authorization: Bearer $SYNC_TOKEN" | jq '{version,generation,routes:(.routes|length)}'
+```
