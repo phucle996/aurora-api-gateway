@@ -5,6 +5,7 @@ use crate::capability::{Direction, PluginCapability, SupportedProtocols};
 use crate::error::PluginError;
 use crate::task::TaskHandle;
 
+pub(crate) mod bind;
 pub mod health_probe;
 pub mod log_exporter;
 pub mod metrics_exporter;

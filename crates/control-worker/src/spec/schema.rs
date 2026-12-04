@@ -20,6 +20,32 @@ fn default_max_compress_bytes() -> u32 {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct ListenerSpec {
+    pub id: String,
+    #[serde(default = "default_bind")]
+    pub bind: String,
+    pub port: u16,
+    #[serde(default = "default_http_protocol")]
+    pub protocol: String,
+    #[serde(default)]
+    pub http2: bool,
+    #[serde(default)]
+    pub http3: bool,
+    #[serde(default)]
+    pub proxy_protocol: bool,
+    #[serde(default)]
+    pub default_ssl_id: String,
+}
+
+fn default_bind() -> String {
+    "0.0.0.0".to_string()
+}
+
+fn default_http_protocol() -> String {
+    "http".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct SpecRouteConfig {
     pub name: String,
     pub host: String,
@@ -47,6 +73,8 @@ pub struct Spec {
     pub generation: u64,
 
     // --- NGINX OS Infrastructure ---
+    #[serde(default)]
+    pub listeners: Vec<ListenerSpec>,
     #[serde(default)]
     pub upstreams: Vec<UpstreamSpec>,
     #[serde(default)]

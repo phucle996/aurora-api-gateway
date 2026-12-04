@@ -8,6 +8,10 @@ use tracing::info;
 pub struct UpstreamSpec {
     pub name: String,
     #[serde(default)]
+    pub algorithm: String,
+    #[serde(default)]
+    pub keepalive: u32,
+    #[serde(default)]
     pub servers: Vec<UpstreamServerSpec>,
 }
 
@@ -16,6 +20,12 @@ pub struct UpstreamServerSpec {
     pub addr: String,
     #[serde(default = "default_weight")]
     pub weight: u32,
+    #[serde(default)]
+    pub max_fails: Option<u32>,
+    #[serde(default)]
+    pub fail_timeout: Option<String>,
+    #[serde(default)]
+    pub backup: bool,
 }
 
 fn default_weight() -> u32 {
@@ -35,15 +45,34 @@ pub fn generate_upstreams_conf(upstreams: &[UpstreamSpec], raw_override: Option<
     for up in upstreams {
         buf.push_str(&format!("upstream {} {{\n", up.name));
         buf.push_str(&format!("    zone aurora_http_{} 64k;\n", up.name));
+        if up.algorithm == "least_conn" {
+            buf.push_str("    least_conn;\n");
+        } else if up.algorithm == "ip_hash" {
+            buf.push_str("    ip_hash;\n");
+        }
         for s in &up.servers {
             let addr_trimmed = s.addr.trim();
             let is_ip = addr_trimmed.parse::<std::net::SocketAddr>().is_ok()
                 || addr_trimmed.parse::<std::net::IpAddr>().is_ok();
             let resolve_flag = if is_ip { "" } else { " resolve" };
-            buf.push_str(&format!(
-                "    server {} weight={}{};\n",
-                addr_trimmed, s.weight, resolve_flag
-            ));
+            buf.push_str(&format!("    server {} weight={}", addr_trimmed, s.weight));
+            if let Some(mf) = s.max_fails
+                && mf > 0
+            {
+                buf.push_str(&format!(" max_fails={mf}"));
+            }
+            if let Some(ref ft) = s.fail_timeout
+                && !ft.trim().is_empty()
+            {
+                buf.push_str(&format!(" fail_timeout={}", ft.trim()));
+            }
+            if s.backup {
+                buf.push_str(" backup");
+            }
+            buf.push_str(&format!("{resolve_flag};\n"));
+        }
+        if up.keepalive > 0 {
+            buf.push_str(&format!("    keepalive {};\n", up.keepalive));
         }
         buf.push_str("}\n");
     }
@@ -88,12 +117,15 @@ mod tests {
                 UpstreamServerSpec {
                     addr: "10.0.0.1:8080".to_string(),
                     weight: 3,
+                    ..Default::default()
                 },
                 UpstreamServerSpec {
                     addr: "10.0.0.2:8080".to_string(),
                     weight: 1,
+                    ..Default::default()
                 },
             ],
+            ..Default::default()
         }];
         let conf = generate_upstreams_conf(&upstreams, None);
         assert!(conf.contains("upstream backend_api {"));
@@ -109,7 +141,9 @@ mod tests {
             servers: vec![UpstreamServerSpec {
                 addr: "[::1]:8080".to_string(),
                 weight: 1,
+                ..Default::default()
             }],
+            ..Default::default()
         }];
         let conf = generate_upstreams_conf(&upstreams, None);
         assert!(

@@ -97,7 +97,9 @@ async fn test_publish_rejects_invalid_plugin_config_before_shm() {
             servers: vec![UpstreamServerSpec {
                 addr: "127.0.0.1:80".into(),
                 weight: 1,
+                ..Default::default()
             }],
+            ..Default::default()
         }],
         routing: RoutingSpec {
             domains: vec![DomainRoutingSpec {
@@ -197,6 +199,89 @@ async fn proof_cw_bug_origin_tls_ca_collision_isolated() {
     assert!(routing_dir.join("origin-tls").join(&alpha_file).exists());
     assert!(routing_dir.join("origin-tls").join(&beta_file).exists());
     assert!(conf.contains(&alpha_file) && conf.contains(&beta_file));
+
+    let _ = fs::remove_dir_all(base);
+}
+
+#[tokio::test]
+async fn materialize_spec_v5_listeners_and_l4() {
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let base = std::env::temp_dir().join(format!("aurora-cw-lis-{unique}"));
+    let policy_dir = base.join("policy");
+    let routing_dir = base.join("routing");
+    fs::create_dir_all(&policy_dir).unwrap();
+    fs::create_dir_all(&routing_dir).unwrap();
+
+    let spec_json = serde_json::json!({
+        "version": 5,
+        "release_id": 3,
+        "generation": 3,
+        "listeners": [
+            {
+                "id": "http-8080",
+                "bind": "0.0.0.0",
+                "port": 8080,
+                "protocol": "http",
+                "http2": false,
+                "http3": false,
+                "proxy_protocol": true
+            }
+        ],
+        "upstreams": [{
+            "name": "orders_api",
+            "algorithm": "least_conn",
+            "keepalive": 64,
+            "servers": [{"addr": "10.0.0.10:8080", "weight": 2, "max_fails": 3, "fail_timeout": "10s"}]
+        }],
+        "routing": {
+            "domains": [{
+                "host": "api.example.com",
+                "locations": [{
+                    "name": "orders-v1",
+                    "path": "/orders",
+                    "upstream": "orders_api",
+                    "listener_ids": ["http-8080"]
+                }]
+            }]
+        },
+        "l4": {
+            "upstreams": [{
+                "name": "pg_pool",
+                "protocol": "tcp",
+                "algorithm": "round_robin",
+                "servers": [{"addr": "10.0.0.20:5432", "weight": 1}]
+            }],
+            "services": [{
+                "name": "pg-l4",
+                "protocol": "tcp",
+                "listen_port": 15432,
+                "forward_target_type": "upstream",
+                "upstream": "pg_pool",
+                "enabled": true
+            }]
+        }
+    });
+
+    let spec = Spec::parse_json(&spec_json.to_string()).unwrap();
+    materialize_nginx_configs(&spec, &policy_dir, &routing_dir)
+        .await
+        .unwrap();
+
+    let up_conf = fs::read_to_string(policy_dir.join("active-upstreams.conf")).unwrap();
+    assert!(up_conf.contains("least_conn;"));
+    assert!(up_conf.contains("keepalive 64;"));
+    assert!(up_conf.contains("server 10.0.0.10:8080 weight=2 max_fails=3 fail_timeout=10s;"));
+
+    let rt_conf = fs::read_to_string(routing_dir.join("active-domain-routing.conf")).unwrap();
+    assert!(rt_conf.contains("listen 8080 proxy_protocol;"));
+    assert!(!rt_conf.contains("listen 80;"));
+
+    let l4_conf = fs::read_to_string(routing_dir.join("active-l4-streams.conf")).unwrap();
+    assert!(l4_conf.contains("server 10.0.0.20:5432;"));
+    assert!(!l4_conf.contains("10.0.0.20:5432 resolve;"));
 
     let _ = fs::remove_dir_all(base);
 }

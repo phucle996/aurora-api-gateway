@@ -13,7 +13,7 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::WebPkiClientVerifier;
 use base64::prelude::*;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpStream;
 use tokio::sync::{Semaphore, watch};
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::server::TlsStream;
@@ -280,12 +280,18 @@ impl PrometheusExporter {
         self: Arc<Self>,
         mut shutdown_rx: watch::Receiver<bool>,
     ) -> Result<(), PluginError> {
-        let listener = TcpListener::bind(self.listen_addr).await.map_err(|e| {
-            PluginError::Config(format!(
-                "Failed to bind metrics exporter listener '{}': {e}",
-                self.listen_addr
-            ))
-        })?;
+        let Some(listener) =
+            crate::background::bind::bind_reloadable_listener(self.listen_addr, &mut shutdown_rx)
+                .await
+                .map_err(|e| {
+                    PluginError::Config(format!(
+                        "Failed to bind metrics exporter listener '{}': {e}",
+                        self.listen_addr
+                    ))
+                })?
+        else {
+            return Ok(());
+        };
 
         tracing::info!(
             listen = %self.listen_addr,

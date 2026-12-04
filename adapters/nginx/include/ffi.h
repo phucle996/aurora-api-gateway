@@ -245,6 +245,7 @@ uint32_t aurora_abi_version(void);
 uint32_t aurora_master_init(uint32_t worker_count);
 void     aurora_master_exit(void);
 uint32_t aurora_process_init(uint32_t worker_id);
+void     aurora_process_begin_shutdown(void);
 void     aurora_process_exit(void);
 void     aurora_policy_sync(void);
 uint64_t aurora_policy_generation(void);

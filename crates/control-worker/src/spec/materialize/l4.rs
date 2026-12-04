@@ -135,7 +135,14 @@ pub fn generate_l4_streams_conf(l4: &Option<L4Spec>) -> Result<String, String> {
             if s.backup {
                 buf.push_str(" backup");
             }
-            buf.push_str(" resolve;\n");
+            let addr_trimmed = s.addr.trim();
+            let is_ip = addr_trimmed.parse::<std::net::SocketAddr>().is_ok()
+                || addr_trimmed.parse::<std::net::IpAddr>().is_ok();
+            if is_ip {
+                buf.push_str(";\n");
+            } else {
+                buf.push_str(" resolve;\n");
+            }
         }
         buf.push_str("}\n\n");
     }

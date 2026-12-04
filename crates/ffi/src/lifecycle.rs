@@ -336,6 +336,14 @@ pub extern "C" fn aurora_process_init(worker_id: u32) -> u32 {
 
 #[cold]
 #[unsafe(no_mangle)]
+pub extern "C" fn aurora_process_begin_shutdown() {
+    if let Some(ctrl) = SHADOW_CTRL.lock().as_ref() {
+        let _ = ctrl.shutdown_tx.send(true);
+    }
+}
+
+#[cold]
+#[unsafe(no_mangle)]
 pub extern "C" fn aurora_process_exit() {
     let new_epoch = {
         let mut active = ACTIVE_SPACE.write();

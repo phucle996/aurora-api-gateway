@@ -63,11 +63,13 @@ ngx_module_t ngx_http_gateway_module = {
 };
 
 static AURORA_COLD void policy_sync_timer_handler(ngx_event_t *ev) {
+  if (ngx_exiting || ngx_quit || ngx_terminate) {
+    aurora_process_begin_shutdown();
+    return;
+  }
   ngx_http_gateway_sync_clock();
   aurora_policy_sync();
-  if (!ngx_exiting && !ngx_terminate) {
-    ngx_add_timer(ev, 50);
-  }
+  ngx_add_timer(ev, 50);
 }
 
 static void *ngx_http_gateway_create_loc_conf(ngx_conf_t *cf) {

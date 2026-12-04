@@ -91,10 +91,24 @@ pub(crate) fn origin_tls_client_filenames(
 
 /// Validates every spec string interpolated into NGINX config or file paths before disk writes.
 pub fn validate_spec_nginx_safety(spec: &Spec) -> Result<(), String> {
+    for lis in &spec.listeners {
+        validate_nginx_token("listener.id", lis.id.trim())?;
+        if !lis.bind.trim().is_empty() {
+            validate_nginx_token("listener.bind", lis.bind.trim())?;
+        }
+        if !lis.default_ssl_id.trim().is_empty() {
+            validate_path_component("listener.default_ssl_id", lis.default_ssl_id.trim())?;
+        }
+    }
     for up in &spec.upstreams {
         validate_path_component("upstream.name", up.name.trim())?;
         for s in &up.servers {
             validate_nginx_token("upstream.server.addr", s.addr.trim())?;
+            if let Some(ref ft) = s.fail_timeout
+                && !ft.trim().is_empty()
+            {
+                validate_nginx_token("upstream.server.fail_timeout", ft.trim())?;
+            }
         }
     }
     for cert in &spec.certificates {

@@ -10,7 +10,6 @@ use std::time::Duration;
 
 use serde::{Deserialize, Deserializer, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 
@@ -390,12 +389,18 @@ impl HealthProbePlugin {
         self: Arc<Self>,
         mut shutdown: watch::Receiver<bool>,
     ) -> Result<(), PluginError> {
-        let listener = TcpListener::bind(self.config.listen_addr).await.map_err(|e| {
-            PluginError::Config(format!(
-                "Failed to bind health probe management socket for {}: {e}",
-                self.config.listen_addr
-            ))
-        })?;
+        let Some(listener) =
+            crate::background::bind::bind_reloadable_listener(self.config.listen_addr, &mut shutdown)
+                .await
+                .map_err(|e| {
+                    PluginError::Config(format!(
+                        "Failed to bind health probe management socket for {}: {e}",
+                        self.config.listen_addr
+                    ))
+                })?
+        else {
+            return Ok(());
+        };
 
         tracing::info!(
             addr = %self.config.listen_addr,

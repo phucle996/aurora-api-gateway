@@ -32,6 +32,8 @@ pub struct LocationRoutingSpec {
     #[serde(default)]
     pub priority: i32,
     #[serde(default)]
+    pub listener_ids: Vec<String>,
+    #[serde(default)]
     pub ingress: Vec<String>,
     #[serde(default)]
     pub egress: Vec<String>,
@@ -124,6 +126,8 @@ pub fn generate_domain_routing_conf(spec: &Spec, routing_dir: &Path) -> String {
     }
 
     let mut is_first_quic = true;
+    let mut used_quic_ports: std::collections::HashSet<(String, u16)> =
+        std::collections::HashSet::new();
     for (host, locations) in host_map {
         // Deduplicate identical paths deterministically within the same host, preserving highest priority.
         let mut path_map: BTreeMap<String, LocationRoutingSpec> = BTreeMap::new();
@@ -148,6 +152,17 @@ pub fn generate_domain_routing_conf(spec: &Spec, routing_dir: &Path) -> String {
 
         let matched_cert = find_matching_certificate(&spec.certificates, &host);
         let s_name = if host == "*" { "_" } else { host.as_str() };
+
+        if !spec.listeners.is_empty() {
+            let mut ctx = ListenerRenderCtx {
+                spec,
+                certs_dir: &certs_dir,
+                routing_dir,
+                used_quic_ports: &mut used_quic_ports,
+            };
+            render_listener_servers(&mut buf, &mut ctx, s_name, &deduped, matched_cert);
+            continue;
+        }
 
         // 1. HTTP Server Block
         buf.push_str(&format!(
@@ -195,6 +210,124 @@ pub fn generate_domain_routing_conf(spec: &Spec, routing_dir: &Path) -> String {
     }
 
     buf
+}
+
+struct ListenerRenderCtx<'a> {
+    spec: &'a Spec,
+    certs_dir: &'a Path,
+    routing_dir: &'a Path,
+    used_quic_ports: &'a mut std::collections::HashSet<(String, u16)>,
+}
+
+fn format_listen_addr(bind: &str, port: u16) -> String {
+    let b = bind.trim();
+    if b.is_empty() || b == "0.0.0.0" {
+        return port.to_string();
+    }
+    if b.contains(':') && !b.starts_with('[') {
+        return format!("[{b}]:{port}");
+    }
+    format!("{b}:{port}")
+}
+
+fn render_listener_servers(
+    buf: &mut String,
+    ctx: &mut ListenerRenderCtx<'_>,
+    server_name: &str,
+    locations: &[LocationRoutingSpec],
+    matched_cert: Option<&CertificateSpec>,
+) {
+    for lis in &ctx.spec.listeners {
+        if lis.protocol != "http" && lis.protocol != "https" {
+            continue;
+        }
+        let matching_locs: Vec<LocationRoutingSpec> = locations
+            .iter()
+            .filter(|loc| loc.listener_ids.is_empty() || loc.listener_ids.iter().any(|id| id == &lis.id))
+            .cloned()
+            .collect();
+        if matching_locs.is_empty() {
+            continue;
+        }
+
+        let listen_addr = format_listen_addr(&lis.bind, lis.port);
+        let pp_flag = if lis.proxy_protocol {
+            " proxy_protocol"
+        } else {
+            ""
+        };
+
+        if lis.protocol == "http" {
+            buf.push_str(&format!(
+                "server {{\n    listen {listen_addr}{pp_flag};\n    server_name {server_name};\n    include /etc/nginx/gateway-pipeline.conf;\n"
+            ));
+            if lis.http2 {
+                buf.push_str("    http2 on;\n");
+            }
+            render_locations_into(buf, &matching_locs, ctx.routing_dir);
+            buf.push_str("}\n\n");
+            continue;
+        }
+
+        let cert = matched_cert.or_else(|| {
+            if lis.default_ssl_id.is_empty() {
+                None
+            } else {
+                ctx.spec
+                    .certificates
+                    .iter()
+                    .find(|c| c.id == lis.default_ssl_id && !c.cert_pem.trim().is_empty() && !c.key_pem.trim().is_empty())
+            }
+        });
+        let Some(cert) = cert else {
+            continue;
+        };
+
+        let cert_file = ctx.certs_dir.join(format!("{}.crt", cert.id));
+        let key_file = ctx.certs_dir.join(format!("{}.key", cert.id));
+        let mut quic_line = String::new();
+        if lis.http3 {
+            let reuse = if ctx
+                .used_quic_ports
+                .insert((lis.bind.trim().to_string(), lis.port))
+            {
+                " reuseport"
+            } else {
+                ""
+            };
+            quic_line = format!("    listen {listen_addr} quic{reuse};\n");
+        }
+        buf.push_str(&format!(
+            "server {{\n    listen {listen_addr} ssl{pp_flag};\n{quic_line}    server_name {server_name};\n    include /etc/nginx/gateway-pipeline.conf;\n\n    ssl_certificate {};\n    ssl_certificate_key {};\n    ssl_protocols TLSv1.2 TLSv1.3;\n    ssl_ciphers HIGH:!aNULL:!MD5;\n\n",
+            cert_file.display(),
+            key_file.display()
+        ));
+        if lis.http2 {
+            buf.push_str("    http2 on;\n");
+        }
+        if lis.http3 {
+            buf.push_str(&format!(
+                "    http3 on;\n    quic_retry on;\n    add_header Alt-Svc 'h3=\":{}\"; ma=86400' always;\n",
+                lis.port
+            ));
+        }
+        if cert.mtls_enabled && !cert.client_ca_pem.trim().is_empty() {
+            let ca_file = ctx.certs_dir.join(format!("{}_ca.crt", cert.id));
+            let depth = if cert.verify_depth > 0 {
+                cert.verify_depth
+            } else {
+                1
+            };
+            buf.push_str(&format!(
+                "    ssl_client_certificate {};\n    ssl_verify_client on;\n    ssl_verify_depth {};\n",
+                ca_file.display(),
+                depth
+            ));
+        }
+
+        render_locations_into(buf, &matching_locs, ctx.routing_dir);
+        buf.push_str("}\n\n");
+    }
 }
 
 pub fn render_locations_into(
