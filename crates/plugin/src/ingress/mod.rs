@@ -68,7 +68,7 @@ pub use rate_limit::{
 };
 pub use request_mirror::{RequestMirrorConfig, RequestMirrorPlugin};
 pub use request_termination::{RequestTerminationConfig, RequestTerminationPlugin};
-pub use resource_limit::{ResourceLimitPlugin, ResourceLimits};
+pub use resource_limit::{ResourceLimitConfig, ResourceLimitPlugin};
 pub use targets::{
     TARGET_UNASSIGNED, TARGETS_CANCELLED, target_cancel_all, target_init, target_mirror,
     target_pair, target_primary, target_set_mirror, target_set_primary,
@@ -96,6 +96,16 @@ pub trait PreRoutePlugin: Send + Sync {
     #[inline(always)]
     fn background_scope(&self) -> crate::background::BackgroundScope {
         crate::background::BackgroundScope::PerWorker
+    }
+
+    #[inline]
+    fn max_body_bytes(&self) -> u64 {
+        0
+    }
+
+    #[inline]
+    fn require_content_length(&self) -> bool {
+        false
     }
 
     #[inline]
@@ -200,6 +210,22 @@ impl IngressPlugin {
         match self {
             Self::Guard(_) => 0,
             Self::Request(p) => p.body_hash_limit(),
+        }
+    }
+
+    #[inline]
+    pub fn max_body_bytes(&self) -> u64 {
+        match self {
+            Self::Guard(p) => p.max_body_bytes(),
+            Self::Request(_) => 0,
+        }
+    }
+
+    #[inline]
+    pub fn require_content_length(&self) -> bool {
+        match self {
+            Self::Guard(p) => p.require_content_length(),
+            Self::Request(_) => false,
         }
     }
 

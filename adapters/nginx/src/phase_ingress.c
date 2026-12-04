@@ -179,20 +179,43 @@ static AURORA_COLD void aurora_ingress_body_handler(ngx_http_request_t *r) {
   ngx_http_core_run_phases(r);
 }
 
-static AURORA_COLD ngx_int_t capture_request_body_chunks(ngx_http_request_t *r,
+static AURORA_COLD ngx_int_t process_request_body_chunks(ngx_http_request_t *r,
                                                          aurora_req_body_t *rb,
                                                          ngx_chain_t *in) {
   for (ngx_chain_t *cl = in; cl != NULL; cl = cl->next) {
-    if (cl->buf == NULL || !ngx_buf_in_memory(cl->buf) || cl->buf->last <= cl->buf->pos) {
+    if (cl->buf == NULL) {
       continue;
     }
-    size_t chunk_len = (size_t)(cl->buf->last - cl->buf->pos);
-    if ((uint64_t)chunk_len > rb->max_sha256_bytes - rb->sha256_bytes_seen) {
-      rb->flags = (uint8_t)((rb->flags & ~AURORA_BODY_CAPTURE_SHA256) | AURORA_BODY_SHA256_ABORTED);
-      break;
+    if (rb->flags & AURORA_BODY_ENFORCE_LIMIT) {
+      off_t raw_sz = ngx_buf_size(cl->buf);
+      if (raw_sz > 0) {
+        uint64_t bsz = (uint64_t)raw_sz;
+        if (bsz > rb->max_body_bytes - rb->body_bytes_seen) {
+          rb->flags |= AURORA_BODY_LIMIT_EXCEEDED;
+          rb->flags &= (uint8_t)~AURORA_BODY_CAPTURE_SHA256;
+          ngx_table_elt_t *cc = ngx_list_push(&r->headers_out.headers);
+          if (cc != NULL) {
+            ngx_memzero(cc, sizeof(*cc));
+            cc->hash = 1;
+            ngx_str_set(&cc->key, "Cache-Control");
+            ngx_str_set(&cc->value, "no-store");
+          }
+          return NGX_HTTP_REQUEST_ENTITY_TOO_LARGE;
+        }
+        rb->body_bytes_seen += bsz;
+      }
     }
-    aurora_sha256_update(&rb->sha256_ctx, cl->buf->pos, chunk_len);
-    rb->sha256_bytes_seen += (uint64_t)chunk_len;
+    if ((rb->flags & AURORA_BODY_CAPTURE_SHA256) && !(rb->flags & AURORA_BODY_SHA256_ABORTED)
+        && ngx_buf_in_memory(cl->buf) && cl->buf->last > cl->buf->pos) {
+      size_t chunk_len = (size_t)(cl->buf->last - cl->buf->pos);
+      if ((uint64_t)chunk_len > rb->max_sha256_bytes - rb->sha256_bytes_seen) {
+        rb->flags =
+            (uint8_t)((rb->flags & ~AURORA_BODY_CAPTURE_SHA256) | AURORA_BODY_SHA256_ABORTED);
+      } else {
+        aurora_sha256_update(&rb->sha256_ctx, cl->buf->pos, chunk_len);
+        rb->sha256_bytes_seen += (uint64_t)chunk_len;
+      }
+    }
   }
 
   return ngx_http_next_request_body_filter(r, in);
@@ -201,10 +224,12 @@ static AURORA_COLD ngx_int_t capture_request_body_chunks(ngx_http_request_t *r,
 ngx_int_t ngx_http_gateway_request_body_filter(ngx_http_request_t *r, ngx_chain_t *in) {
   ngx_http_gateway_ctx_t *ctx = ngx_http_get_module_ctx(r, ngx_http_gateway_module);
   if (AURORA_LIKELY(ctx == NULL || ctx->req_body == NULL
-                    || (ctx->req_body->flags & AURORA_BODY_CAPTURE_SHA256) == 0)) {
+                    || (ctx->req_body->flags
+                        & (AURORA_BODY_CAPTURE_SHA256 | AURORA_BODY_ENFORCE_LIMIT))
+                           == 0)) {
     return ngx_http_next_request_body_filter(r, in);
   }
-  return capture_request_body_chunks(r, ctx->req_body, in);
+  return process_request_body_chunks(r, ctx->req_body, in);
 }
 
 static AURORA_COLD ngx_int_t start_ingress_body_capture(ngx_http_request_t *r,
@@ -215,9 +240,19 @@ static AURORA_COLD ngx_int_t start_ingress_body_capture(ngx_http_request_t *r,
   *out_deferred = 0;
 
   uint64_t max_sha256_bytes = 0;
+  uint64_t max_body_bytes   = 0;
   uint32_t body_flags       = aurora_ingress_body_policy(
-      host.data, host.len, r->uri.data, r->uri.len, &max_sha256_bytes);
+      host.data, host.len, r->uri.data, r->uri.len, &max_sha256_bytes, &max_body_bytes);
 
+  if ((body_flags & AURORA_INGRESS_FLAG_REQUIRE_CONTENT_LENGTH) != 0 && r->headers_in.chunked) {
+    return NGX_OK;
+  }
+  if (max_body_bytes > 0 && r->headers_in.content_length_n > 0
+      && (uint64_t)r->headers_in.content_length_n > max_body_bytes) {
+    return NGX_OK;
+  }
+
+  ngx_flag_t need_limit  = max_body_bytes > 0;
   ngx_flag_t need_prefix = (body_flags & AURORA_INGRESS_FLAG_BODY) != 0;
   ngx_flag_t need_sha256 = (body_flags & AURORA_INGRESS_FLAG_BODY_SHA256) != 0
                            && max_sha256_bytes > 0
@@ -225,22 +260,30 @@ static AURORA_COLD ngx_int_t start_ingress_body_capture(ngx_http_request_t *r,
                                || (r->headers_in.content_length_n >= 0
                                    && (uint64_t)r->headers_in.content_length_n <= max_sha256_bytes));
 
-  if (!need_prefix && !need_sha256) {
-    return NGX_OK;
-  }
-
   aurora_req_body_t *rb = NULL;
-  if (need_sha256) {
+  if (need_limit || need_sha256) {
     rb = ngx_http_gateway_ensure_req_body(r, ctx);
     if (AURORA_UNLIKELY(rb == NULL)) {
       aurora_add_elapsed_ns(&ctx->gateway_ns, t0);
       *out_deferred = 1;
       return NGX_HTTP_INTERNAL_SERVER_ERROR;
     }
-    rb->flags             = AURORA_BODY_CAPTURE_SHA256;
-    rb->max_sha256_bytes  = max_sha256_bytes;
-    rb->sha256_bytes_seen = 0;
-    aurora_sha256_init(&rb->sha256_ctx);
+    rb->flags = 0;
+    if (need_limit) {
+      rb->max_body_bytes  = max_body_bytes;
+      rb->body_bytes_seen = 0;
+      rb->flags          |= AURORA_BODY_ENFORCE_LIMIT;
+    }
+    if (need_sha256) {
+      rb->max_sha256_bytes  = max_sha256_bytes;
+      rb->sha256_bytes_seen = 0;
+      rb->flags            |= AURORA_BODY_CAPTURE_SHA256;
+      aurora_sha256_init(&rb->sha256_ctx);
+    }
+  }
+
+  if (!need_prefix && !need_sha256) {
+    return NGX_OK;
   }
   if (need_prefix) {
     ctx->state_flags |= AURORA_CTX_BODY_NEED_PREFIX;
@@ -360,6 +403,9 @@ static AURORA_NOINLINE ngx_int_t execute_ingress_phase(ngx_http_request_t *r,
   in.query_len      = r->args.len;
   in.content_length =
       (r->headers_in.content_length_n > 0) ? (uint64_t)r->headers_in.content_length_n : 0ULL;
+  if (r->headers_in.chunked) {
+    in.in_flags |= AURORA_INGRESS_IN_CHUNKED;
+  }
   if (ctx->request_id == 0ULL) {
     ctx->request_id         = ngx_http_gateway_next_request_id();
     ctx->ingress_time_nanos = ngx_http_gateway_mono_to_unix_ns(t0);

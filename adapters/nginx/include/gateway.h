@@ -70,6 +70,8 @@ static ngx_inline void aurora_add_elapsed_ns(uint64_t *acc, uint64_t t0) {
 #define AURORA_BODY_CAPTURE_SHA256   ((uint8_t)(1U << 0))
 #define AURORA_BODY_HAS_SHA256       ((uint8_t)(1U << 1))
 #define AURORA_BODY_SHA256_ABORTED   ((uint8_t)(1U << 2))
+#define AURORA_BODY_ENFORCE_LIMIT    ((uint8_t)(1U << 3))
+#define AURORA_BODY_LIMIT_EXCEEDED   ((uint8_t)(1U << 4))
 
 typedef struct {
   ngx_flag_t enabled;
@@ -77,6 +79,8 @@ typedef struct {
 } ngx_http_gateway_loc_conf_t;
 
 typedef struct {
+  uint64_t        max_body_bytes;
+  uint64_t        body_bytes_seen;
   uint64_t        max_sha256_bytes;
   uint64_t        sha256_bytes_seen;
   AuroraSha256Ctx sha256_ctx;

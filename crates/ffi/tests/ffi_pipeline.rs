@@ -75,7 +75,8 @@ fn ffi_pipeline_lifecycle() {
                 {"id": "term-1", "kind": "request_termination", "config": {"status_code": 418, "content_type": "text/plain", "body": "teapot", "headers": {}}},
                 {"id": "waf-2", "kind": "waf_lite", "config": {"patterns": ["union select", "<script"]}},
                 {"id": "redir-3", "kind": "https_redirect", "config": {"status_code": 308, "https_port": 443}},
-                {"id": "unauth-4", "kind": "request_termination", "config": {"status_code": 401, "content_type": "application/json", "body": "{\"err\":\"unauth\"}", "headers": {"www-authenticate": "Basic realm=\"aurora\""}}}
+                {"id": "unauth-4", "kind": "request_termination", "config": {"status_code": 401, "content_type": "application/json", "body": "{\"err\":\"unauth\"}", "headers": {"www-authenticate": "Basic realm=\"aurora\""}}},
+                {"id": "rl-5", "kind": "resource_limit", "config": {"max_body_bytes": 128, "require_content_length": true}}
             ],
             "egress_plugins": [
                 {"id": "rhm-0", "kind": "response_header_mutation", "config": {"remove_headers": [], "set_headers": {}, "append_headers": {"x-append": "once"}, "set_if_missing": {}}},
@@ -87,7 +88,8 @@ fn ffi_pipeline_lifecycle() {
                 {"name": "block-route", "host": "*", "path_prefix": "/block", "ingress_ids": [1], "egress_ids": [], "upstreams": []},
                 {"name": "waf-route", "host": "*", "path_prefix": "/waf", "ingress_ids": [2], "egress_ids": [], "upstreams": ["backend-a"]},
                 {"name": "redir-route", "host": "*", "path_prefix": "/redir", "ingress_ids": [3], "egress_ids": [], "upstreams": []},
-                {"name": "unauth-route", "host": "*", "path_prefix": "/unauth", "ingress_ids": [4], "egress_ids": [], "upstreams": []}
+                {"name": "unauth-route", "host": "*", "path_prefix": "/unauth", "ingress_ids": [4], "egress_ids": [], "upstreams": []},
+                {"name": "rl-route", "host": "*", "path_prefix": "/rl", "ingress_ids": [5], "egress_ids": [], "upstreams": ["backend-a"]}
             ]
         }),
     );
@@ -133,6 +135,7 @@ fn ffi_pipeline_lifecycle() {
     assert_eq!(out.action, AURORA_INGRESS_ALLOW);
 
     let mut max_sha = 0u64;
+    let mut max_body = 0u64;
     let policy = unsafe {
         aurora_ingress_body_policy(
             b"api.test".as_ptr(),
@@ -140,6 +143,7 @@ fn ffi_pipeline_lifecycle() {
             b"/waf".as_ptr(),
             4,
             &raw mut max_sha,
+            &raw mut max_body,
         )
     };
     assert_ne!(policy & AURORA_INGRESS_FLAG_BODY, 0);
@@ -150,6 +154,32 @@ fn ffi_pipeline_lifecycle() {
     assert_eq!(unsafe { aurora_phase_ingress(&waf_in, &raw mut out) }, 0);
     assert_eq!(out.action, AURORA_INGRESS_RESPOND);
     assert_eq!(out.respond_status, 403);
+
+    let rl_policy = unsafe {
+        aurora_ingress_body_policy(
+            b"api.test".as_ptr(),
+            8,
+            b"/rl".as_ptr(),
+            3,
+            &raw mut max_sha,
+            &raw mut max_body,
+        )
+    };
+    assert_ne!(rl_policy & AURORA_INGRESS_FLAG_BODY_LIMIT, 0);
+    assert_ne!(rl_policy & AURORA_INGRESS_FLAG_REQUIRE_CONTENT_LENGTH, 0);
+    assert_eq!(max_body, 128);
+
+    let mut rl_chunked = base_ingress_input(&mut arena, b"/rl");
+    rl_chunked.in_flags |= AURORA_INGRESS_IN_CHUNKED;
+    assert_eq!(unsafe { aurora_phase_ingress(&rl_chunked, &raw mut out) }, 0);
+    assert_eq!(out.action, AURORA_INGRESS_RESPOND);
+    assert_eq!(out.respond_status, 411);
+
+    let mut rl_big = base_ingress_input(&mut arena, b"/rl");
+    rl_big.content_length = 256;
+    assert_eq!(unsafe { aurora_phase_ingress(&rl_big, &raw mut out) }, 0);
+    assert_eq!(out.action, AURORA_INGRESS_RESPOND);
+    assert_eq!(out.respond_status, 413);
 
     unsafe extern "C" fn null_alloc(_ctx: *mut c_void, _len: usize) -> *mut u8 {
         ptr::null_mut()

@@ -514,6 +514,11 @@ impl<'a> HeaderView<'a> {
         self.base.is_empty() && self.ops.is_empty()
     }
 
+    #[inline(always)]
+    pub fn raw_base(&self) -> &'a [RawHeader<'a>] {
+        self.base
+    }
+
     #[inline]
     pub fn len(&self) -> usize {
         if self.ops.is_empty() {

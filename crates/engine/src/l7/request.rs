@@ -63,6 +63,8 @@ pub struct L7Request<'a> {
     pub rewrite_uri: Option<RewrittenUri>,
     pub headers: HeaderView<'a>,
     pub body: &'a [u8],
+    pub content_length: u64,
+    pub body_chunked: bool,
     pub body_truncated: bool,
     pub body_sha256: Option<[u8; 32]>,
     pub state: RequestState,
@@ -88,6 +90,8 @@ impl<'a> L7Request<'a> {
             rewrite_uri: None,
             headers: headers.into(),
             body,
+            content_length: 0,
+            body_chunked: false,
             body_truncated: false,
             body_sha256: None,
             state,
@@ -108,6 +112,8 @@ impl<'a> L7Request<'a> {
             std::ptr::addr_of_mut!((*dst).rewrite_uri).write(None);
             HeaderView::init_at(std::ptr::addr_of_mut!((*dst).headers), init.base_headers);
             std::ptr::addr_of_mut!((*dst).body).write(init.body);
+            std::ptr::addr_of_mut!((*dst).content_length).write(0);
+            std::ptr::addr_of_mut!((*dst).body_chunked).write(false);
             std::ptr::addr_of_mut!((*dst).body_truncated).write(false);
             std::ptr::addr_of_mut!((*dst).body_sha256).write(None);
             std::ptr::addr_of_mut!((*dst).state).write(init.state);

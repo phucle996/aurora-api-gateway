@@ -86,6 +86,14 @@ static char *ngx_http_gateway_merge_loc_conf(ngx_conf_t *cf, void *parent, void 
 
   ngx_conf_merge_value(conf->enabled, prev->enabled, 0);
   ngx_conf_merge_str_value(conf->default_upstream, prev->default_upstream, "");
+  if (conf->enabled && cf != NULL && cf->ctx != NULL) {
+    /* QUIRK: Disable NGINX's default 1m cap so resource_limit is the sole body-size authority. */
+    ngx_http_core_loc_conf_t *clcf =
+        ngx_http_conf_get_module_loc_conf(cf, ngx_http_core_module);
+    if (clcf != NULL) {
+      clcf->client_max_body_size = 0;
+    }
+  }
   return NGX_CONF_OK;
 }
 

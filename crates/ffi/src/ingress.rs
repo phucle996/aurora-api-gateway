@@ -1,8 +1,9 @@
 use crate::abi::{
-    AURORA_INGRESS_ALLOW, AURORA_INGRESS_IN_BODY_TRUNCATED, AURORA_INGRESS_IN_HTTP_VER_MASK,
-    AURORA_INGRESS_IN_HTTP_VER_SHIFT, AURORA_INGRESS_IN_HTTPS, AURORA_INGRESS_MAX_BODY_BYTES,
-    AURORA_INGRESS_RESPOND, AURORA_RESPOND_CACHE_HIT, AURORA_RESPOND_REDIRECT,
-    AURORA_RESPOND_STATUS, AuroraIngressInput, AuroraIngressOutcome, AuroraSha256Ctx,
+    AURORA_INGRESS_ALLOW, AURORA_INGRESS_IN_BODY_TRUNCATED, AURORA_INGRESS_IN_CHUNKED,
+    AURORA_INGRESS_IN_HTTP_VER_MASK, AURORA_INGRESS_IN_HTTP_VER_SHIFT, AURORA_INGRESS_IN_HTTPS,
+    AURORA_INGRESS_MAX_BODY_BYTES, AURORA_INGRESS_RESPOND, AURORA_RESPOND_CACHE_HIT,
+    AURORA_RESPOND_REDIRECT, AURORA_RESPOND_STATUS, AuroraIngressInput, AuroraIngressOutcome,
+    AuroraSha256Ctx,
 };
 use crate::lifecycle::with_active_space;
 use crate::marshal::{
@@ -22,7 +23,7 @@ use aurora_plugin::ingress::hmac_auth::canonical::{
 use std::mem::MaybeUninit;
 
 /// # Safety
-/// `host`/`path` must be null or readable for their byte lengths; `out_max_sha256_bytes` must be null or valid aligned.
+/// `host`/`path` must be null or readable for their byte lengths; `out_max_sha256_bytes` and `out_max_body_bytes` must be null or valid aligned.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn aurora_ingress_body_policy(
     host: *const u8,
@@ -30,10 +31,15 @@ pub unsafe extern "C" fn aurora_ingress_body_policy(
     path: *const u8,
     path_len: usize,
     out_max_sha256_bytes: *mut u64,
+    out_max_body_bytes: *mut u64,
 ) -> u32 {
     if !out_max_sha256_bytes.is_null() {
         // SAFETY: Non-null `out_max_sha256_bytes` is valid and aligned per C ABI contract.
         unsafe { *out_max_sha256_bytes = 0 };
+    }
+    if !out_max_body_bytes.is_null() {
+        // SAFETY: Non-null `out_max_body_bytes` is valid and aligned per C ABI contract.
+        unsafe { *out_max_body_bytes = 0 };
     }
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         with_active_space(|space| {
@@ -50,6 +56,11 @@ pub unsafe extern "C" fn aurora_ingress_body_policy(
                 let max_hash = space.route_max_payload_hash.get(idx).copied().unwrap_or(0);
                 // SAFETY: Non-null `out_max_sha256_bytes` is valid and aligned per C ABI contract.
                 unsafe { *out_max_sha256_bytes = max_hash };
+            }
+            if !out_max_body_bytes.is_null() {
+                let max_body = space.route_max_body_bytes.get(idx).copied().unwrap_or(0);
+                // SAFETY: Non-null `out_max_body_bytes` is valid and aligned per C ABI contract.
+                unsafe { *out_max_body_bytes = max_body };
             }
             space
                 .plans
@@ -400,6 +411,8 @@ unsafe fn run_ingress_plugins(ctx: &IngressExecCtx<'_>, out: &mut AuroraIngressO
     let _req_guard = DropInPlace(req_slot.as_mut_ptr());
     let req = unsafe { req_slot.assume_init_mut() };
     req.headers.insert(X_REQUEST_ID_NAME, req_id_hdr);
+    req.content_length = input.content_length;
+    req.body_chunked = (input.in_flags & AURORA_INGRESS_IN_CHUNKED) != 0;
     req.body_truncated = compute_body_truncated(
         input.in_flags,
         req_body_raw.len(),

@@ -46,6 +46,8 @@ pub const MAX_INLINE_PLUGINS_PER_ROUTE: usize = 26;
 
 pub const INGRESS_FLAG_BODY: u8 = 1 << 0;
 pub const INGRESS_FLAG_BODY_SHA256: u8 = 1 << 1;
+pub const INGRESS_FLAG_REQUIRE_CONTENT_LENGTH: u8 = 1 << 2;
+pub const INGRESS_FLAG_BODY_LIMIT: u8 = 1 << 3;
 
 pub const EGRESS_FLAG_HEAD: u16 = 1 << 0;
 pub const EGRESS_FLAG_BODY: u16 = 1 << 1;
@@ -235,6 +237,7 @@ pub struct CompiledGatewaySpace {
     pub upstreams: Box<[Box<str>]>,
     pub plans: Box<[CompiledRoutePlan]>,
     pub route_max_payload_hash: Box<[u64]>,
+    pub route_max_body_bytes: Box<[u64]>,
     pub router: FlatHostRouter,
     pub route_catalog: Arc<RouteCatalog>,
     pub background: Vec<LoadedPlugin>,
@@ -499,6 +502,7 @@ fn compile_space_from_parts(
     let mut upstreams_table: Vec<Box<str>> = Vec::new();
     let mut plans = Vec::with_capacity(routes.len());
     let mut route_max_payload_hash = Vec::with_capacity(routes.len());
+    let mut route_max_body_bytes = Vec::with_capacity(routes.len());
     let mut router_entries = Vec::with_capacity(routes.len());
 
     for (plan_idx, route) in routes.iter().enumerate() {
@@ -528,6 +532,7 @@ fn compile_space_from_parts(
         let mut cursor = 0usize;
         let mut ingress_flags = 0u8;
         let mut max_payload_hash = 0u64;
+        let mut max_body = 0u64;
 
         for &pid in &route.ingress_ids {
             let Some(plug) = ingress.get(pid as usize) else {
@@ -543,6 +548,18 @@ fn compile_space_from_parts(
             if hash_limit > 0 {
                 ingress_flags |= INGRESS_FLAG_BODY_SHA256;
                 max_payload_hash = max_payload_hash.max(hash_limit);
+            }
+            let body_limit = plug.max_body_bytes();
+            if body_limit > 0 {
+                ingress_flags |= INGRESS_FLAG_BODY_LIMIT;
+                max_body = if max_body == 0 {
+                    body_limit
+                } else {
+                    max_body.min(body_limit)
+                };
+            }
+            if plug.require_content_length() {
+                ingress_flags |= INGRESS_FLAG_REQUIRE_CONTENT_LENGTH;
             }
             plugin_ids[cursor] = pid;
             cursor += 1;
@@ -587,6 +604,7 @@ fn compile_space_from_parts(
             plugin_ids,
         });
         route_max_payload_hash.push(max_payload_hash);
+        route_max_body_bytes.push(max_body);
         router_entries.push((route.host.as_str(), route.path_prefix.as_str(), plan_idx as u32));
     }
 
@@ -602,6 +620,7 @@ fn compile_space_from_parts(
         upstreams: upstreams_table.into_boxed_slice(),
         plans: plans.into_boxed_slice(),
         route_max_payload_hash: route_max_payload_hash.into_boxed_slice(),
+        route_max_body_bytes: route_max_body_bytes.into_boxed_slice(),
         router,
         route_catalog,
         background,

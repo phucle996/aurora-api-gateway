@@ -27,6 +27,7 @@ http {
 
     # In-process background telemetry & logging is handled by Aurora Shadow Worker
     access_log off;
+    client_max_body_size 0;
     sendfile on;
     lingering_close always;
     lingering_time 30s;

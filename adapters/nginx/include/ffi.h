@@ -4,7 +4,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define AURORA_ABI_VERSION 10
+#define AURORA_ABI_VERSION 11
 #define AURORA_MAX_HEADERS 64
 
 #define AURORA_INGRESS_ALLOW 0
@@ -29,12 +29,15 @@
 
 #define AURORA_INGRESS_FLAG_BODY (1U << 0)
 #define AURORA_INGRESS_FLAG_BODY_SHA256 (1U << 1)
+#define AURORA_INGRESS_FLAG_REQUIRE_CONTENT_LENGTH (1U << 2)
+#define AURORA_INGRESS_FLAG_BODY_LIMIT (1U << 3)
 #define AURORA_INGRESS_IN_BODY_TRUNCATED (1U << 0)
 #define AURORA_INGRESS_IN_HTTPS (1U << 1)
 #define AURORA_INGRESS_IN_HTTP_VER_SHIFT 2U
 #define AURORA_INGRESS_IN_HTTP_11 (1U << AURORA_INGRESS_IN_HTTP_VER_SHIFT)
 #define AURORA_INGRESS_IN_HTTP_2 (2U << AURORA_INGRESS_IN_HTTP_VER_SHIFT)
 #define AURORA_INGRESS_IN_HTTP_3 (3U << AURORA_INGRESS_IN_HTTP_VER_SHIFT)
+#define AURORA_INGRESS_IN_CHUNKED (1U << 4)
 #define AURORA_INGRESS_MAX_BODY_BYTES (32U * 1024U)
 
 #define AURORA_TLS_VER_NONE 0U
@@ -243,7 +246,8 @@ uint32_t aurora_ingress_body_policy(const uint8_t *host,
                                     size_t         host_len,
                                     const uint8_t *path,
                                     size_t         path_len,
-                                    uint64_t      *out_max_sha256_bytes);
+                                    uint64_t      *out_max_sha256_bytes,
+                                    uint64_t      *out_max_body_bytes);
 void     aurora_sha256_init(AuroraSha256Ctx *ctx);
 void     aurora_sha256_update(AuroraSha256Ctx *ctx, const uint8_t *data, size_t len);
 void     aurora_sha256_finish(AuroraSha256Ctx *ctx, uint8_t out32[32]);

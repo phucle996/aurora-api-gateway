@@ -152,9 +152,10 @@ void     aurora_process_exit(void) {}
 void     aurora_policy_sync(void) {}
 uint64_t aurora_policy_generation(void) { return 77; }
 uint32_t aurora_shm_publish_bundle(uint64_t g, const uint8_t *d, size_t l) { (void)g; (void)d; (void)l; return 0; }
-uint32_t aurora_ingress_body_policy(const uint8_t *h, size_t hl, const uint8_t *p, size_t pl, uint64_t *m) {
+uint32_t aurora_ingress_body_policy(const uint8_t *h, size_t hl, const uint8_t *p, size_t pl, uint64_t *m, uint64_t *b) {
   (void)h; (void)hl; (void)p; (void)pl;
   if (m != NULL) { *m = 0; }
+  if (b != NULL) { *b = 0; }
   return 0;
 }
 void     aurora_sha256_init(AuroraSha256Ctx *ctx) { (void)ctx; }

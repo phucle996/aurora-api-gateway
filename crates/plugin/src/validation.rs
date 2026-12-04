@@ -117,11 +117,10 @@ pub fn validate_plugin_config(plugin: &mut PluginConfig) -> Result<(), PluginErr
                 serde_json::to_value(normalized).map_err(|e| PluginError::Config(e.to_string()))?;
         }
         "resource_limit" => {
-            let normalized =
-                crate::ingress::resource_limit::validation::validate_resource_limit_config(
-                    &plugin.id,
-                    &plugin.config,
-                )?;
+            let normalized = crate::ingress::resource_limit::validate_resource_limit_config(
+                &plugin.id,
+                &plugin.config,
+            )?;
             plugin.config =
                 serde_json::to_value(normalized).map_err(|e| PluginError::Config(e.to_string()))?;
         }
