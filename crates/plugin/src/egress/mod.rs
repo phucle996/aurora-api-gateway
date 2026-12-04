@@ -52,6 +52,17 @@ pub trait PostResponsePlugin: Send + Sync {
         resp: &mut L7Response<'_>,
     );
 
+    #[inline(always)]
+    fn wants_response_body(
+        &self,
+        _req_state: &aurora_engine::RequestState,
+        _req_headers: &aurora_engine::HeaderView<'_>,
+        _resp: &L7Response<'_>,
+        _content_length: usize,
+    ) -> bool {
+        false
+    }
+
     /// Declares the reverse-permission capabilities required by this plugin.
     fn capability(&self) -> PluginCapability;
 

@@ -80,7 +80,7 @@ impl BundleShmWireHeader {
     }
 
     #[inline(always)]
-    const fn from_le(self) -> Self {
+    const fn decode_le(self) -> Self {
         Self {
             magic: u32::from_le(self.magic),
             version: u32::from_le(self.version),
@@ -338,6 +338,54 @@ impl CompiledGatewaySpace {
         }
     }
 
+    #[inline]
+    pub fn run_egress_head_only(
+        &self,
+        plan_id: u32,
+        req_state: &RequestState,
+        req_headers: &HeaderView<'_>,
+        resp: &mut L7Response<'_>,
+    ) {
+        let Some(plan) = self.plans.get(plan_id as usize) else {
+            return;
+        };
+        for &pid in plan.egress_slice() {
+            let idx = pid as usize;
+            if (self.egress_flags_by_id.get(idx).copied().unwrap_or(0) & EGRESS_FLAG_BODY) != 0 {
+                continue;
+            }
+            if let Some(plugin) = self.egress.get(idx) {
+                plugin.on_response(req_state, req_headers, resp);
+            }
+        }
+    }
+
+    #[inline]
+    pub fn wants_egress_body(
+        &self,
+        plan_id: u32,
+        req_state: &RequestState,
+        req_headers: &HeaderView<'_>,
+        resp: &L7Response<'_>,
+        content_length: usize,
+    ) -> bool {
+        let Some(plan) = self.plans.get(plan_id as usize) else {
+            return false;
+        };
+        for &pid in plan.egress_slice() {
+            let idx = pid as usize;
+            if (self.egress_flags_by_id.get(idx).copied().unwrap_or(0) & EGRESS_FLAG_BODY) == 0 {
+                continue;
+            }
+            if let Some(plugin) = self.egress.get(idx)
+                && plugin.wants_response_body(req_state, req_headers, resp, content_length)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Executes only body-capable Phase 2 egress plugins (`EGRESS_FLAG_BODY`) during
     /// `STAGE_BODY`, avoiding duplicate execution of header-only plugins (e.g. append rules).
     #[inline]
@@ -411,7 +459,7 @@ pub fn compile_bundle_from_shm(
         )));
     }
     let header =
-        unsafe { std::ptr::read_unaligned(bytes.as_ptr().cast::<BundleShmWireHeader>()) }.from_le();
+        unsafe { std::ptr::read_unaligned(bytes.as_ptr().cast::<BundleShmWireHeader>()) }.decode_le();
     if header.magic != BUNDLE_SHM_WIRE_MAGIC {
         return Err(PluginError::Config(format!(
             "Invalid SHM bundle magic 0x{:08x} (expected 0x{BUNDLE_SHM_WIRE_MAGIC:08x})",

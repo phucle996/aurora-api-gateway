@@ -23,6 +23,9 @@ static void fill_egress_common(ngx_http_request_t *r,
                 | ((r->headers_out.content_encoding != NULL
                     && r->headers_out.content_encoding->value.len > 0)
                        ? AURORA_EGRESS_IN_HAS_CONTENT_ENCODING
+                       : 0U)
+                | ((r->connection != NULL && r->connection->ssl != NULL)
+                       ? AURORA_EGRESS_IN_HTTPS
                        : 0U));
   ein->req_headers        = req_hdrs;
   ein->resp_headers       = resp_hdrs;
@@ -33,8 +36,13 @@ static void fill_egress_common(ngx_http_request_t *r,
 
   ein->host             = host.data;
   ein->host_len         = host.len;
-  ein->path             = r->uri.data;
-  ein->path_len         = r->uri.len;
+  if (r->unparsed_uri.len > 0) {
+    ein->path     = r->unparsed_uri.data;
+    ein->path_len = r->unparsed_uri.len;
+  } else {
+    ein->path     = r->uri.data;
+    ein->path_len = r->uri.len;
+  }
   ein->method           = r->method_name.data;
   ein->method_len       = r->method_name.len;
   ein->content_type     = r->headers_out.content_type.data;

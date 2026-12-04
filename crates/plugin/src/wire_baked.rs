@@ -371,6 +371,7 @@ impl<'a> BakedWire<'a> {
     }
 
     /// Reserves `width` zeroed bytes and returns the start offset for [`Self::patch_bytes_at`].
+    #[cfg(test)]
     #[inline(always)]
     pub(crate) fn alloc_slot(&mut self, width: usize) -> usize {
         let off = self.buf.len();
@@ -379,6 +380,7 @@ impl<'a> BakedWire<'a> {
     }
 
     /// Overwrites `src.len()` bytes at `offset` in-place via SIMD copy.
+    #[cfg(test)]
     #[inline(always)]
     pub(crate) fn patch_bytes_at(&mut self, offset: usize, src: &[u8]) {
         let end = offset
@@ -398,12 +400,6 @@ impl<'a> BakedWire<'a> {
     #[inline(always)]
     pub(crate) fn as_slice(&self) -> &[u8] {
         self.buf.as_slice()
-    }
-
-    /// Current assembled byte length.
-    #[inline(always)]
-    pub(crate) fn len(&self) -> usize {
-        self.buf.len()
     }
 }
 

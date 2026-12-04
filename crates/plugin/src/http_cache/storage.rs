@@ -1,284 +1,359 @@
-//! Sharded In-Memory HTTP Cache Storage Engine & Zone Registry.
-//!
-//! Coordinates concurrent lock-free read pinning across [`CacheShard`] index tables and
-//! contiguous 2 MiB slab writes in [`SlabPool`]:
-//!
-//! ```text
-//!   HttpCacheStorage
-//!     ├─ shards[0..64] : CacheShard   (read lock on lookup; shard-first lock order on write)
-//!     ├─ pool          : SlabPool     (bump-down 2 MiB active slab + free/sealed/draining lists)
-//!     └─ arena         : SlabArena    (contiguous DRAM bytes + atomic reader pins / generations)
-//! ```
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock, RwLock};
 
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
-use std::time::Duration;
-
+use ring::rand::{SecureRandom, SystemRandom};
 use rustc_hash::FxHashMap;
 
-use crate::http_cache::entity::{
-    CacheEntry, CompressedVariants, StoreBytesParams, StoreVariantParams,
+use crate::egress::response_compression::{
+    CompressionAlgorithm, encode_brotli, encode_gzip, encode_zstd, is_identity_acceptable,
+    negotiate_algorithm,
 };
-use crate::http_cache::key::{CompiledKeyHeader, hash_route_request};
-use crate::http_cache::shard::{CacheShard, LookupOutcome, NUM_SHARDS, SHARD_MASK};
-use crate::http_cache::slab::{SLAB_SHIFT, SLAB_SIZE, SlabArena, SlabPool, SlabPoolStats};
-use crate::egress::response_compression::CompressionAlgorithm;
 
-/// Production In-Memory HTTP Cache Storage Engine backed by a contiguous 2 MiB slab pool.
-pub struct HttpCacheStorage {
-    pub name: String,
-    pub max_memory_bytes: usize,
-    pub default_ttl: Duration,
-    arena: Arc<SlabArena>,
-    pool: Mutex<SlabPool>,
-    shards: Box<[CacheShard]>,
-    hit_count: AtomicU64,
-    miss_count: AtomicU64,
+pub const NUM_SHARDS: usize = 64;
+const SHARD_MASK: usize = NUM_SHARDS - 1;
+
+#[derive(Clone)]
+pub struct CacheLookupHit {
+    pub status: u16,
+    pub age_secs: u64,
+    pub body: Arc<[u8]>,
+    pub content_encoding: Option<CompressionAlgorithm>,
+    pub content_type: Option<Arc<[u8]>>,
+    pub etag: Option<Arc<[u8]>>,
+    pub location: Option<Arc<[u8]>>,
+    pub last_modified: Option<Arc<[u8]>>,
+    pub cache_control: Option<Arc<[u8]>>,
 }
 
-impl std::fmt::Debug for HttpCacheStorage {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("HttpCacheStorage")
-            .field("name", &self.name)
-            .field("max_memory_bytes", &self.max_memory_bytes)
-            .field("default_ttl", &self.default_ttl)
-            .field("num_slabs", &self.arena.num_slabs)
-            .field("hits", &self.hit_count.load(Ordering::Relaxed))
-            .field("misses", &self.miss_count.load(Ordering::Relaxed))
-            .finish()
+pub struct CacheStoreInput<'a> {
+    pub key_hash: u128,
+    pub status: u16,
+    pub ttl_secs: u64,
+    pub origin_age: u64,
+    pub now_secs: u64,
+    pub body: &'a [u8],
+    pub upstream_encoding: Option<CompressionAlgorithm>,
+    pub content_type: Option<&'a [u8]>,
+    pub etag: Option<&'a [u8]>,
+    pub location: Option<&'a [u8]>,
+    pub last_modified: Option<&'a [u8]>,
+    pub cache_control: Option<&'a [u8]>,
+}
+
+struct CacheSlot {
+    status: u16,
+    stored_at: u64,
+    expires_at: u64,
+    origin_age: u64,
+    last_access: u64,
+    approx_bytes: usize,
+    upstream_encoding: Option<CompressionAlgorithm>,
+    raw: Option<Arc<[u8]>>,
+    gzip: Option<Arc<[u8]>>,
+    br: Option<Arc<[u8]>>,
+    zstd: Option<Arc<[u8]>>,
+    content_type: Option<Arc<[u8]>>,
+    etag: Option<Arc<[u8]>>,
+    location: Option<Arc<[u8]>>,
+    last_modified: Option<Arc<[u8]>>,
+    cache_control: Option<Arc<[u8]>>,
+}
+
+impl CacheSlot {
+    fn select_body(
+        &self,
+        accept_encoding: Option<&str>,
+        preferred: &[CompressionAlgorithm],
+    ) -> Option<(Arc<[u8]>, Option<CompressionAlgorithm>)> {
+        if let Some(ae) = accept_encoding
+            && !ae.is_empty()
+            && let Some(alg) = negotiate_algorithm(ae, preferred)
+        {
+            let variant = match alg {
+                CompressionAlgorithm::Zstd => self.zstd.as_ref(),
+                CompressionAlgorithm::Brotli => self.br.as_ref(),
+                CompressionAlgorithm::Gzip => self.gzip.as_ref(),
+                CompressionAlgorithm::Deflate => None,
+            };
+            if let Some(buf) = variant {
+                return Some((Arc::clone(buf), Some(alg)));
+            }
+        }
+        if let Some(ref raw) = self.raw {
+            if accept_encoding.is_none_or(is_identity_acceptable) {
+                return Some((Arc::clone(raw), None));
+            }
+            return None;
+        }
+        if let Some(enc) = self.upstream_encoding {
+            let matches_ae = accept_encoding.is_some_and(|ae| negotiate_algorithm(ae, &[enc]).is_some());
+            if matches_ae {
+                let buf = match enc {
+                    CompressionAlgorithm::Zstd => self.zstd.as_ref(),
+                    CompressionAlgorithm::Brotli => self.br.as_ref(),
+                    CompressionAlgorithm::Gzip => self.gzip.as_ref(),
+                    CompressionAlgorithm::Deflate => None,
+                };
+                return buf.map(|b| (Arc::clone(b), Some(enc)));
+            }
+        }
+        None
     }
+}
+
+#[repr(C, align(64))]
+struct CacheShard {
+    entries: RwLock<FxHashMap<u128, CacheSlot>>,
+}
+
+pub struct HttpCacheStorage {
+    shards: [CacheShard; NUM_SHARDS],
+    max_bytes: usize,
+    used_bytes: AtomicUsize,
+    access_tick: AtomicU64,
+    key_k0: u64,
+    key_k1: u64,
 }
 
 impl HttpCacheStorage {
-    /// Creates a new named cache storage backed by at least 2 contiguous 2 MiB slabs,
-    /// clamped strictly to the hardware RAM percentage ceiling from `aurora-engine`.
-    pub fn new(name: impl Into<String>, max_memory_bytes: usize, default_ttl: Duration) -> Self {
-        let clamped_bytes = max_memory_bytes
-            .min(crate::http_cache::max_cache_memory_bytes())
-            .max(SLAB_SIZE * 2);
-        let num_slabs = (clamped_bytes >> SLAB_SHIFT).max(2);
-        let arena = Arc::new(SlabArena::new(num_slabs));
-        let pool = Mutex::new(SlabPool::new(Arc::clone(&arena)));
-        let shards = (0..NUM_SHARDS)
-            .map(|_| CacheShard::new())
-            .collect::<Vec<_>>()
-            .into_boxed_slice();
-
+    pub fn new(max_bytes: usize) -> Self {
+        let mut seed = [0u8; 16];
+        if SystemRandom::new().fill(&mut seed).is_err() {
+            let now = aurora_engine::clock::coarse_sec();
+            let pid = std::process::id() as u64;
+            seed[..8].copy_from_slice(&(now ^ pid.rotate_left(13)).to_le_bytes());
+            seed[8..].copy_from_slice(&(now ^ 0x9E37_79B9_7F4A_7C15).to_le_bytes());
+        }
         Self {
-            name: name.into(),
-            max_memory_bytes: clamped_bytes,
-            default_ttl,
-            arena,
-            pool,
-            shards,
-            hit_count: AtomicU64::new(0),
-            miss_count: AtomicU64::new(0),
+            shards: std::array::from_fn(|_| CacheShard {
+                entries: RwLock::new(FxHashMap::default()),
+            }),
+            max_bytes: max_bytes.max(1024 * 1024),
+            used_bytes: AtomicUsize::new(0),
+            access_tick: AtomicU64::new(1),
+            key_k0: u64::from_le_bytes(seed[..8].try_into().unwrap()),
+            key_k1: u64::from_le_bytes(seed[8..].try_into().unwrap()),
         }
     }
 
     #[inline(always)]
-    fn shard(&self, hash: u64) -> Option<&CacheShard> {
-        self.shards.get((hash as usize) & SHARD_MASK)
+    pub fn hash_keys(&self) -> (u64, u64) {
+        (self.key_k0, self.key_k1)
     }
 
-    /// Computes the canonical 64-bit cache key hash shared by both `ingress` lookup and
-    /// `egress` store phases (`req_state.route_id + req_state.method + key_headers`).
-    #[inline]
-    pub fn route_key_hash(
+    #[inline(always)]
+    fn shard_for(&self, key_hash: u128) -> &CacheShard {
+        &self.shards[(key_hash as usize) & SHARD_MASK]
+    }
+
+    pub fn lookup(
         &self,
-        req_state: &aurora_engine::RequestState,
-        headers: &aurora_engine::HeaderView<'_>,
-        key_headers: &[CompiledKeyHeader],
-    ) -> u64 {
-        hash_route_request(req_state.route_id, req_state.method, headers, key_headers)
-    }
-
-    /// Hot-path variant lookup returning only the single negotiated zero-copy payload slice
-    /// within the configured priority-ordered `preferred_encodings` allowlist.
-    #[inline]
-    pub fn lookup_variant(
-        &self,
-        hash: u64,
-        accept_encoding: Option<&[u8]>,
-        preferred_encodings: &[CompressionAlgorithm],
-        bypass_auth: bool,
-    ) -> LookupOutcome {
-        let Some(shard) = self.shard(hash) else {
-            self.miss_count.fetch_add(1, Ordering::Relaxed);
-            return LookupOutcome::Miss;
-        };
-        let outcome = shard.lookup_variant(
-            hash,
-            &self.arena,
-            accept_encoding,
-            preferred_encodings,
-            bypass_auth,
-        );
-        match outcome {
-            LookupOutcome::Hit { .. } => {
-                self.hit_count.fetch_add(1, Ordering::Relaxed);
-            }
-            LookupOutcome::Miss | LookupOutcome::AuthBypass => {
-                self.miss_count.fetch_add(1, Ordering::Relaxed);
-            }
+        key_hash: u128,
+        now_secs: u64,
+        accept_encoding: Option<&str>,
+        preferred: &[CompressionAlgorithm],
+    ) -> Option<CacheLookupHit> {
+        let shard = self.shard_for(key_hash);
+        let guard = shard.entries.read().unwrap_or_else(|e| e.into_inner());
+        let slot = guard.get(&key_hash)?;
+        if now_secs >= slot.expires_at {
+            return None;
         }
-        outcome
-    }
-
-    /// Materializes a cached entry view by key hash using a concurrent Read Lock.
-    #[inline]
-    pub fn get(&self, hash: u64) -> Option<CacheEntry> {
-        let res = self.shard(hash)?.get_entry(hash, &self.arena);
-        if res.is_some() {
-            self.hit_count.fetch_add(1, Ordering::Relaxed);
-        } else {
-            self.miss_count.fetch_add(1, Ordering::Relaxed);
-        }
-        res
-    }
-
-    /// Stores a full [`CacheEntry`] into the 2 MiB slab pool and flat shard index.
-    #[inline]
-    pub fn store(&self, hash: u64, entry: CacheEntry) {
-        if let Some(shard) = self.shard(hash)
-            && let Ok(mut pool) = self.pool.lock()
-        {
-            shard.store_entry(hash, entry, &mut pool);
-        }
-    }
-
-    /// Streams raw response bytes directly into the active 2 MiB slab via non-temporal stores.
-    #[inline]
-    pub fn store_bytes(&self, params: StoreBytesParams<'_>) {
-        if let Some(shard) = self.shard(params.hash)
-            && let Ok(mut pool) = self.pool.lock()
-        {
-            shard.store_bytes(params, &mut pool);
-        }
-    }
-
-    /// Stores or merges a response variant (`StoreVariantParams`) into the storage.
-    #[inline]
-    pub fn store_variant(&self, params: StoreVariantParams<'_>) {
-        if let Some(variants) = params.variants {
-            let entry = CacheEntry::new(
-                params.key,
-                params.status,
-                params.content_type,
-                Some(params.payload),
-                params.ttl,
-            )
-            .with_variants(variants)
-            .with_public(params.is_public);
-            self.store(params.hash, entry);
-            return;
-        }
-
-        self.store_bytes(StoreBytesParams {
-            hash: params.hash,
-            status: params.status,
-            content_type: params.content_type,
-            ttl: params.ttl,
-            encoding: params.encoding,
-            payload: params.payload.as_ref(),
-            is_public: params.is_public,
-        });
-    }
-
-    /// Merges pre-compressed payload variants into an existing fresh cached entry.
-    #[inline]
-    pub fn merge_variants(&self, hash: u64, variants: CompressedVariants) -> bool {
-        let Some(shard) = self.shard(hash) else {
-            return false;
-        };
-        if let Ok(mut pool) = self.pool.lock() {
-            shard.merge_variants(hash, &variants, &mut pool)
-        } else {
-            false
-        }
-    }
-
-    /// Purges an entry by hash and decrements its slab `live_spans` (recycling at 0).
-    pub fn purge(&self, hash: u64) -> bool {
-        let Some(shard) = self.shard(hash) else {
-            return false;
-        };
-        if let Ok(mut pool) = self.pool.lock() {
-            shard.remove(hash, &mut pool)
-        } else {
-            false
-        }
-    }
-
-    /// Clears all entries across all shards and returns idle slabs to the pool.
-    pub fn clear(&self) {
-        for shard in self.shards.iter() {
-            shard.clear_slots();
-        }
-        if let Ok(mut pool) = self.pool.lock() {
-            pool.clear_all();
-        }
-    }
-
-    /// Returns a snapshot of the 2 MiB slab pool state.
-    pub fn slab_stats(&self) -> Option<SlabPoolStats> {
-        self.pool.lock().ok().map(|p| p.stats())
-    }
-
-    /// Returns the cumulative number of cache hits.
-    #[inline(always)]
-    pub fn hit_count(&self) -> u64 {
-        self.hit_count.load(Ordering::Relaxed)
-    }
-
-    /// Returns the cumulative number of cache misses.
-    #[inline(always)]
-    pub fn miss_count(&self) -> u64 {
-        self.miss_count.load(Ordering::Relaxed)
-    }
-}
-
-/// Global registry managing named [`HttpCacheStorage`] instances.
-pub struct HttpCacheRegistry {
-    storages: RwLock<FxHashMap<String, Arc<HttpCacheStorage>>>,
-}
-
-impl HttpCacheRegistry {
-    /// Returns the global singleton instance.
-    pub fn global() -> &'static Self {
-        static REGISTRY: OnceLock<HttpCacheRegistry> = OnceLock::new();
-        REGISTRY.get_or_init(|| HttpCacheRegistry {
-            storages: RwLock::new(FxHashMap::default()),
+        let (body, content_encoding) = slot.select_body(accept_encoding, preferred)?;
+        let age_secs = slot
+            .origin_age
+            .saturating_add(now_secs.saturating_sub(slot.stored_at));
+        Some(CacheLookupHit {
+            status: slot.status,
+            age_secs,
+            body,
+            content_encoding,
+            content_type: slot.content_type.as_ref().map(Arc::clone),
+            etag: slot.etag.as_ref().map(Arc::clone),
+            location: slot.location.as_ref().map(Arc::clone),
+            last_modified: slot.last_modified.as_ref().map(Arc::clone),
+            cache_control: slot.cache_control.as_ref().map(Arc::clone),
         })
     }
 
-    /// Gets an existing storage or creates and registers a new one.
-    pub fn get_or_create(
-        &self,
-        name: &str,
-        max_memory_bytes: usize,
-        default_ttl: Duration,
-    ) -> Arc<HttpCacheStorage> {
-        {
-            let guard = self.storages.read().unwrap_or_else(|p| p.into_inner());
-            if let Some(storage) = guard.get(name) {
-                return Arc::clone(storage);
-            }
+    pub fn store(&self, input: CacheStoreInput<'_>) -> bool {
+        if input.ttl_secs == 0 || input.body.len() > self.max_bytes / 4 {
+            return false;
         }
+        let body_arc: Arc<[u8]> = Arc::from(input.body);
+        let meta_bytes = 256
+            + input.content_type.map_or(0, <[u8]>::len)
+            + input.etag.map_or(0, <[u8]>::len)
+            + input.location.map_or(0, <[u8]>::len)
+            + input.last_modified.map_or(0, <[u8]>::len)
+            + input.cache_control.map_or(0, <[u8]>::len);
+        let entry_bytes = body_arc.len().saturating_add(meta_bytes);
+        let tick = self.access_tick.fetch_add(1, Ordering::Relaxed);
 
-        let mut guard = self.storages.write().unwrap_or_else(|p| p.into_inner());
-        if let Some(storage) = guard.get(name) {
-            Arc::clone(storage)
-        } else {
-            let storage = Arc::new(HttpCacheStorage::new(name, max_memory_bytes, default_ttl));
-            guard.insert(name.to_string(), Arc::clone(&storage));
-            storage
+        let (raw, gzip, br, zstd) = match input.upstream_encoding {
+            None => (Some(body_arc), None, None, None),
+            Some(CompressionAlgorithm::Gzip) => (None, Some(body_arc), None, None),
+            Some(CompressionAlgorithm::Brotli) => (None, None, Some(body_arc), None),
+            Some(CompressionAlgorithm::Zstd) => (None, None, None, Some(body_arc)),
+            Some(CompressionAlgorithm::Deflate) => return false,
+        };
+
+        let slot = CacheSlot {
+            status: input.status,
+            stored_at: input.now_secs,
+            expires_at: input.now_secs.saturating_add(input.ttl_secs),
+            origin_age: input.origin_age,
+            last_access: tick,
+            approx_bytes: entry_bytes,
+            upstream_encoding: input.upstream_encoding,
+            raw,
+            gzip,
+            br,
+            zstd,
+            content_type: input.content_type.map(Arc::from),
+            etag: input.etag.map(Arc::from),
+            location: input.location.map(Arc::from),
+            last_modified: input.last_modified.map(Arc::from),
+            cache_control: input.cache_control.map(Arc::from),
+        };
+
+        let shard = self.shard_for(input.key_hash);
+        let mut guard = shard.entries.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(prev) = guard.insert(input.key_hash, slot) {
+            self.used_bytes.fetch_sub(prev.approx_bytes, Ordering::Relaxed);
+        }
+        let new_used = self.used_bytes.fetch_add(entry_bytes, Ordering::Relaxed) + entry_bytes;
+        if new_used > self.max_bytes {
+            self.evict_shard(&mut guard, input.now_secs);
+        }
+        true
+    }
+
+    pub fn attach_precompressed(
+        &self,
+        key_hash: u128,
+        stored_at: u64,
+        gzip: Option<Arc<[u8]>>,
+        br: Option<Arc<[u8]>>,
+        zstd: Option<Arc<[u8]>>,
+    ) {
+        let shard = self.shard_for(key_hash);
+        let mut guard = shard.entries.write().unwrap_or_else(|e| e.into_inner());
+        let Some(slot) = guard.get_mut(&key_hash) else {
+            return;
+        };
+        if slot.stored_at != stored_at {
+            return;
+        }
+        let mut added = 0usize;
+        if let Some(g) = gzip
+            && slot.gzip.is_none()
+        {
+            added += g.len();
+            slot.gzip = Some(g);
+        }
+        if let Some(b) = br
+            && slot.br.is_none()
+        {
+            added += b.len();
+            slot.br = Some(b);
+        }
+        if let Some(z) = zstd
+            && slot.zstd.is_none()
+        {
+            added += z.len();
+            slot.zstd = Some(z);
+        }
+        if added > 0 {
+            slot.approx_bytes = slot.approx_bytes.saturating_add(added);
+            self.used_bytes.fetch_add(added, Ordering::Relaxed);
         }
     }
 
-    /// Registers a custom pre-allocated storage instance.
-    pub fn register(&self, storage: Arc<HttpCacheStorage>) {
-        let mut guard = self.storages.write().unwrap_or_else(|p| p.into_inner());
-        guard.insert(storage.name.clone(), storage);
+    pub fn schedule_precompression(
+        self: &Arc<Self>,
+        key_hash: u128,
+        stored_at: u64,
+        raw: Arc<[u8]>,
+    ) {
+        if raw.len() < 256 {
+            return;
+        }
+        let storage = Arc::clone(self);
+        let _ = crate::try_dispatch_shadow(crate::Task {
+            name: "http_cache_precompress",
+            task_weight: 0,
+            fut: async move {
+                let g = encode_gzip(&raw, 4)
+                    .ok()
+                    .filter(|b| b.len() < raw.len())
+                    .map(|b| Arc::<[u8]>::from(b.as_ref()));
+                let b = encode_brotli(&raw, 4)
+                    .ok()
+                    .filter(|b| b.len() < raw.len())
+                    .map(|b| Arc::<[u8]>::from(b.as_ref()));
+                let z = encode_zstd(&raw, 3)
+                    .ok()
+                    .filter(|b| b.len() < raw.len())
+                    .map(|b| Arc::<[u8]>::from(b.as_ref()));
+                storage.attach_precompressed(key_hash, stored_at, g, b, z);
+            },
+        });
+    }
+
+    fn evict_shard(&self, map: &mut FxHashMap<u128, CacheSlot>, now_secs: u64) {
+        let mut freed = 0usize;
+        map.retain(|_, v| {
+            if now_secs >= v.expires_at {
+                freed = freed.saturating_add(v.approx_bytes);
+                false
+            } else {
+                true
+            }
+        });
+        if freed > 0 {
+            self.used_bytes.fetch_sub(freed, Ordering::Relaxed);
+        }
+        if self.used_bytes.load(Ordering::Relaxed) <= self.max_bytes || map.is_empty() {
+            return;
+        }
+        let victim = map
+            .iter()
+            .min_by_key(|(_, v)| v.last_access)
+            .map(|(&k, _)| k);
+        if let Some(vk) = victim
+            && let Some(removed) = map.remove(&vk)
+        {
+            self.used_bytes
+                .fetch_sub(removed.approx_bytes, Ordering::Relaxed);
+        }
+    }
+}
+
+pub struct HttpCacheRegistry {
+    zones: RwLock<FxHashMap<String, Arc<HttpCacheStorage>>>,
+}
+
+impl HttpCacheRegistry {
+    pub fn global() -> &'static Self {
+        static REGISTRY: OnceLock<HttpCacheRegistry> = OnceLock::new();
+        REGISTRY.get_or_init(|| Self {
+            zones: RwLock::new(FxHashMap::default()),
+        })
+    }
+
+    pub fn get_or_create(&self, zone: &str, max_bytes: usize) -> Arc<HttpCacheStorage> {
+        {
+            let guard = self.zones.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(s) = guard.get(zone) {
+                return Arc::clone(s);
+            }
+        }
+        let mut guard = self.zones.write().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(
+            guard
+                .entry(zone.to_string())
+                .or_insert_with(|| Arc::new(HttpCacheStorage::new(max_bytes))),
+        )
     }
 }

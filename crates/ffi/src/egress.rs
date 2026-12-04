@@ -1,14 +1,14 @@
 use crate::abi::{
-    AURORA_EGRESS_IN_HAS_CONTENT_ENCODING, AURORA_EGRESS_IN_WEBSOCKET, AURORA_EGRESS_MUTATED,
-    AURORA_EGRESS_PASSTHROUGH, AURORA_EGRESS_STAGE_BODY, AURORA_EGRESS_STAGE_HEAD,
-    AuroraEgressInput, AuroraEgressOutcome,
+    AURORA_EGRESS_IN_HAS_CONTENT_ENCODING, AURORA_EGRESS_IN_HTTPS, AURORA_EGRESS_IN_WEBSOCKET,
+    AURORA_EGRESS_MUTATED, AURORA_EGRESS_PASSTHROUGH, AURORA_EGRESS_STAGE_BODY,
+    AURORA_EGRESS_STAGE_HEAD, AuroraEgressInput, AuroraEgressOutcome,
 };
 use crate::lifecycle::with_active_space;
 use crate::marshal::{
     DropInPlace, RawHeaderStorage, c_slice, emit_directives, fallback_unix_nanos, record_ffi_error,
 };
 use aurora_engine::header::HeaderView;
-use aurora_engine::{HttpVersion, L7Response, RequestState};
+use aurora_engine::{HttpMethod, HttpVersion, L7Response, RequestState};
 use aurora_observability::global_metrics_ref;
 use aurora_plugin::{CompiledGatewaySpace, CompiledRoutePlan, EGRESS_FLAG_BODY};
 use std::mem::MaybeUninit;
@@ -99,6 +99,14 @@ unsafe fn run_egress_plugins(
     unsafe { req_raw.load(input.req_headers, input.req_headers_count) };
     let ae_bytes = unsafe { c_slice(input.accept_encoding, input.accept_encoding_len) };
     req_raw.push_synthetic(b"accept-encoding", ae_bytes);
+    let host_bytes = unsafe { c_slice(input.host, input.host_len) };
+    if !host_bytes.is_empty() {
+        req_raw.push_synthetic(b":authority", host_bytes);
+    }
+    let path_bytes = unsafe { c_slice(input.path, input.path_len) };
+    if !path_bytes.is_empty() {
+        req_raw.push_synthetic(b":path", path_bytes);
+    }
 
     let egress_nanos = if input.now_unix_nanos != 0 {
         input.now_unix_nanos
@@ -110,9 +118,12 @@ unsafe fn run_egress_plugins(
     let _req_hdr_guard = DropInPlace(req_hdr_slot.as_mut_ptr());
     let req_headers = unsafe { req_hdr_slot.assume_init_ref() };
 
+    let method_bytes = unsafe { c_slice(input.method, input.method_len) };
     let mut req_state = RequestState::new((egress_nanos as u128) << 64 | (plan_id as u128));
     req_state.route_id = u16::try_from(plan_id).unwrap_or(u16::MAX);
     req_state.ingress_time_nanos = egress_nanos;
+    req_state.method = HttpMethod::from_bytes(method_bytes);
+    req_state.is_tls = (input.flags & AURORA_EGRESS_IN_HTTPS) != 0;
 
     let mut resp_raw_slot = MaybeUninit::<RawHeaderStorage<'_>>::uninit();
     unsafe { RawHeaderStorage::init_at(resp_raw_slot.as_mut_ptr()) };
@@ -122,7 +133,13 @@ unsafe fn run_egress_plugins(
     let ct_bytes = unsafe { c_slice(input.content_type, input.content_type_len) };
     resp_raw.push_synthetic(b"content-type", ct_bytes);
     if (input.flags & AURORA_EGRESS_IN_HAS_CONTENT_ENCODING) != 0 {
-        resp_raw.push_synthetic(b"content-encoding", b"identity");
+        let already_has_ce = resp_raw
+            .as_slice()
+            .iter()
+            .any(|h| h.name.eq_ignore_ascii_case(b"content-encoding"));
+        if !already_has_ce {
+            resp_raw.push_synthetic(b"content-encoding", b"identity");
+        }
     }
 
     let status = if input.upstream_status == 0 {
@@ -178,7 +195,7 @@ unsafe fn run_egress_head(
     let _resp_guard = DropInPlace(resp_slot.as_mut_ptr());
     let resp = unsafe { resp_slot.assume_init_mut() };
     ctx.space
-        .run_egress(ctx.plan_id, ctx.req_state, ctx.req_headers, resp);
+        .run_egress_head_only(ctx.plan_id, ctx.req_state, ctx.req_headers, resp);
 
     let filtered = resp.headers.non_bypass_directives().filter(|item| {
         !item.name.eq_ignore_ascii_case(b"content-length")
@@ -198,21 +215,23 @@ unsafe fn run_egress_head(
         return 1;
     }
 
-    let method_bytes = unsafe { c_slice(input.method, input.method_len) };
-    let is_head = method_bytes.eq_ignore_ascii_case(b"HEAD");
+    let is_head = ctx.req_state.method == HttpMethod::Head;
     let is_ws = (input.flags & AURORA_EGRESS_IN_WEBSOCKET) != 0;
-    let has_ce = (input.flags & AURORA_EGRESS_IN_HAS_CONTENT_ENCODING) != 0;
+    let _ = ae_bytes;
 
-    if (ctx.plan.egress_flags & EGRESS_FLAG_BODY) != 0
-        && !is_head
-        && !is_ws
-        && input.content_length != 0
-        && (200..300).contains(&input.upstream_status)
-    {
+    if (ctx.plan.egress_flags & EGRESS_FLAG_BODY) != 0 && !is_head && !is_ws {
         let max_cap = ctx.plan.max_compress_body_bytes as usize;
         let within_cap = input.content_length == usize::MAX || input.content_length <= max_cap;
         out.max_compress_body_bytes = ctx.plan.max_compress_body_bytes;
-        if !has_ce && within_cap && accepts_supported_encoding(ae_bytes) {
+        if within_cap
+            && ctx.space.wants_egress_body(
+                ctx.plan_id,
+                ctx.req_state,
+                ctx.req_headers,
+                resp,
+                input.content_length,
+            )
+        {
             out.need_body_filter = 1;
         }
     }
@@ -303,74 +322,4 @@ unsafe fn run_egress_body(
         AURORA_EGRESS_PASSTHROUGH
     };
     0
-}
-
-fn trim_ows(mut s: &[u8]) -> &[u8] {
-    while let Some((&b, rest)) = s.split_first() {
-        if b == b' ' || b == b'\t' {
-            s = rest;
-        } else {
-            break;
-        }
-    }
-    while let Some((&b, rest)) = s.split_last() {
-        if b == b' ' || b == b'\t' {
-            s = rest;
-        } else {
-            break;
-        }
-    }
-    s
-}
-
-fn qvalue_is_zero(params: &[u8]) -> bool {
-    for param in params.split(|&b| b == b';') {
-        let p = trim_ows(param);
-        let Some(eq) = p.iter().position(|&b| b == b'=') else {
-            continue;
-        };
-        let key = trim_ows(&p[..eq]);
-        if !key.eq_ignore_ascii_case(b"q") {
-            continue;
-        }
-        let val = trim_ows(&p[eq + 1..]);
-        if val.is_empty() {
-            return true;
-        }
-        let has_nonzero = val.iter().any(|&b| (b'1'..=b'9').contains(&b));
-        return !has_nonzero;
-    }
-    false
-}
-
-fn accepts_supported_encoding(ae: &[u8]) -> bool {
-    for item in ae.split(|&b| b == b',') {
-        let (coding_raw, params) = match item.iter().position(|&b| b == b';') {
-            Some(semi) => (&item[..semi], &item[semi + 1..]),
-            None => (item, &[][..]),
-        };
-        let coding = trim_ows(coding_raw);
-        let supported = coding.eq_ignore_ascii_case(b"zstd")
-            || coding.eq_ignore_ascii_case(b"br")
-            || coding.eq_ignore_ascii_case(b"gzip");
-        if supported && !qvalue_is_zero(params) {
-            return true;
-        }
-    }
-    false
-}
-
-#[cfg(test)]
-mod tests {
-    use super::accepts_supported_encoding;
-
-    #[test]
-    fn accept_encoding_tokens() {
-        assert!(accepts_supported_encoding(b"gzip, deflate, br"));
-        assert!(accepts_supported_encoding(b"zstd;q=1.0, gzip;q=0.5"));
-        assert!(!accepts_supported_encoding(b"x-broken, abbr"));
-        assert!(!accepts_supported_encoding(b"gzip;q=0, br;q=0.000"));
-        assert!(accepts_supported_encoding(b"gzip;q=0, br;q=0.1"));
-        assert!(!accepts_supported_encoding(b"identity"));
-    }
 }

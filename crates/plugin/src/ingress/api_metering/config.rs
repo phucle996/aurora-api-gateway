@@ -1,94 +1,67 @@
-//! Config Compilation & Validation (`api_metering::config`).
-//!
-//! ```text
-//! PluginConfig (JSON) ──► parse_metering_config()
-//!   ├── windows.len() > 4         -> Err(Config)
-//!   ├── blank/invalid etp_id      -> Err(Config) (`None` = local-only, `Some` = Redis ETP sync)
-//!   └── compile_tiers() ──► Box<[CompiledTier]> + default_tier_idx
-//! ```
-
 use std::hash::{Hash, Hasher};
 
 use http::{HeaderName, HeaderValue};
 use rustc_hash::{FxHashMap, FxHasher};
+use serde::{Deserialize, Serialize, Serializer};
 
-use super::arena::MAX_WINDOWS_PER_TIER;
+use super::store::MAX_WINDOWS_PER_TIER;
 use crate::config::PluginConfig;
 use crate::error::PluginError;
 
-/// Evaluation algorithm selected for a metering quota window.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+const DEFAULT_KEY_PREFIX: &str = "aurora";
+const DEFAULT_SYNC_INTERVAL_MS: u64 = 1000;
+const DEFAULT_TASK_WEIGHT: u32 = 35;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum QuotaAlgorithm {
-    /// Sliding window counter with smooth basis-point interpolation.
     #[default]
+    #[serde(alias = "sliding")]
     SlidingWindow,
-    /// Fixed calendar/clock window.
+    #[serde(alias = "fixed")]
     FixedWindow,
-    /// Token bucket for absorbing bursts while constraining sustained rate.
+    #[serde(alias = "token")]
     TokenBucket,
 }
 
-impl QuotaAlgorithm {
-    /// Parses an algorithm identifier from configuration string.
-    pub fn parse(s: &str) -> Self {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "fixed" | "fixed_window" => Self::FixedWindow,
-            "token" | "token_bucket" => Self::TokenBucket,
-            _ => Self::SlidingWindow,
-        }
-    }
-}
-
-/// Static definition of a single quota window within an API metering tier.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QuotaWindowConfig {
-    /// Human-readable identifier for this window (e.g. "monthly_cap", "daily_cap").
     pub name: String,
-    /// Window duration strictly in seconds.
     pub window_seconds: u64,
-    /// Maximum allowed request count within this window.
     pub limit: u64,
-    /// Measurement algorithm applied to this window.
     pub algorithm: QuotaAlgorithm,
 }
 
-/// Action taken when an account exhausts its tier quota or credit balance.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ExhaustedAction {
-    /// Return HTTP 402 Payment Required (Subscription or wallet exhausted).
     #[default]
+    #[serde(
+        rename = "reject_402",
+        alias = "reject402",
+        alias = "402",
+        alias = "payment_required"
+    )]
     Reject402,
-    /// Return HTTP 429 Too Many Requests (Temporary window cooldown).
+    #[serde(
+        rename = "reject_429",
+        alias = "reject429",
+        alias = "429",
+        alias = "too_many_requests"
+    )]
     Reject429,
-    /// Allow request through while recording debt (Pay-as-you-go overage billing).
+    #[serde(alias = "allow", alias = "overage")]
     Passthrough,
 }
 
-impl ExhaustedAction {
-    /// Parses an action from configuration string.
-    pub fn parse(s: &str) -> Self {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "429" | "reject_429" | "too_many_requests" => Self::Reject429,
-            "allow" | "passthrough" | "overage" => Self::Passthrough,
-            _ => Self::Reject402,
-        }
-    }
-}
-
-/// Static configuration for an individual service tier (e.g. "free", "pro", "enterprise").
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TierConfig {
-    /// Canonical tier identifier (e.g. "free", "pro", "enterprise").
+    #[serde(skip_serializing, default)]
     pub name: String,
-    /// Array of sliding, fixed, or token-bucket quota windows bounding this tier (up to 4).
     pub windows: Vec<QuotaWindowConfig>,
-    /// Base cost deducted per request in micro-credits ($10^{-6}$).
     pub cost_per_req_micro_credits: u64,
-    /// Policy executed when any window or credit balance is exhausted.
     pub exhausted_action: ExhaustedAction,
-    /// Enables bounded node-level grace (`clamp(limit / 200, 2, 1000)`) to avoid false 402/429 under multi-core leases.
     pub grace_enabled: bool,
-    /// Optional explicit node-level grace request budget (overrides `clamp(limit / 200, 2, 1000)` when `Some`).
     pub grace_requests: Option<u64>,
 }
 
@@ -110,7 +83,6 @@ impl Default for TierConfig {
     }
 }
 
-/// Computes node-level grace request budget for a given window limit.
 #[inline(always)]
 pub const fn compute_node_grace(limit: u64, grace_enabled: bool, explicit: Option<u64>) -> u64 {
     if !grace_enabled && explicit.is_none() {
@@ -119,7 +91,7 @@ pub const fn compute_node_grace(limit: u64, grace_enabled: bool, explicit: Optio
     if let Some(n) = explicit {
         return n;
     }
-    let pct = limit / 200; // 0.5%
+    let pct = limit / 200;
     if pct < 2 {
         2
     } else if pct > 1000 {
@@ -129,7 +101,6 @@ pub const fn compute_node_grace(limit: u64, grace_enabled: bool, explicit: Optio
     }
 }
 
-/// Precompiled window configuration carrying a pre-validated [`HeaderValue`] and grace ceiling.
 #[derive(Debug, Clone)]
 pub struct CompiledWindow {
     pub cfg: QuotaWindowConfig,
@@ -137,7 +108,6 @@ pub struct CompiledWindow {
     pub node_grace_limit: u64,
 }
 
-/// Precompiled tier definition for zero-allocation hot-path resolution and evaluation.
 #[derive(Debug, Clone)]
 pub struct CompiledTier {
     pub name: String,
@@ -151,18 +121,8 @@ pub struct CompiledTier {
 }
 
 impl CompiledTier {
-    /// Compiles a [`TierConfig`] into an allocation-free hot-path descriptor.
     pub fn compile(cfg: &TierConfig) -> Self {
         let count = cfg.windows.len().min(MAX_WINDOWS_PER_TIER);
-        if cfg.windows.len() > MAX_WINDOWS_PER_TIER {
-            tracing::warn!(
-                tier = %cfg.name,
-                configured = cfg.windows.len(),
-                max = MAX_WINDOWS_PER_TIER,
-                "Tier configured more windows than MAX_WINDOWS_PER_TIER; truncating excess windows"
-            );
-        }
-
         let mut windows = Vec::with_capacity(count);
         let mut has_token_bucket = false;
         let mut fp = FxHasher::default();
@@ -189,8 +149,14 @@ impl CompiledTier {
             });
         }
 
-        let node_grace_requests = if cfg.grace_enabled || cfg.grace_requests.is_some() {
-            cfg.grace_requests.unwrap_or(2)
+        let node_grace_requests = if let Some(explicit) = cfg.grace_requests {
+            explicit
+        } else if cfg.grace_enabled {
+            windows
+                .iter()
+                .map(|w| w.node_grace_limit)
+                .min()
+                .unwrap_or_else(|| compute_node_grace(0, true, None))
         } else {
             0
         };
@@ -208,48 +174,38 @@ impl CompiledTier {
     }
 }
 
-/// Static configuration contract for [`super::plugin::ApiMeteringPlugin`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+fn serialize_header_name<S: Serializer>(name: &HeaderName, s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_str(name.as_str())
+}
+
+fn serialize_header_names<S: Serializer>(names: &[HeaderName], s: S) -> Result<S::Ok, S::Error> {
+    use serde::ser::SerializeSeq;
+    let mut seq = s.serialize_seq(Some(names.len()))?;
+    for name in names {
+        seq.serialize_element(name.as_str())?;
+    }
+    seq.end()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ApiMeteringConfig {
-    /// Ordered list of header names evaluated as hierarchy levels (`L0 -> L1 -> L2`).
+    #[serde(serialize_with = "serialize_header_names")]
     pub account_headers: Vec<HeaderName>,
-    /// Header name specifying client tier (default: `x-plan-tier`).
+    #[serde(serialize_with = "serialize_header_name")]
     pub tier_header: HeaderName,
-    /// Fallback tier name when header is absent or unrecognized (default: `free`).
     pub default_tier: String,
-    /// Initial wallet micro-credits credited to newly discovered accounts.
     pub initial_balance_micro_credits: i64,
-    /// Tier definitions indexed by lowercase name.
     pub tiers: FxHashMap<String, TierConfig>,
-    /// Identifier of the `redis` ETP entry in `EtpRegistry` (`None` = node-local only).
     pub etp_id: Option<String>,
-    /// Batch reconciliation interval in milliseconds when `etp_id` is set (default: `1000`).
     pub sync_interval_ms: u64,
-    /// Namespace prefix applied to Redis keys when `etp_id` is set (default: `"velda"`).
     pub key_prefix: String,
-    /// Scheduling weight (`0` when local-only, `1..=100` when `etp_id` is set).
     pub task_weight: u32,
 }
 
 impl Default for ApiMeteringConfig {
     fn default() -> Self {
         let mut tiers = FxHashMap::default();
-        tiers.insert(
-            "free".to_string(),
-            TierConfig {
-                name: "free".to_string(),
-                windows: vec![QuotaWindowConfig {
-                    name: "monthly_cap".to_string(),
-                    window_seconds: 30 * 86_400,
-                    limit: 10_000,
-                    algorithm: QuotaAlgorithm::FixedWindow,
-                }],
-                cost_per_req_micro_credits: 0,
-                exhausted_action: ExhaustedAction::Reject402,
-                grace_enabled: false,
-                grace_requests: None,
-            },
-        );
+        tiers.insert("free".to_string(), TierConfig::default());
         tiers.insert(
             "pro".to_string(),
             TierConfig {
@@ -294,11 +250,279 @@ impl Default for ApiMeteringConfig {
             initial_balance_micro_credits: 0,
             tiers,
             etp_id: None,
-            sync_interval_ms: 1000,
-            key_prefix: "velda".to_string(),
+            sync_interval_ms: DEFAULT_SYNC_INTERVAL_MS,
+            key_prefix: DEFAULT_KEY_PREFIX.to_string(),
             task_weight: 0,
         }
     }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawApiMeteringConfig {
+    #[serde(default)]
+    account_headers: Option<Vec<String>>,
+    #[serde(default)]
+    account_header: Option<String>,
+    #[serde(default)]
+    tier_header: Option<String>,
+    #[serde(default)]
+    default_tier: Option<String>,
+    #[serde(default)]
+    initial_balance_micro_credits: Option<i64>,
+    #[serde(default)]
+    tiers: Option<FxHashMap<String, RawTierConfig>>,
+    #[serde(default)]
+    etp_id: Option<String>,
+    #[serde(default)]
+    sync_interval_ms: Option<u64>,
+    #[serde(default)]
+    key_prefix: Option<String>,
+    #[serde(default)]
+    task_weight: Option<u32>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawTierConfig {
+    #[serde(default)]
+    windows: Vec<RawQuotaWindowConfig>,
+    #[serde(default)]
+    cost_per_req_micro_credits: u64,
+    #[serde(default)]
+    exhausted_action: ExhaustedAction,
+    #[serde(default)]
+    grace_enabled: bool,
+    #[serde(default)]
+    grace_requests: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawQuotaWindowConfig {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default = "default_window_seconds")]
+    window_seconds: u64,
+    #[serde(default = "default_window_limit")]
+    limit: u64,
+    #[serde(default = "default_window_algorithm")]
+    algorithm: QuotaAlgorithm,
+}
+
+fn default_window_seconds() -> u64 {
+    30 * 86_400
+}
+
+fn default_window_limit() -> u64 {
+    10_000
+}
+
+fn default_window_algorithm() -> QuotaAlgorithm {
+    QuotaAlgorithm::FixedWindow
+}
+
+fn has_control_chars(s: &str) -> bool {
+    s.bytes().any(|b| b < 0x20 || b == 0x7f)
+}
+
+pub fn validate_api_metering_config(
+    plugin_id: &str,
+    raw_config: &serde_json::Value,
+) -> Result<ApiMeteringConfig, PluginError> {
+    let raw: RawApiMeteringConfig = if raw_config.is_null() {
+        RawApiMeteringConfig::default()
+    } else {
+        serde_json::from_value(raw_config.clone()).map_err(|e| {
+            PluginError::Config(format!(
+                "Plugin '{plugin_id}' (api_metering) invalid config: {e}"
+            ))
+        })?
+    };
+
+    if raw.account_headers.is_some() && raw.account_header.is_some() {
+        return Err(PluginError::Config(format!(
+            "Plugin '{plugin_id}': specify either 'account_headers' or 'account_header', not both"
+        )));
+    }
+
+    let account_headers = if let Some(arr) = raw.account_headers {
+        if arr.is_empty() {
+            return Err(PluginError::Config(format!(
+                "Plugin '{plugin_id}': 'account_headers' must not be empty"
+            )));
+        }
+        let mut parsed = Vec::with_capacity(arr.len());
+        for s in arr {
+            let name = HeaderName::from_bytes(s.as_bytes()).map_err(|e| {
+                PluginError::Config(format!(
+                    "Plugin '{plugin_id}': invalid account_headers entry '{s}': {e}"
+                ))
+            })?;
+            parsed.push(name);
+        }
+        parsed
+    } else if let Some(single) = raw.account_header {
+        let name = HeaderName::from_bytes(single.as_bytes()).map_err(|e| {
+            PluginError::Config(format!(
+                "Plugin '{plugin_id}': invalid account_header '{single}': {e}"
+            ))
+        })?;
+        vec![name]
+    } else {
+        vec![
+            HeaderName::from_static("x-tenant-id"),
+            HeaderName::from_static("x-org-id"),
+            HeaderName::from_static("x-account-id"),
+        ]
+    };
+
+    let tier_header = match raw.tier_header {
+        Some(s) => HeaderName::from_bytes(s.as_bytes()).map_err(|e| {
+            PluginError::Config(format!(
+                "Plugin '{plugin_id}': invalid tier_header '{s}': {e}"
+            ))
+        })?,
+        None => HeaderName::from_static("x-plan-tier"),
+    };
+
+    let default_tier = raw
+        .default_tier
+        .as_deref()
+        .unwrap_or("free")
+        .trim()
+        .to_ascii_lowercase();
+    if default_tier.is_empty() || has_control_chars(&default_tier) {
+        return Err(PluginError::Config(format!(
+            "Plugin '{plugin_id}': 'default_tier' must be non-empty without control characters"
+        )));
+    }
+
+    let key_prefix = raw
+        .key_prefix
+        .unwrap_or_else(|| DEFAULT_KEY_PREFIX.to_string());
+    if key_prefix.is_empty() || has_control_chars(&key_prefix) {
+        return Err(PluginError::Config(format!(
+            "Plugin '{plugin_id}': 'key_prefix' must be non-empty without control characters"
+        )));
+    }
+
+    let etp_id = match raw.etp_id {
+        None => None,
+        Some(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() || has_control_chars(trimmed) {
+                return Err(PluginError::Config(format!(
+                    "Plugin '{plugin_id}': 'etp_id' must be a non-empty string or omitted"
+                )));
+            }
+            Some(trimmed.to_string())
+        }
+    };
+
+    let sync_interval_ms = raw.sync_interval_ms.unwrap_or(DEFAULT_SYNC_INTERVAL_MS);
+    if sync_interval_ms == 0 || sync_interval_ms > 60_000 {
+        return Err(PluginError::Config(format!(
+            "Plugin '{plugin_id}': 'sync_interval_ms' ({sync_interval_ms}) must be in 1..=60000"
+        )));
+    }
+
+    let task_weight = match (etp_id.is_some(), raw.task_weight) {
+        (false, _) => 0,
+        (true, None) => DEFAULT_TASK_WEIGHT,
+        (true, Some(w)) => {
+            if w > 100 {
+                return Err(PluginError::Config(format!(
+                    "Plugin '{plugin_id}': 'task_weight' ({w}) must be in 1..=100"
+                )));
+            }
+            w.max(1)
+        }
+    };
+
+    let mut tiers = FxHashMap::default();
+    if let Some(raw_tiers) = raw.tiers {
+        for (raw_name, raw_tier) in raw_tiers {
+            let name = raw_name.trim().to_ascii_lowercase();
+            if name.is_empty() || has_control_chars(&name) {
+                return Err(PluginError::Config(format!(
+                    "Plugin '{plugin_id}': tier name '{raw_name}' is invalid"
+                )));
+            }
+            if tiers.contains_key(&name) {
+                return Err(PluginError::Config(format!(
+                    "Plugin '{plugin_id}': duplicate tier '{name}'"
+                )));
+            }
+            if raw_tier.windows.len() > MAX_WINDOWS_PER_TIER {
+                return Err(PluginError::Config(format!(
+                    "Plugin '{plugin_id}': tier '{name}' defines {} windows, exceeding MAX_WINDOWS_PER_TIER ({MAX_WINDOWS_PER_TIER})",
+                    raw_tier.windows.len()
+                )));
+            }
+
+            let mut windows = Vec::with_capacity(raw_tier.windows.len());
+            for (idx, w) in raw_tier.windows.into_iter().enumerate() {
+                if w.window_seconds == 0 {
+                    return Err(PluginError::Config(format!(
+                        "Plugin '{plugin_id}': tier '{name}' window {idx} has window_seconds == 0"
+                    )));
+                }
+                let w_name = match w.name {
+                    Some(ref s) if !s.trim().is_empty() => {
+                        let trimmed = s.trim();
+                        if has_control_chars(trimmed) {
+                            return Err(PluginError::Config(format!(
+                                "Plugin '{plugin_id}': tier '{name}' window {idx} name contains control characters"
+                            )));
+                        }
+                        trimmed.to_string()
+                    }
+                    _ => format!("window_{idx}"),
+                };
+                windows.push(QuotaWindowConfig {
+                    name: w_name,
+                    window_seconds: w.window_seconds,
+                    limit: w.limit,
+                    algorithm: w.algorithm,
+                });
+            }
+
+            tiers.insert(
+                name.clone(),
+                TierConfig {
+                    name,
+                    windows,
+                    cost_per_req_micro_credits: raw_tier.cost_per_req_micro_credits,
+                    exhausted_action: raw_tier.exhausted_action,
+                    grace_enabled: raw_tier.grace_enabled,
+                    grace_requests: raw_tier.grace_requests,
+                },
+            );
+        }
+    }
+
+    if tiers.is_empty() {
+        tiers = ApiMeteringConfig::default().tiers;
+    }
+
+    Ok(ApiMeteringConfig {
+        account_headers,
+        tier_header,
+        default_tier,
+        initial_balance_micro_credits: raw.initial_balance_micro_credits.unwrap_or(0),
+        tiers,
+        etp_id,
+        sync_interval_ms,
+        key_prefix,
+        task_weight,
+    })
+}
+
+pub(crate) fn parse_metering_config(
+    config: &PluginConfig,
+) -> Result<ApiMeteringConfig, PluginError> {
+    validate_api_metering_config(&config.id, &config.config)
 }
 
 pub(crate) fn compile_tiers(config: &ApiMeteringConfig) -> (Box<[CompiledTier]>, usize) {
@@ -324,182 +548,86 @@ pub(crate) fn compile_tiers(config: &ApiMeteringConfig) -> (Box<[CompiledTier]>,
     (list.into_boxed_slice(), idx)
 }
 
-pub(crate) fn parse_metering_config(
-    config: &PluginConfig,
-) -> Result<ApiMeteringConfig, PluginError> {
-    let account_headers = if let Some(arr) = config
-        .config
-        .get("account_headers")
-        .and_then(|v| v.as_array())
-    {
-        let mut headers = Vec::with_capacity(arr.len());
-        for v in arr {
-            if let Some(s) = v.as_str() {
-                let name = HeaderName::from_bytes(s.as_bytes()).map_err(|e| {
-                    PluginError::Config(format!("Invalid account_header name '{s}': {e}"))
-                })?;
-                headers.push(name);
-            }
-        }
-        headers
-    } else if let Some(single) = config.config.get("account_header").and_then(|v| v.as_str()) {
-        vec![HeaderName::from_bytes(single.as_bytes()).map_err(|e| {
-            PluginError::Config(format!("Invalid account_header name '{single}': {e}"))
-        })?]
-    } else {
-        vec![
-            HeaderName::from_static("x-tenant-id"),
-            HeaderName::from_static("x-org-id"),
-            HeaderName::from_static("x-account-id"),
-        ]
-    };
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
 
-    let tier_header = if let Some(s) = config.config.get("tier_header").and_then(|v| v.as_str()) {
-        HeaderName::from_bytes(s.as_bytes())
-            .map_err(|e| PluginError::Config(format!("Invalid tier_header name '{s}': {e}")))?
-    } else {
-        HeaderName::from_static("x-plan-tier")
-    };
+    #[test]
+    fn validate_defaults_and_roundtrip() {
+        let cfg = validate_api_metering_config("m1", &json!({})).unwrap();
+        assert_eq!(cfg.key_prefix, "aurora");
+        assert_eq!(cfg.account_headers.len(), 3);
+        assert_eq!(cfg.task_weight, 0);
 
-    let default_tier = config
-        .config
-        .get("default_tier")
-        .and_then(|v| v.as_str())
-        .unwrap_or("free")
-        .trim()
-        .to_ascii_lowercase();
-
-    let initial_balance_micro_credits = config
-        .config
-        .get("initial_balance_micro_credits")
-        .and_then(|v| v.as_i64())
-        .unwrap_or(0);
-
-    let mut tiers = FxHashMap::default();
-    if let Some(tier_map) = config.config.get("tiers").and_then(|v| v.as_object()) {
-        for (tier_name, val) in tier_map {
-            let name = tier_name.trim().to_ascii_lowercase();
-            let cost_per_req_micro_credits = val
-                .get("cost_per_req_micro_credits")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0);
-
-            let exhausted_action = val
-                .get("exhausted_action")
-                .and_then(|v| v.as_str())
-                .map(ExhaustedAction::parse)
-                .unwrap_or(ExhaustedAction::Reject402);
-
-            let grace_enabled = val
-                .get("grace_enabled")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            let grace_requests = val.get("grace_requests").and_then(|v| v.as_u64());
-
-            let mut windows = Vec::new();
-            if let Some(win_arr) = val.get("windows").and_then(|v| v.as_array()) {
-                if win_arr.len() > MAX_WINDOWS_PER_TIER {
-                    return Err(PluginError::Config(format!(
-                        "Tier '{name}' defines {} windows, exceeding MAX_WINDOWS_PER_TIER ({MAX_WINDOWS_PER_TIER})",
-                        win_arr.len()
-                    )));
-                }
-                for (idx, w) in win_arr.iter().enumerate() {
-                    let w_name = match w.get("name").and_then(|v| v.as_str()) {
-                        Some(s) => s.to_string(),
-                        None => format!("window_{idx}"),
-                    };
-                    let window_seconds = w
-                        .get("window_seconds")
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(30 * 86_400);
-                    let limit = w.get("limit").and_then(|v| v.as_u64()).unwrap_or(10_000);
-                    let algorithm = w
-                        .get("algorithm")
-                        .and_then(|v| v.as_str())
-                        .map(QuotaAlgorithm::parse)
-                        .unwrap_or(QuotaAlgorithm::FixedWindow);
-
-                    windows.push(QuotaWindowConfig {
-                        name: w_name,
-                        window_seconds,
-                        limit,
-                        algorithm,
-                    });
-                }
-            }
-
-            tiers.insert(
-                name.clone(),
-                TierConfig {
-                    name,
-                    windows,
-                    cost_per_req_micro_credits,
-                    exhausted_action,
-                    grace_enabled,
-                    grace_requests,
-                },
-            );
-        }
+        let serialized = serde_json::to_value(&cfg).unwrap();
+        let reparsed = validate_api_metering_config("m1", &serialized).unwrap();
+        assert_eq!(cfg, reparsed);
     }
 
-    if tiers.is_empty() {
-        tiers = ApiMeteringConfig::default().tiers;
+    #[test]
+    fn validate_rejects_invalid_inputs() {
+        assert!(validate_api_metering_config("m", &json!({"bogus_field": 1})).is_err());
+        assert!(validate_api_metering_config("m", &json!({"account_headers": []})).is_err());
+        assert!(
+            validate_api_metering_config("m", &json!({"account_headers": ["bad header"]})).is_err()
+        );
+        assert!(
+            validate_api_metering_config("m", &json!({"key_prefix": "aurora\r\nflush"})).is_err()
+        );
+        assert!(
+            validate_api_metering_config(
+                "m",
+                &json!({"tiers": {"free": {"exhausted_action": "unknown"}}})
+            )
+            .is_err()
+        );
+        assert!(
+            validate_api_metering_config(
+                "m",
+                &json!({"tiers": {"free": {"windows": [{"window_seconds": 60, "limit": 10, "algorithm": "bogus"}]}}})
+            )
+            .is_err()
+        );
+        assert!(
+            validate_api_metering_config(
+                "m",
+                &json!({"tiers": {"free": {"windows": [{"window_seconds": 0, "limit": 10}]}}})
+            )
+            .is_err()
+        );
+        assert!(
+            validate_api_metering_config(
+                "m",
+                &json!({"tiers": {"free": {"windows": [
+                    {"window_seconds": 1, "limit": 1},
+                    {"window_seconds": 2, "limit": 2},
+                    {"window_seconds": 3, "limit": 3},
+                    {"window_seconds": 4, "limit": 4},
+                    {"window_seconds": 5, "limit": 5}
+                ]}}})
+            )
+            .is_err()
+        );
     }
 
-    let etp_id = match config.config.get("etp_id") {
-        None | Some(serde_json::Value::Null) => None,
-        Some(serde_json::Value::String(s)) => {
-            let trimmed = s.trim();
-            if trimmed.is_empty() {
-                return Err(PluginError::Config(format!(
-                    "Plugin '{}': 'etp_id' must be a non-empty string or omitted",
-                    config.id
-                )));
-            }
-            Some(trimmed.to_string())
-        }
-        Some(_) => {
-            return Err(PluginError::Config(format!(
-                "Plugin '{}': 'etp_id' must be a string",
-                config.id
-            )));
-        }
-    };
-
-    let sync_interval_ms = config
-        .config
-        .get("sync_interval_ms")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(1000);
-
-    let key_prefix = config
-        .config
-        .get("key_prefix")
-        .and_then(|v| v.as_str())
-        .unwrap_or("velda")
-        .to_string();
-
-    let task_weight = if etp_id.is_some() {
-        config
-            .config
-            .get("task_weight")
-            .and_then(|v| v.as_u64())
-            .map(|w| (w as u32).clamp(1, 100))
-            .unwrap_or(35)
-    } else {
-        0
-    };
-
-    Ok(ApiMeteringConfig {
-        account_headers,
-        tier_header,
-        default_tier,
-        initial_balance_micro_credits,
-        tiers,
-        etp_id,
-        sync_interval_ms,
-        key_prefix,
-        task_weight,
-    })
+    #[test]
+    fn validate_account_header_compat_and_grace() {
+        let cfg = validate_api_metering_config(
+            "m",
+            &json!({
+                "account_header": "X-Customer-Id",
+                "tiers": {
+                    "pro": {
+                        "grace_enabled": true,
+                        "windows": [{"name": "daily", "window_seconds": 86400, "limit": 100000}]
+                    }
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(cfg.account_headers, vec![HeaderName::from_static("x-customer-id")]);
+        let compiled = CompiledTier::compile(cfg.tiers.get("pro").unwrap());
+        assert_eq!(compiled.node_grace_requests, 500);
+    }
 }

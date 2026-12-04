@@ -1,91 +1,65 @@
-# API Metering & Monetization Plugin (`api_metering`)
+# Ingress `api_metering` Plugin
 
-`api_metering` enforces **per-request usage quotas**, **prepaid micro-credit billing** ($10^{-6}$ credits), and **hierarchical limits** (such as `tenant -> team -> user` or `tenant -> tier -> customer_id`) right before a request is forwarded upstream.
+Phase 1 ingress plugin (`PreUpstreamPlugin`, `NGX_HTTP_ACCESS_PHASE`) for multi-tenant hierarchical API metering, quota enforcement, and prepaid micro-credit accounting.
 
-In steady state, almost every request is checked and billed **in-memory on the local CPU core** (~`1 µs` overhead for 1-level, ~`3.8 µs` for 3-level) with zero Redis round-trips or heap allocations on the hot path.
+## Execution Model
 
 ```text
-  Incoming Request
-         │
-         ▼
-  [1. Identify Caller] ──► All account headers missing/blank? ──► 400 Bad Request (fail-closed)
-         │
-         ▼ (1 to 3 cumulative hierarchy keys: L0 -> L1 -> L2)
-  [2. Pick Plan Tier]  ──► Match `tier_header` (e.g. free / pro / enterprise, or `default_tier`)
-         │
-         ▼
-  [3. Check & Deduct]  ──► Per-Core Cache (~97% hits) ──► miss ──► Node Shard (64-way)
-         │
-         ├── Allowed        ──► Add `x-metering-*` headers ──► Forward Upstream
-         ├── OverageAllowed ──► Tag `x-metering-overage: true` ──► Forward Upstream
-         └── Exhausted      ──► Return `402` JSON / `429` Too Many Requests
+Request -> resolve_account_keys (SWAR, up to 3 levels: L0 -> L1 -> L2)
+        -> resolve_tier (ASCII case-insensitive scan)
+        -> ShardedMeteringState (2-phase check-then-commit)
+             |-- Per-core LaneArena (64 lanes x 3 levels, local micro-leases)
+             |-- Node-global ShardArena (64 shards, CLOCK eviction, per-account reconcile)
+             '-> Background sync task (optional ETP SoT flush + final shutdown drain)
 ```
 
----
+- **2-phase hierarchy**: Evaluates all present account hierarchy levels before committing any deduction so a rejected child never drains parent quotas.
+- **Per-account reconciliation**: Sync updates refresh only reconciled accounts without invalidating unrelated cached leases across cores.
+- **Eviction & shutdown safety**: Evicting a local lane record flushes uncommitted credit deltas into its node shard; graceful shutdown executes a final SoT drain pass before exit.
+- **Double-charge protection**: Pre-write transport failures revert in-flight deltas for retry; post-write network/timeout failures clear in-flight deltas as ambiguous instead of replaying mutations that may already be committed.
+- **Time source**: Reads `req.state.ingress_time_nanos` for `fixed_window`, `sliding_window`, and `token_bucket` without per-request `Instant::now()` syscalls.
+- **Headers**:
+  - Allowed: injects `x-metering-tier`, `x-metering-remaining`, `x-metering-window`, `x-metering-balance` (and `x-metering-overage: true` in `passthrough` overage).
+  - Rejected (`400`, `402`, `429`): returns JSON with `Cache-Control: no-store`, `Content-Type: application/json; charset=utf-8`, `Content-Length`, and `Retry-After` / `x-metering-*` metadata where applicable.
 
-## 1. Key Capabilities
+## Configuration
 
-- **Hierarchical Multi-Tenant Quotas**: Enforces up to `3` ordered levels (`account_headers`), e.g. `["x-tenant-id", "x-team-id", "x-user-id"]`. If a parent level (like the tenant) runs out of quota, all child users are blocked immediately without deducting partial credits from other levels.
-- **Exact Integer Wallet ($10^{-6}$ Credits)**: Deducts `cost_per_req_micro_credits` using 64-bit signed integers (`1 credit = 1,000,000 micro-credits`) so billing never suffers floating-point rounding drift.
-- **Up to 4 Concurrent Windows per Tier**: Mix `fixed_window`, `sliding_window`, and `token_bucket` (e.g. a 60-second burst limit alongside a 30-day monthly cap).
-- **Predictable Exhaustion Policies**: Choose per tier between `402 Payment Required` (JSON diagnostic body), `429 Too Many Requests`, or `passthrough` (allow traffic while recording overage debt).
-- **Optional Multi-Gateway SoT Sync**: A background Shadow Worker periodically batches local deductions using Lua-free `HINCRBY` / parameterized SQL CTE / DynamoDB `UpdateItem` across 9 SoT ETP backends (`redis`, `valkey`, `dragonfly`, `aws_elasticache`, `gcp_memorystore`, `upstash`, `postgres`, `mysql`, `dynamodb`) without slowing down live traffic.
+Validated strictly via `validate_api_metering_config` (`#[serde(deny_unknown_fields)]`).
 
----
+| Field | Default | Description |
+|---|---:|---|
+| `account_headers` | `["x-tenant-id", "x-org-id", "x-account-id"]` | Non-empty ordered hierarchy headers (`account_header` singular string also accepted, mutually exclusive) |
+| `tier_header` | `"x-plan-tier"` | Request header selecting tier |
+| `default_tier` | `"free"` | Fallback tier when `tier_header` is absent or unmatched |
+| `initial_balance_micro_credits` | `0` | Initial prepaid credit balance per account ($1 = 10^6$ micro-credits) |
+| `tiers` | `free`, `pro`, `enterprise` | Map of tier configs (`windows` up to 4, `cost_per_req_micro_credits`, `exhausted_action`, `grace_enabled`, `grace_requests`) |
+| `etp_id` | `null` | Attached SoT ETP ID (`null` = node-local only, `task_weight = 0`) |
+| `sync_interval_ms` | `1000` | Background flush interval (`1..=60000`) |
+| `key_prefix` | `"aurora"` | Key namespace prefix (non-empty, no ASCII control bytes) |
+| `task_weight` | `35` (when `etp_id` set) | Scheduler weight (`1..=100` when `etp_id` is set, forced `0` otherwise) |
 
-## 2. Where It Runs in Aurora Edge
+- **Window `algorithm`**: `sliding_window` (`sliding`), `fixed_window` (`fixed`), `token_bucket` (`token`); `window_seconds >= 1`.
+- **Tier `exhausted_action`**: `reject_402` (`402`, `payment_required`), `reject_429` (`429`, `too_many_requests`), `passthrough` (`allow`, `overage`).
 
-| Property | Value |
-| :--- | :--- |
-| **Plugin ID** | `api_metering` |
-| **Pipeline Phase** | `ingress` (runs after routing, before upstream forwarding) |
-| **Execution Threads** | Hot path on Frontline Traffic Workers (`aurora-worker-{i}`); optional Redis sync on Shadow Logistics Workers (`aurora-shadow-{i}`) |
-| **Access Scope** | `PluginCapability::header_only(AccessLevel::Write)` (reads/writes headers only; never buffers request bodies) |
-| **Protocols** | HTTP/1.1, HTTP/2, HTTP/3, and gRPC (`SupportedProtocols::ALL_L7`) |
+### Supported SoT ETP Providers
 
----
+- **RESP2** (`redis`, `valkey`, `dragonfly`, `aws_elasticache`, `gcp_memorystore`): chunked pipelined `HINCRBY` on `{prefix}:metering:consumed` (standalone + cluster CRC16 with `-MOVED`/`-ASK`).
+- **Upstash** (`upstash`): HTTP/1.1 `POST /pipeline` (`HINCRBY`, bounded 512 KiB reader supporting `Content-Length` and `Transfer-Encoding: chunked`).
+- **PostgreSQL** (`postgres`): single-RTT batched `UNNEST` CTE upsert into `aurora.aurora_api_metering`.
+- **MySQL** (`mysql`): batched multi-row `INSERT ... ON DUPLICATE KEY UPDATE` + `WHERE k IN (...)` on `aurora.aurora_api_metering`.
+- **DynamoDB** (`dynamodb`): `UpdateItem` (`ADD`) on table `aurora_api_metering` with persistent daily SigV4 `kSigning` cache.
 
-## 3. Prerequisites
+## Layout
 
-- An L7 listener (`http` or `grpc`).
-- Upstream authentication (such as `api_key_auth`, `jwt_auth`, or `hmac_auth`) or trusted ingress headers supplying at least the first header in `account_headers`.
-- *(Optional)* A supported SoT ETP (`redis`, `valkey`, `dragonfly`, `aws_elasticache`, `gcp_memorystore`, `upstash`, `postgres`, `mysql`, or `dynamodb`) in `etp.json` referenced by `etp_id` (omit `etp_id` for node-local-only metering; `postgres`/`mysql`/`dynamodb` auto-create `velda.velda_api_metering` / `velda_api_metering`).
+- [mod.rs](mod.rs) — Public exports.
+- [config.rs](config.rs) — Strict serde schema, validation, and tier compilation.
+- [store.rs](store.rs) — Contiguous `ShardArena` / `LevelArena`, quota window math, lease escrow, and `ShardedMeteringState`.
+- [plugin.rs](plugin.rs) — SWAR key hashing, `ApiMeteringPlugin`, and ingress hot path.
+- [sync.rs](sync.rs) — Unified background flush/reconcile/shutdown-drain loop.
+- [providers/mod.rs](providers/mod.rs) — ETP validation, dispatch, bounded HTTP/1.1 reader, and per-backend clients (`resp.rs`, `upstash.rs`, `postgres.rs`, `mysql.rs`, `dynamodb.rs`).
 
----
+## Verification
 
-## 4. Quick Start
-
-```json
-{
-  "id": "api_metering",
-  "config": {
-    "account_headers": ["x-tenant-id", "x-team-id", "x-user-id"],
-    "tier_header": "x-plan-tier",
-    "default_tier": "free",
-    "initial_balance_micro_credits": 1000000,
-    "tiers": {
-      "free": {
-        "cost_per_req_micro_credits": 0,
-        "exhausted_action": "402",
-        "windows": [
-          {
-            "name": "monthly_cap",
-            "window_seconds": 2592000,
-            "limit": 10000,
-            "algorithm": "fixed_window"
-          }
-        ]
-      }
-    }
-  }
-}
+```bash
+cargo test -p aurora-plugin api_metering
 ```
-
----
-
-## 5. Documentation Map
-
-- **[ARCHITECTURE.md](ARCHITECTURE.md)** — Visual guide to the 3-tier escrow model, 2-phase hierarchical Check-Then-Commit, cache-line memory layout, and Redis reconciliation.
-- **[RUNBOOK.md](RUNBOOK.md)** — Configuration parameters, practical recipes, response/header signals, and incident troubleshooting.
-- **[BENCHMARK.md](BENCHMARK.md)** — `benchmark` 5-tier performance spec, KVM `aurora-gateway` $\leftrightarrow$ `aurora-obs` results, 304k-account memory probe, and `x86-64-v3` ASM audit.
-- **[TEST.md](TEST.md)** — Automated test suite (`16` integration + `3` distributed sync) and live KVM verification results.

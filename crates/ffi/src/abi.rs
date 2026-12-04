@@ -21,6 +21,7 @@ pub const AURORA_EGRESS_MUTATED: u32 = 1;
 
 pub const AURORA_EGRESS_IN_WEBSOCKET: u8 = 1 << 0;
 pub const AURORA_EGRESS_IN_HAS_CONTENT_ENCODING: u8 = 1 << 1;
+pub const AURORA_EGRESS_IN_HTTPS: u8 = 1 << 2;
 
 pub const AURORA_HEADER_OP_SET: u8 = 0;
 pub const AURORA_HEADER_OP_ADD: u8 = 1;

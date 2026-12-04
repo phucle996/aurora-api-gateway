@@ -1,156 +1,139 @@
-//! RFC 9111 HTTP Cache-Control Directive Single-Pass Bitmask Tokenizer.
-//!
-//! Zero-allocation, bounds-safe byte slice scanning for HTTP `Cache-Control` headers.
-//!
-//! ```text
-//!   header_bytes.split(|&b| b == b',')
-//!     ├─ no `=`  ──► no-store | private | public | no-cache (OR into flags: u8)
-//!     └─ has `=` ──► split_once(b'=')
-//!                      ├─ "s-maxage" ──► flags |= CC_FLAG_S_MAXAGE, s_maxage_secs = parse_u32
-//!                      └─ "max-age"  ──► flags |= CC_FLAG_MAX_AGE,  max_age_secs = parse_u32
-//! ```
-
-use std::time::Duration;
-
-/// Single-pass bitmask result for Cache-Control directives.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CacheControlFast {
-    pub flags: u8,
-    pub max_age_secs: Option<u32>,
-    pub s_maxage_secs: Option<u32>,
-}
+use aurora_engine::{HeaderKey, HeaderView};
 
 pub const CC_FLAG_NO_STORE: u8 = 1 << 0;
-pub const CC_FLAG_PRIVATE: u8 = 1 << 1;
-pub const CC_FLAG_PUBLIC: u8 = 1 << 2;
-pub const CC_FLAG_S_MAXAGE: u8 = 1 << 3;
+pub const CC_FLAG_NO_CACHE: u8 = 1 << 1;
+pub const CC_FLAG_PRIVATE: u8 = 1 << 2;
+pub const CC_FLAG_PUBLIC: u8 = 1 << 3;
 pub const CC_FLAG_MAX_AGE: u8 = 1 << 4;
-pub const CC_FLAG_NO_CACHE: u8 = 1 << 5;
+pub const CC_FLAG_S_MAXAGE: u8 = 1 << 5;
+
+const KEY_CACHE_CONTROL: HeaderKey = HeaderKey::from_static("cache-control");
+const KEY_PRAGMA: HeaderKey = HeaderKey::from_static("pragma");
+const KEY_AGE: HeaderKey = HeaderKey::from_static("age");
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CacheControlFast {
+    pub flags: u8,
+    pub max_age: u64,
+    pub s_maxage: u64,
+}
 
 impl CacheControlFast {
     #[inline(always)]
-    pub fn is_no_store_or_private(&self) -> bool {
-        (self.flags & (CC_FLAG_NO_STORE | CC_FLAG_PRIVATE)) != 0
+    pub fn is_uncacheable(self) -> bool {
+        (self.flags & (CC_FLAG_NO_STORE | CC_FLAG_PRIVATE | CC_FLAG_NO_CACHE)) != 0
     }
 
     #[inline(always)]
-    pub fn is_no_cache_or_no_store(&self) -> bool {
-        (self.flags & (CC_FLAG_NO_CACHE | CC_FLAG_NO_STORE)) != 0
-    }
-
-    #[inline(always)]
-    pub fn is_public_or_s_maxage(&self) -> bool {
-        (self.flags & (CC_FLAG_PUBLIC | CC_FLAG_S_MAXAGE)) != 0
-    }
-
-    #[inline(always)]
-    pub fn effective_ttl_secs(&self) -> Option<u32> {
-        self.s_maxage_secs.or(self.max_age_secs)
-    }
-}
-
-#[inline(always)]
-fn trim_ows(mut bytes: &[u8]) -> &[u8] {
-    while let Some((&first, rest)) = bytes.split_first() {
-        if first == b' ' || first == b'\t' {
-            bytes = rest;
-        } else {
-            break;
-        }
-    }
-    while let Some((&last, rest)) = bytes.split_last() {
-        if last == b' ' || last == b'\t' {
-            bytes = rest;
-        } else {
-            break;
-        }
-    }
-    bytes
-}
-
-#[inline(always)]
-fn trim_quotes_and_ows(mut bytes: &[u8]) -> &[u8] {
-    while let Some((&first, rest)) = bytes.split_first() {
-        if first == b' ' || first == b'\t' || first == b'"' {
-            bytes = rest;
-        } else {
-            break;
-        }
-    }
-    while let Some((&last, rest)) = bytes.split_last() {
-        if last == b' ' || last == b'\t' || last == b'"' {
-            bytes = rest;
-        } else {
-            break;
-        }
-    }
-    bytes
-}
-
-#[inline(always)]
-fn parse_u32_ascii(bytes: &[u8]) -> Option<u32> {
-    let digits = trim_quotes_and_ows(bytes);
-    if digits.is_empty() {
-        return None;
-    }
-    let mut acc = 0u32;
-    for &b in digits {
-        if !b.is_ascii_digit() {
+    pub fn effective_ttl(self, default_ttl: u64) -> Option<u64> {
+        if self.is_uncacheable() {
             return None;
         }
-        acc = acc.checked_mul(10)?.checked_add((b - b'0') as u32)?;
+        if (self.flags & CC_FLAG_S_MAXAGE) != 0 {
+            return (self.s_maxage > 0).then_some(self.s_maxage);
+        }
+        if (self.flags & CC_FLAG_MAX_AGE) != 0 {
+            return (self.max_age > 0).then_some(self.max_age);
+        }
+        Some(default_ttl)
     }
-    Some(acc)
 }
 
-/// Parses a `Cache-Control` header byte slice in a single pass with zero heap allocation or panics.
-pub fn parse_cache_control_fast(header_bytes: &[u8]) -> CacheControlFast {
-    let mut flags = 0u8;
-    let mut max_age_secs = None;
-    let mut s_maxage_secs = None;
+#[inline]
+fn parse_u64_unquoted(raw: &[u8]) -> Option<u64> {
+    let mut b = raw.trim_ascii();
+    if b.len() >= 2 && b[0] == b'"' && b[b.len() - 1] == b'"' {
+        b = &b[1..b.len() - 1];
+    }
+    if b.is_empty() {
+        return None;
+    }
+    let mut v = 0u64;
+    for &c in b {
+        if !c.is_ascii_digit() {
+            return None;
+        }
+        v = v.saturating_mul(10).saturating_add((c - b'0') as u64);
+    }
+    Some(v)
+}
 
-    for raw_token in header_bytes.split(|&b| b == b',') {
-        let token = trim_ows(raw_token);
+#[inline]
+pub fn parse_cache_control_fast(raw: &[u8]) -> CacheControlFast {
+    let mut out = CacheControlFast::default();
+    let mut pos = 0usize;
+    let len = raw.len();
+
+    while pos < len {
+        let start = pos;
+        let mut in_quotes = false;
+        while pos < len {
+            let b = raw[pos];
+            if b == b'"' {
+                in_quotes = !in_quotes;
+            } else if b == b',' && !in_quotes {
+                break;
+            }
+            pos += 1;
+        }
+        let token = raw[start..pos].trim_ascii();
+        if pos < len && raw[pos] == b',' {
+            pos += 1;
+        }
         if token.is_empty() {
             continue;
         }
 
-        if let Some(eq_pos) = token.iter().position(|&b| b == b'=') {
-            let directive = trim_ows(token.get(..eq_pos).unwrap_or(&[]));
-            let value = trim_ows(token.get(eq_pos + 1..).unwrap_or(&[]));
+        let (name, val_opt) = match token.iter().position(|&b| b == b'=') {
+            Some(eq) => (token[..eq].trim_ascii(), Some(token[eq + 1..].trim_ascii())),
+            None => (token, None),
+        };
 
-            if directive.eq_ignore_ascii_case(b"s-maxage") {
-                flags |= CC_FLAG_S_MAXAGE;
-                if let Some(secs) = parse_u32_ascii(value) {
-                    s_maxage_secs = Some(secs);
-                }
-            } else if directive.eq_ignore_ascii_case(b"max-age") {
-                flags |= CC_FLAG_MAX_AGE;
-                if let Some(secs) = parse_u32_ascii(value) {
-                    max_age_secs = Some(secs);
-                }
+        if name.eq_ignore_ascii_case(b"no-store") {
+            out.flags |= CC_FLAG_NO_STORE;
+        } else if name.eq_ignore_ascii_case(b"no-cache") {
+            out.flags |= CC_FLAG_NO_CACHE;
+        } else if name.eq_ignore_ascii_case(b"private") {
+            out.flags |= CC_FLAG_PRIVATE;
+        } else if name.eq_ignore_ascii_case(b"public") {
+            out.flags |= CC_FLAG_PUBLIC;
+        } else if name.eq_ignore_ascii_case(b"max-age") {
+            if let Some(v) = val_opt.and_then(parse_u64_unquoted) {
+                out.flags |= CC_FLAG_MAX_AGE;
+                out.max_age = v;
             }
-        } else if token.eq_ignore_ascii_case(b"no-store") {
-            flags |= CC_FLAG_NO_STORE;
-        } else if token.eq_ignore_ascii_case(b"private") {
-            flags |= CC_FLAG_PRIVATE;
-        } else if token.eq_ignore_ascii_case(b"public") {
-            flags |= CC_FLAG_PUBLIC;
-        } else if token.eq_ignore_ascii_case(b"no-cache") {
-            flags |= CC_FLAG_NO_CACHE;
+        } else if name.eq_ignore_ascii_case(b"s-maxage")
+            && let Some(v) = val_opt.and_then(parse_u64_unquoted)
+        {
+            out.flags |= CC_FLAG_S_MAXAGE;
+            out.s_maxage = v;
         }
     }
-
-    CacheControlFast {
-        flags,
-        max_age_secs,
-        s_maxage_secs,
-    }
+    out
 }
 
-/// Parses the effective TTL from an RFC 9111 `Cache-Control` header string.
-pub fn parse_cache_control_ttl(cache_control: &str) -> Option<Duration> {
-    let fast = parse_cache_control_fast(cache_control.as_bytes());
-    fast.effective_ttl_secs()
-        .map(|s| Duration::from_secs(s as u64))
+#[inline]
+pub fn request_disallows_cache(req_headers: &HeaderView<'_>) -> bool {
+    for cc in req_headers.get_all(&KEY_CACHE_CONTROL) {
+        let parsed = parse_cache_control_fast(cc);
+        if (parsed.flags & (CC_FLAG_NO_STORE | CC_FLAG_NO_CACHE)) != 0
+            || ((parsed.flags & CC_FLAG_MAX_AGE) != 0 && parsed.max_age == 0)
+        {
+            return true;
+        }
+    }
+    if let Some(pragma) = req_headers.get(&KEY_PRAGMA)
+        && pragma.trim_ascii().eq_ignore_ascii_case(b"no-cache")
+    {
+        return true;
+    }
+    false
+}
+
+#[inline]
+pub fn upstream_age_secs(resp_headers: &HeaderView<'_>) -> u64 {
+    resp_headers
+        .get(&KEY_AGE)
+        .and_then(parse_u64_unquoted)
+        .unwrap_or(0)
 }

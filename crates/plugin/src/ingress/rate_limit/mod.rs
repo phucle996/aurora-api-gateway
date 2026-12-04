@@ -614,9 +614,11 @@ mod tests {
         }
         assert!(blocked);
 
-        let keys = seen_keys.lock().unwrap();
-        assert!(!keys.is_empty());
-        assert!(keys.iter().all(|k| k == &keys[0]));
+        {
+            let keys = seen_keys.lock().unwrap();
+            assert!(!keys.is_empty());
+            assert!(keys.iter().all(|k| k == &keys[0]));
+        }
 
         let _ = tx.send(true);
         let _ = h_a.await;

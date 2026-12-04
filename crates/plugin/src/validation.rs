@@ -62,6 +62,8 @@ pub fn canonical_protocol_family_for_kind(kind: &str) -> Option<&'static str> {
         "url_rewrite" => Some("http"),
         "openai_token_quota" => Some("http"),
         "bot_detection" => Some("http"),
+        "csrf" => Some("http"),
+        "security_headers" => Some("http"),
         _ => None,
     }
 }
@@ -134,7 +136,7 @@ pub fn validate_plugin_config(plugin: &mut PluginConfig) -> Result<(), PluginErr
         }
         "method_filter" => {
             let normalized =
-                crate::ingress::method_filter::validation::validate_method_filter_config(
+                crate::ingress::method_filter::validate_method_filter_config(
                     &plugin.id,
                     &plugin.config,
                 )?;
@@ -143,7 +145,7 @@ pub fn validate_plugin_config(plugin: &mut PluginConfig) -> Result<(), PluginErr
         }
         "https_redirect" => {
             let normalized =
-                crate::ingress::https_redirect::validation::validate_https_redirect_config(
+                crate::ingress::https_redirect::validate_https_redirect_config(
                     &plugin.id,
                     &plugin.config,
                 )?;
@@ -153,6 +155,15 @@ pub fn validate_plugin_config(plugin: &mut PluginConfig) -> Result<(), PluginErr
         "api_key_auth" => {
             let normalized =
                 crate::ingress::api_key_auth::validation::validate_api_key_auth_config(
+                    &plugin.id,
+                    &plugin.config,
+                )?;
+            plugin.config =
+                serde_json::to_value(normalized).map_err(|e| PluginError::Config(e.to_string()))?;
+        }
+        "api_metering" => {
+            let normalized =
+                crate::ingress::api_metering::validate_api_metering_config(
                     &plugin.id,
                     &plugin.config,
                 )?;
@@ -176,7 +187,7 @@ pub fn validate_plugin_config(plugin: &mut PluginConfig) -> Result<(), PluginErr
                 serde_json::to_value(normalized).map_err(|e| PluginError::Config(e.to_string()))?;
         }
         "canary" => {
-            let normalized = crate::ingress::canary::validation::validate_canary_config(
+            let normalized = crate::ingress::canary::validate_canary_config(
                 &plugin.id,
                 &plugin.config,
             )?;
@@ -220,7 +231,7 @@ pub fn validate_plugin_config(plugin: &mut PluginConfig) -> Result<(), PluginErr
         }
         "header_mutation" => {
             let normalized =
-                crate::ingress::header_mutation::validation::validate_header_mutation_config(
+                crate::ingress::header_mutation::validate_header_mutation_config(
                     &plugin.id,
                     &plugin.config,
                 )?;
@@ -254,11 +265,12 @@ pub fn validate_plugin_config(plugin: &mut PluginConfig) -> Result<(), PluginErr
                 serde_json::to_value(normalized).map_err(|e| PluginError::Config(e.to_string()))?;
         }
         "ja4_filter" => {
+            let normalized = crate::ingress::ja4_filter::validate_ja4_filter_config(
+                &plugin.id,
+                &plugin.config,
+            )?;
             plugin.config =
-                crate::ingress::ja4_filter::validation::validate_ja4_filter_config(
-                    &plugin.id,
-                    &plugin.config,
-                )?;
+                serde_json::to_value(normalized).map_err(|e| PluginError::Config(e.to_string()))?;
         }
         "bot_detection" => {
             plugin.config =

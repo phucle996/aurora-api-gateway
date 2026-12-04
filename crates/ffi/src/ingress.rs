@@ -283,11 +283,10 @@ unsafe fn handle_respond_action(
     out.www_authenticate =
         u8::from(status == 401 && req.headers.bypass_get("www-authenticate").is_none());
 
-    if status == 200
-        && req
-            .headers
-            .bypass_get("x-cache")
-            .is_some_and(|v| v == b"HIT")
+    if req
+        .headers
+        .bypass_get("x-cache")
+        .is_some_and(|v| v == b"HIT")
     {
         out.respond_kind = AURORA_RESPOND_CACHE_HIT;
         global_metrics_ref().cache_hit();
