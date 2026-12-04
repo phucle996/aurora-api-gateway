@@ -3,6 +3,7 @@ package sync
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 
@@ -87,6 +88,7 @@ type snapshot struct {
 	Listeners []listenerRow
 	Plugins   []pluginRow
 	Routes    []routeRow
+	FullState *fullStateSnapshot
 }
 
 type Repository struct {
@@ -124,6 +126,11 @@ func (r *Repository) ReadSnapshot(ctx context.Context) (*snapshot, error) {
 	if err := loadRoutes(ctx, tx, &snap.Routes); err != nil {
 		return nil, err
 	}
+	fullState, err := readFullStateTx(ctx, tx)
+	if err != nil {
+		return nil, httpx.Internal("read full state snapshot", err)
+	}
+	snap.FullState = fullState
 
 	return snap, nil
 }
@@ -336,6 +343,7 @@ func (r *Repository) PublishIfChanged(
 	ctx context.Context,
 	contentDigest string,
 	summary string,
+	snapshotJSON string,
 	renderFinal func(generation uint64) (specJSON string, wireDigest string, err error),
 ) (*Release, bool, error) {
 	tx, err := r.pools.Writer.BeginTx(ctx, nil)
@@ -375,10 +383,10 @@ func (r *Repository) PublishIfChanged(
 	now := db.NowUTC()
 	var created Release
 	if err := tx.QueryRowContext(ctx, `
-		INSERT INTO spec_releases (generation, content_digest, digest, spec_json, summary, created_at)
-		VALUES (?, ?, ?, ?, ?, ?)
+		INSERT INTO spec_releases (generation, content_digest, digest, spec_json, summary, created_at, snapshot_json)
+		VALUES (?, ?, ?, ?, ?, ?, ?)
 		RETURNING id, generation, content_digest, digest, spec_json, summary, created_at
-	`, nextGen, contentDigest, wireDigest, specJSON, summary, now).Scan(
+	`, nextGen, contentDigest, wireDigest, specJSON, summary, now, snapshotJSON).Scan(
 		&created.ID, &created.Generation, &created.ContentDigest, &created.Digest,
 		&created.SpecJSON, &created.Summary, &created.CreatedAt,
 	); err != nil {
@@ -398,6 +406,94 @@ func (r *Repository) PublishIfChanged(
 		return nil, false, httpx.Internal("commit spec release", err)
 	}
 	return &created, true, nil
+}
+
+func (r *Repository) ListReleases(ctx context.Context, limit int) ([]Release, error) {
+	if limit <= 0 || limit > 50 {
+		limit = 20
+	}
+	rows, err := r.pools.Reader.QueryContext(ctx, `
+		WITH history AS (
+			SELECT id, generation, content_digest, digest, summary, created_at
+			FROM spec_releases
+			ORDER BY generation DESC
+			LIMIT ?
+		)
+		SELECT id, generation, content_digest, digest, summary, created_at
+		FROM history
+	`, limit)
+	if err != nil {
+		return nil, httpx.Internal("list spec releases", err)
+	}
+	defer rows.Close()
+
+	out := make([]Release, 0)
+	for rows.Next() {
+		var rel Release
+		if err := rows.Scan(&rel.ID, &rel.Generation, &rel.ContentDigest, &rel.Digest, &rel.Summary, &rel.CreatedAt); err != nil {
+			return nil, httpx.Internal("scan spec release", err)
+		}
+		out = append(out, rel)
+	}
+	return out, rows.Err()
+}
+
+func (r *Repository) GetReleaseByGeneration(ctx context.Context, gen uint64) (*Release, error) {
+	row := r.pools.Reader.QueryRowContext(ctx, `
+		WITH target AS (
+			SELECT id, generation, content_digest, digest, spec_json, summary, created_at
+			FROM spec_releases
+			WHERE generation = ?
+		)
+		SELECT id, generation, content_digest, digest, spec_json, summary, created_at
+		FROM target
+	`, gen)
+	var rel Release
+	err := row.Scan(&rel.ID, &rel.Generation, &rel.ContentDigest, &rel.Digest, &rel.SpecJSON, &rel.Summary, &rel.CreatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, httpx.NotFound("release_not_found", fmt.Sprintf("spec release generation %d not found", gen))
+	}
+	if err != nil {
+		return nil, httpx.Internal("get release by generation", err)
+	}
+	return &rel, nil
+}
+
+func (r *Repository) RestoreGeneration(ctx context.Context, gen uint64) error {
+	tx, err := r.pools.Writer.BeginTx(ctx, nil)
+	if err != nil {
+		return httpx.Internal("begin rollback tx", err)
+	}
+	defer tx.Rollback()
+
+	var snapJSON string
+	err = tx.QueryRowContext(ctx, `
+		WITH target AS (
+			SELECT snapshot_json FROM spec_releases WHERE generation = ?
+		)
+		SELECT snapshot_json FROM target
+	`, gen).Scan(&snapJSON)
+	if errors.Is(err, sql.ErrNoRows) {
+		return httpx.NotFound("release_not_found", fmt.Sprintf("spec release generation %d not found", gen))
+	}
+	if err != nil {
+		return httpx.Internal("query release snapshot", err)
+	}
+	if snapJSON == "" {
+		return httpx.Conflict("snapshot_unavailable", fmt.Sprintf("release generation %d has no restorable state snapshot", gen), nil)
+	}
+
+	var st fullStateSnapshot
+	if err := json.Unmarshal([]byte(snapJSON), &st); err != nil {
+		return httpx.Internal("decode release snapshot", err)
+	}
+	if err := restoreFullStateTx(ctx, tx, &st); err != nil {
+		return httpx.Internal("restore database state", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return httpx.Internal("commit rollback", err)
+	}
+	return nil
 }
 
 func (r *Repository) RecordReport(ctx context.Context, req ReportRequest) error {

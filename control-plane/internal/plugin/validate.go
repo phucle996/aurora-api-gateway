@@ -34,6 +34,10 @@ func validateUpsert(id string, req UpsertRequest) (validatedInput, error) {
 		cfg = map[string]any{}
 	}
 
+	if err := validateKindConfig(kind, cfg); err != nil {
+		return validatedInput{}, err
+	}
+
 	etpIDs, err := extractETPIDs(spec, cfg)
 	if err != nil {
 		return validatedInput{}, err

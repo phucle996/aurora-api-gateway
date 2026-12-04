@@ -1,6 +1,7 @@
 package sync
 
 import (
+	"encoding/json"
 	"net/http"
 	"strconv"
 	"strings"
@@ -104,6 +105,55 @@ func (h *handler) validate(c *gin.Context) {
 		"valid":          true,
 		"content_digest": draft.ContentDigest,
 		"summary":        draft.Summary,
+	})
+}
+
+func (h *handler) listReleases(c *gin.Context) {
+	limit := 20
+	if raw := strings.TrimSpace(c.Query("limit")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil {
+			limit = n
+		}
+	}
+	items, err := h.repo.ListReleases(c.Request.Context(), limit)
+	if err != nil {
+		httpx.WriteError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"items": items, "total": len(items)})
+}
+
+func (h *handler) getRelease(c *gin.Context) {
+	gen, err := strconv.ParseUint(strings.TrimSpace(c.Param("generation")), 10, 64)
+	if err != nil || gen == 0 {
+		httpx.WriteError(c, httpx.Validation("invalid_generation", "generation must be a positive integer"))
+		return
+	}
+	rel, err := h.repo.GetReleaseByGeneration(c.Request.Context(), gen)
+	if err != nil {
+		httpx.WriteError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"release": rel,
+		"spec":    json.RawMessage(rel.SpecJSON),
+	})
+}
+
+func (h *handler) rollbackRelease(c *gin.Context) {
+	gen, err := strconv.ParseUint(strings.TrimSpace(c.Param("generation")), 10, 64)
+	if err != nil || gen == 0 {
+		httpx.WriteError(c, httpx.Validation("invalid_generation", "generation must be a positive integer"))
+		return
+	}
+	rel, err := h.sched.RollbackToGeneration(c.Request.Context(), gen)
+	if err != nil {
+		httpx.WriteError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"rolled_back_to": gen,
+		"active_release": rel,
 	})
 }
 

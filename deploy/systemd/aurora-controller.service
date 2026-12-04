@@ -15,9 +15,10 @@ ConfigurationDirectoryMode=0750
 RuntimeDirectory=aurora
 RuntimeDirectoryMode=0750
 
-Environment="AURORA_HTTP_ADDR=0.0.0.0:8080"
-Environment="AURORA_SQLITE_PATH=/var/lib/aurora/data/aurora.db"
+Environment="AURORA_CP_ADDR=0.0.0.0:8080"
+Environment="AURORA_CP_DB_PATH=/var/lib/aurora/data/aurora.db"
 Environment="AURORA_ADMIN_TOKEN_FILE=/etc/aurora/admin.token"
+Environment="AURORA_SYNC_TOKEN_FILE=/etc/aurora/sync.token"
 EnvironmentFile=-/etc/aurora/controller.env
 
 ExecStart=/usr/local/bin/aurora-controller

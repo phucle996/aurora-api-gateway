@@ -43,8 +43,8 @@ var (
 		"vault", "aws_secrets_manager",
 	}
 	logETPs     = []string{"loki", "elasticsearch", "clickhouse", "s3", "kafka", "otlp", "nats"}
-	metricsETPs = []string{"otlp", "statsd", "clickhouse", "kafka"}
-	traceETPs   = []string{"otlp", "clickhouse", "elasticsearch", "kafka"}
+	metricsETPs = []string{"otlp", "statsd"}
+	traceETPs   = []string{"otlp"}
 )
 
 var catalogList = []KindSpec{
@@ -62,7 +62,7 @@ var catalogList = []KindSpec{
 	{Kind: "canary", Phase: PhaseIngress, ETPMode: ETPNone},
 	{Kind: "request_mirror", Phase: PhaseIngress, ETPMode: ETPNone},
 	{Kind: "url_rewrite", Phase: PhaseIngress, ETPMode: ETPNone},
-	{Kind: "http_cache_lookup", Phase: PhaseIngress, ETPMode: ETPTopLevel, AllowedETPKinds: kvETPs},
+	{Kind: "http_cache_lookup", Phase: PhaseIngress, ETPMode: ETPNone},
 	{Kind: "fault_injection", Phase: PhaseIngress, ETPMode: ETPNone},
 	{Kind: "request_termination", Phase: PhaseIngress, ETPMode: ETPNone},
 	{Kind: "csrf", Phase: PhaseIngress, ETPMode: ETPNone},
@@ -75,7 +75,7 @@ var catalogList = []KindSpec{
 	// Phase 2: Egress (6)
 	{Kind: "security_headers", Phase: PhaseEgress, ETPMode: ETPNone},
 	{Kind: "cors", Phase: PhaseEgress, ETPMode: ETPNone},
-	{Kind: "http_cache_store", Phase: PhaseEgress, ETPMode: ETPTopLevel, AllowedETPKinds: kvETPs},
+	{Kind: "http_cache_store", Phase: PhaseEgress, ETPMode: ETPNone},
 	{Kind: "response_header_mutation", Phase: PhaseEgress, ETPMode: ETPNone},
 	{Kind: "response_compression", Phase: PhaseEgress, ETPMode: ETPNone},
 	{Kind: "openai_token_quota", Phase: PhaseEgress, ETPMode: ETPTopLevel, AllowedETPKinds: sotDataETPs},

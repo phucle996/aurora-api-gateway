@@ -3,15 +3,15 @@
 all: build
 
 # Build all production artifacts for bare-metal / systemd deployment
-build: ui controller control-worker gateway
+build: controller control-worker gateway
 	@echo "==> Production build completed for systemd deployment."
 
-# 1. Build frontend console
+# 1. Build frontend console (optional)
 ui:
 	cd ui && npm run build
 
 # 2. Build Go Control Plane server
-controller: ui
+controller:
 	mkdir -p build/bin
 	cd control-plane && go build -buildvcs=false -trimpath -o ../build/bin/aurora-controller ./cmd
 	cp build/bin/aurora-controller build/aurora-controller
@@ -51,10 +51,15 @@ install: build
 		chmod 600 /etc/aurora/admin.token; \
 		chown aurora:aurora /etc/aurora/admin.token; \
 	fi
+	if [ ! -f /etc/aurora/sync.token ]; then \
+		echo "==> Generating /etc/aurora/sync.token..."; \
+		openssl rand -hex 32 > /etc/aurora/sync.token; \
+		chmod 600 /etc/aurora/sync.token; \
+		chown aurora:aurora /etc/aurora/sync.token; \
+	fi
 	if [ ! -f /etc/aurora/controller.env ]; then \
 		echo "==> Generating /etc/aurora/controller.env..."; \
-		JWT_SECRET=$$(openssl rand -hex 32 2>/dev/null || head -c 32 /dev/urandom | od -A n -v -t x1 | tr -d ' \n'); \
-		printf "AURORA_HTTP_ADDR=0.0.0.0:8080\nAURORA_SQLITE_PATH=/var/lib/aurora/data/aurora.db\nAURORA_ADMIN_TOKEN_FILE=/etc/aurora/admin.token\nAURORA_JWT_SECRET=$$JWT_SECRET\n" > /etc/aurora/controller.env; \
+		printf "AURORA_CP_ADDR=0.0.0.0:8080\nAURORA_CP_DB_PATH=/var/lib/aurora/data/aurora.db\nAURORA_ADMIN_TOKEN_FILE=/etc/aurora/admin.token\nAURORA_SYNC_TOKEN_FILE=/etc/aurora/sync.token\n" > /etc/aurora/controller.env; \
 		chmod 600 /etc/aurora/controller.env; \
 		chown aurora:aurora /etc/aurora/controller.env; \
 	fi

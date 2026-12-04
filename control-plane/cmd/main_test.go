@@ -7,6 +7,7 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/hex"
@@ -16,6 +17,7 @@ import (
 	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -24,6 +26,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/phucle996/aurora-api-gateway/control-plane/internal/auth"
 	"github.com/phucle996/aurora-api-gateway/control-plane/internal/platform/db"
+	"github.com/phucle996/aurora-api-gateway/control-plane/internal/platform/httpx"
 	syncbranch "github.com/phucle996/aurora-api-gateway/control-plane/internal/sync"
 )
 
@@ -383,34 +386,75 @@ func TestControlPlaneEndToEnd(t *testing.T) {
 		t.Fatalf("put listener pg-l4 = %d: %s", rec.Code, rec.Body.String())
 	}
 
-	// 5. Plugins
+	// 5. Plugins (deep schema validation catches bad/unknown fields immediately)
+	rec = doReq(t, router, http.MethodPut, "/api/v1/plugins/rl-unknown", adminTok, map[string]any{
+		"kind":   "rate_limit",
+		"config": map[string]any{"etp_id": "redis-main", "requests": 100},
+	})
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for unknown rate_limit field, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	rec = doReq(t, router, http.MethodPut, "/api/v1/plugins/sec-missing", adminTok, map[string]any{
+		"kind":   "security_headers",
+		"config": map[string]any{},
+	})
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for missing security_headers required keys, got %d: %s", rec.Code, rec.Body.String())
+	}
+
 	rec = doReq(t, router, http.MethodPut, "/api/v1/plugins/rl-bad", adminTok, map[string]any{
 		"kind":   "rate_limit",
-		"config": map[string]any{"etp_id": "idp-kc"},
+		"config": map[string]any{"etp_id": "idp-kc", "rate_per_second": 100, "burst_capacity": 100},
 	})
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 incompatible etp kind, got %d: %s", rec.Code, rec.Body.String())
 	}
 
 	rec = doReq(t, router, http.MethodPut, "/api/v1/plugins/rl-orders", adminTok, map[string]any{
-		"kind":   "rate_limit",
-		"config": map[string]any{"etp_id": "redis-main", "requests": 100, "window_secs": 60},
+		"kind": "rate_limit",
+		"config": map[string]any{
+			"algorithm":       "token_bucket",
+			"etp_id":          "redis-main",
+			"rate_per_second": 100,
+			"burst_capacity":  200,
+			"key_strategy":    "header",
+			"key_headers":     []string{"x-tenant-id"},
+		},
 	})
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("put plugin rl-orders = %d: %s", rec.Code, rec.Body.String())
 	}
 
 	rec = doReq(t, router, http.MethodPut, "/api/v1/plugins/sec-hdr", adminTok, map[string]any{
-		"kind":   "security_headers",
-		"config": map[string]any{},
+		"kind": "security_headers",
+		"config": map[string]any{
+			"hsts":                         map[string]any{"enable": true, "max_age_secs": 31536000, "include_subdomains": true, "preload": false},
+			"frame_options":                "DENY",
+			"content_type_nosniff":         true,
+			"referrer_policy":              "strict-origin-when-cross-origin",
+			"content_security_policy":      nil,
+			"permissions_policy":           nil,
+			"cross_origin_opener_policy":   nil,
+			"cross_origin_embedder_policy": nil,
+			"cross_origin_resource_policy": nil,
+			"cross_domain_policies":        nil,
+			"xss_protection":               nil,
+		},
 	})
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("put plugin sec-hdr = %d: %s", rec.Code, rec.Body.String())
 	}
 
 	rec = doReq(t, router, http.MethodPut, "/api/v1/plugins/health", adminTok, map[string]any{
-		"kind":   "health_probe",
-		"config": map[string]any{},
+		"kind": "health_probe",
+		"config": map[string]any{
+			"listen":            "0.0.0.0:19081",
+			"liveness_path":     "/healthz",
+			"readiness_path":    "/readyz",
+			"check_interval_ms": 1000,
+			"timeout_ms":        500,
+		},
 	})
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("put plugin health = %d: %s", rec.Code, rec.Body.String())
@@ -542,7 +586,7 @@ func TestControlPlaneEndToEnd(t *testing.T) {
 		t.Fatalf("sync validate = %d: %s", valRec.Code, valRec.Body.String())
 	}
 
-	// Monotonic generation bump on mutation & revert
+	// Monotonic generation bump on mutation & atomic rollback to gen 1
 	if rec := doReq(t, router, http.MethodPatch, "/api/v1/routes/orders-v1/enabled", adminTok, map[string]any{"enabled": false}); rec.Code != http.StatusOK {
 		t.Fatalf("toggle route = %d", rec.Code)
 	}
@@ -550,11 +594,65 @@ func TestControlPlaneEndToEnd(t *testing.T) {
 	if err != nil || rel2.Generation != 2 {
 		t.Fatalf("expected generation=2, got %v %v", rel2, err)
 	}
-	if rec := doReq(t, router, http.MethodPatch, "/api/v1/routes/orders-v1/enabled", adminTok, map[string]any{"enabled": true}); rec.Code != http.StatusOK {
-		t.Fatalf("re-enable route = %d", rec.Code)
+
+	// List releases & get release 1 detail
+	relList := doReq(t, router, http.MethodGet, "/api/v1/sync/releases", adminTok, nil)
+	if relList.Code != http.StatusOK {
+		t.Fatalf("list releases = %d: %s", relList.Code, relList.Body.String())
 	}
-	rel3, err := scheduler.ReconcileNow(context.Background())
-	if err != nil || rel3.Generation != 3 {
-		t.Fatalf("expected monotonic generation=3 on revert, got %v %v", rel3, err)
+	relDetail := doReq(t, router, http.MethodGet, "/api/v1/sync/releases/1", adminTok, nil)
+	if relDetail.Code != http.StatusOK {
+		t.Fatalf("get release 1 = %d: %s", relDetail.Code, relDetail.Body.String())
+	}
+
+	// Rollback atomically restores DB state (route re-enabled) and bumps monotonic generation to 3
+	rbRec := doReq(t, router, http.MethodPost, "/api/v1/sync/releases/1/rollback", adminTok, nil)
+	if rbRec.Code != http.StatusOK {
+		t.Fatalf("rollback to gen 1 = %d: %s", rbRec.Code, rbRec.Body.String())
+	}
+	var rbResp struct {
+		RolledBackTo  uint64             `json:"rolled_back_to"`
+		ActiveRelease syncbranch.Release `json:"active_release"`
+	}
+	_ = json.Unmarshal(rbRec.Body.Bytes(), &rbResp)
+	if rbResp.RolledBackTo != 1 || rbResp.ActiveRelease.Generation != 3 {
+		t.Fatalf("unexpected rollback response: %+v", rbResp)
+	}
+	rtCheck := doReq(t, router, http.MethodGet, "/api/v1/routes/orders-v1", adminTok, nil)
+	var rtView struct {
+		Enabled bool `json:"enabled"`
+	}
+	_ = json.Unmarshal(rtCheck.Body.Bytes(), &rtView)
+	if !rtView.Enabled {
+		t.Fatalf("expected route orders-v1 restored to enabled=true after rollback")
+	}
+}
+
+func TestNativeTLSAndMTLS(t *testing.T) {
+	dir := t.TempDir()
+	certPEM, keyPEM := generateTestCert(t, "127.0.0.1", "localhost")
+	certFile := filepath.Join(dir, "server.crt")
+	keyFile := filepath.Join(dir, "server.key")
+	_ = os.WriteFile(certFile, []byte(certPEM), 0o600)
+	_ = os.WriteFile(keyFile, []byte(keyPEM), 0o600)
+
+	// Unpaired cert/key rejected
+	if _, err := httpx.BuildServerTLSConfig(certFile, "", ""); err == nil {
+		t.Fatalf("expected error when keyFile missing")
+	}
+	if _, err := httpx.BuildServerTLSConfig("", "", certFile); err == nil {
+		t.Fatalf("expected error when clientCA set without server cert/key")
+	}
+
+	// Valid TLS config
+	cfg, err := httpx.BuildServerTLSConfig(certFile, keyFile, "")
+	if err != nil || cfg == nil || cfg.MinVersion != tls.VersionTLS12 || cfg.ClientCAs != nil {
+		t.Fatalf("unexpected TLS config: %v %v", cfg, err)
+	}
+
+	// Valid mTLS config requires client cert verification
+	mcfg, err := httpx.BuildServerTLSConfig(certFile, keyFile, certFile)
+	if err != nil || mcfg == nil || mcfg.ClientAuth != tls.RequireAndVerifyClientCert || mcfg.ClientCAs == nil {
+		t.Fatalf("unexpected mTLS config: %v %v", mcfg, err)
 	}
 }

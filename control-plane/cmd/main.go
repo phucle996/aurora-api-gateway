@@ -62,9 +62,15 @@ func main() {
 
 	router := newRouter(pools, authSvc, loginLimiter, scheduler, syncRepo)
 
+	tlsCfg, err := httpx.BuildServerTLSConfig(cfg.TLSCertFile, cfg.TLSKeyFile, cfg.TLSClientCAFile)
+	if err != nil {
+		log.Fatalf("[ControlPlane] configure TLS: %v", err)
+	}
+
 	srv := &http.Server{
 		Addr:              cfg.ListenAddr,
 		Handler:           router,
+		TLSConfig:         tlsCfg,
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
@@ -72,7 +78,18 @@ func main() {
 	defer stop()
 
 	go func() {
-		log.Printf("[ControlPlane] listening on %s (db=%s)", cfg.ListenAddr, cfg.DBPath)
+		if tlsCfg != nil {
+			mode := "TLS"
+			if tlsCfg.ClientCAs != nil {
+				mode = "mTLS"
+			}
+			log.Printf("[ControlPlane] listening on https://%s (%s, db=%s)", cfg.ListenAddr, mode, cfg.DBPath)
+			if err := srv.ListenAndServeTLS("", ""); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				log.Fatalf("[ControlPlane] listen TLS error: %v", err)
+			}
+			return
+		}
+		log.Printf("[ControlPlane] listening on http://%s (db=%s)", cfg.ListenAddr, cfg.DBPath)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Fatalf("[ControlPlane] listen error: %v", err)
 		}

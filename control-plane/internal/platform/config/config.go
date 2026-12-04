@@ -18,6 +18,9 @@ type Config struct {
 	BootstrapPassword string
 	SessionTTL        time.Duration
 	CookieSecure      bool
+	TLSCertFile       string
+	TLSKeyFile        string
+	TLSClientCAFile   string
 }
 
 func Load() Config {
@@ -50,7 +53,12 @@ func Load() Config {
 		}
 	}
 
-	cookieSecure := strings.EqualFold(strings.TrimSpace(os.Getenv("AURORA_CP_COOKIE_SECURE")), "true")
+	tlsCert := strings.TrimSpace(os.Getenv("AURORA_CP_TLS_CERT_FILE"))
+	tlsKey := strings.TrimSpace(os.Getenv("AURORA_CP_TLS_KEY_FILE"))
+	tlsClientCA := strings.TrimSpace(os.Getenv("AURORA_CP_TLS_CLIENT_CA_FILE"))
+
+	cookieSecureRaw := strings.TrimSpace(os.Getenv("AURORA_CP_COOKIE_SECURE"))
+	cookieSecure := strings.EqualFold(cookieSecureRaw, "true") || (cookieSecureRaw == "" && tlsCert != "")
 
 	return Config{
 		ListenAddr:        addr,
@@ -63,5 +71,8 @@ func Load() Config {
 		BootstrapPassword: os.Getenv("AURORA_ADMIN_PASSWORD"),
 		SessionTTL:        time.Duration(sessionHours) * time.Hour,
 		CookieSecure:      cookieSecure,
+		TLSCertFile:       tlsCert,
+		TLSKeyFile:        tlsKey,
+		TLSClientCAFile:   tlsClientCA,
 	}
 }

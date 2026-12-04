@@ -14,4 +14,7 @@ func RegisterAdminRoutes(rg *gin.RouterGroup, sched *Scheduler, repo *Repository
 	g := rg.Group("/sync")
 	g.GET("/status", h.status)
 	g.POST("/validate", h.validate)
+	g.GET("/releases", h.listReleases)
+	g.GET("/releases/:generation", h.getRelease)
+	g.POST("/releases/:generation/rollback", h.rollbackRelease)
 }

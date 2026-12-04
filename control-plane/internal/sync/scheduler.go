@@ -3,6 +3,7 @@ package sync
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"log"
 	"sync"
 	"sync/atomic"
@@ -95,7 +96,10 @@ func (s *Scheduler) loop() {
 func (s *Scheduler) ReconcileNow(ctx context.Context) (*Release, error) {
 	s.reconcileMu.Lock()
 	defer s.reconcileMu.Unlock()
+	return s.reconcileLocked(ctx)
+}
 
+func (s *Scheduler) reconcileLocked(ctx context.Context) (*Release, error) {
 	snap, err := s.repo.ReadSnapshot(ctx)
 	if err != nil {
 		return nil, err
@@ -104,8 +108,12 @@ func (s *Scheduler) ReconcileNow(ctx context.Context) (*Release, error) {
 	if err != nil {
 		return nil, err
 	}
+	snapBytes, err := json.Marshal(snap.FullState)
+	if err != nil {
+		return nil, err
+	}
 
-	rel, published, err := s.repo.PublishIfChanged(ctx, draft.ContentDigest, draft.SummaryText, func(gen uint64) (string, string, error) {
+	rel, published, err := s.repo.PublishIfChanged(ctx, draft.ContentDigest, draft.SummaryText, string(snapBytes), func(gen uint64) (string, string, error) {
 		return renderFinalSpec(draft.Doc, gen)
 	})
 	if err != nil {
@@ -115,6 +123,16 @@ func (s *Scheduler) ReconcileNow(ctx context.Context) (*Release, error) {
 		log.Printf("[SyncScheduler] published spec v5 gen=%d digest=%s (%s)", rel.Generation, rel.Digest[:12], rel.Summary)
 	}
 	return rel, nil
+}
+
+func (s *Scheduler) RollbackToGeneration(ctx context.Context, targetGen uint64) (*Release, error) {
+	s.reconcileMu.Lock()
+	defer s.reconcileMu.Unlock()
+
+	if err := s.repo.RestoreGeneration(ctx, targetGen); err != nil {
+		return nil, err
+	}
+	return s.reconcileLocked(ctx)
 }
 
 func (s *Scheduler) ValidateDryRun(ctx context.Context) (*compiledDraft, error) {
