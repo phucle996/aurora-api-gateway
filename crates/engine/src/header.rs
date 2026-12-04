@@ -14,6 +14,72 @@ pub const HEADER_FLAG_BYPASS: u8 = 1 << 7;
 
 const MAX_INLINE_HEADER_OPS: usize = 32;
 const HEADER_ARENA_INLINE_CAP: usize = 1024;
+const BASE_TAG_CAP: usize = 32;
+
+#[inline(always)]
+const fn header_tag(name: &[u8]) -> u8 {
+    let len = name.len();
+    if len == 0 {
+        return 0;
+    }
+    let first = name[0] | 0x20;
+    let last = name[len - 1] | 0x20;
+    (len as u8) ^ first ^ last.rotate_left(3)
+}
+
+#[inline(always)]
+fn match_tags_simd(tags: &[u8; BASE_TAG_CAP], count: usize, needle: u8) -> u32 {
+    if count == 0 {
+        return 0;
+    }
+    let valid_mask = if count >= BASE_TAG_CAP {
+        u32::MAX
+    } else {
+        (1u32 << count) - 1
+    };
+
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    if count > 16 {
+        use core::arch::x86_64::*;
+        // SAFETY: `avx2` is enabled at compile time and `tags` has exactly 32 contiguous bytes.
+        let m = unsafe {
+            let v = _mm256_loadu_si256(tags.as_ptr().cast::<__m256i>());
+            let t = _mm256_set1_epi8(needle as i8);
+            _mm256_movemask_epi8(_mm256_cmpeq_epi8(v, t)) as u32
+        };
+        return m & valid_mask;
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        use core::arch::x86_64::*;
+        // SAFETY: SSE2 is baseline on x86_64 and `tags` has 32 contiguous bytes.
+        unsafe {
+            let t = _mm_set1_epi8(needle as i8);
+            let lo = _mm_loadu_si128(tags.as_ptr().cast::<__m128i>());
+            let mut m = _mm_movemask_epi8(_mm_cmpeq_epi8(lo, t)) as u32;
+            if count > 16 {
+                let hi = _mm_loadu_si128(tags.as_ptr().add(16).cast::<__m128i>());
+                m |= (_mm_movemask_epi8(_mm_cmpeq_epi8(hi, t)) as u32) << 16;
+            }
+            m & valid_mask
+        }
+    }
+
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let mut m = 0u32;
+        let limit = count.min(BASE_TAG_CAP);
+        let mut i = 0;
+        while i < limit {
+            if tags[i] == needle {
+                m |= 1u32 << i;
+            }
+            i += 1;
+        }
+        m & valid_mask
+    }
+}
 
 #[inline(always)]
 pub const fn header_key(name: &[u8]) -> u64 {
@@ -465,6 +531,7 @@ impl std::fmt::Debug for HeaderOpBuf {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HeaderView<'a> {
     base: &'a [RawHeader<'a>],
+    base_tags: [u8; BASE_TAG_CAP],
     ops: HeaderOpBuf,
 }
 
@@ -487,9 +554,23 @@ impl<'a> HeaderView<'a> {
     /// `dst` must point to valid writable storage aligned for `HeaderView<'a>`.
     #[inline(always)]
     pub unsafe fn init_at(dst: *mut Self, base: &'a [RawHeader<'a>]) {
+        let mut tags = [0u8; BASE_TAG_CAP];
+        let n = base.len().min(BASE_TAG_CAP);
+        let mut i = 0;
+        while i < n {
+            let raw = &base[i];
+            let name = if raw.lowcase_name.len() == raw.name.len() {
+                raw.lowcase_name
+            } else {
+                raw.name
+            };
+            tags[i] = header_tag(name);
+            i += 1;
+        }
         // SAFETY: Caller guarantees `dst` is valid and aligned for `HeaderView<'a>`.
         unsafe {
             std::ptr::addr_of_mut!((*dst).base).write(base);
+            std::ptr::addr_of_mut!((*dst).base_tags).write(tags);
             HeaderOpBuf::init_at(std::ptr::addr_of_mut!((*dst).ops));
         }
     }
@@ -576,10 +657,22 @@ impl<'a> HeaderView<'a> {
             }
         }
 
-        if lane_flag == 0 {
-            for raw in self.base {
+        if lane_flag == 0 && !self.base.is_empty() {
+            let n = self.base.len().min(BASE_TAG_CAP);
+            let mut mask = match_tags_simd(&self.base_tags, n, header_tag(kb));
+            while mask != 0 {
+                let idx = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let raw = &self.base[idx];
                 if raw.matches(kb, is_lower) {
                     return Some(raw.value);
+                }
+            }
+            if self.base.len() > BASE_TAG_CAP {
+                for raw in &self.base[BASE_TAG_CAP..] {
+                    if raw.matches(kb, is_lower) {
+                        return Some(raw.value);
+                    }
                 }
             }
         }
@@ -623,6 +716,26 @@ impl<'a> HeaderView<'a> {
             }
         }
 
+        let base_mask = if include_base && !self.base.is_empty() {
+            match_tags_simd(&self.base_tags, self.base.len().min(BASE_TAG_CAP), header_tag(kb))
+        } else {
+            0
+        };
+        let has_base_tail = include_base && self.base.len() > BASE_TAG_CAP;
+        if base_mask == 0 && !has_base_tail && ops_start >= total {
+            return HeaderValuesIter {
+                view: self,
+                target_lower: [0u8; 64],
+                target_len: 0,
+                overflow_lower: None,
+                hash64: h,
+                base_mask: 0,
+                base_idx: self.base.len(),
+                ops_idx: total,
+                ops_total: total,
+            };
+        }
+
         let mut target_lower = [0u8; 64];
         let (target_len, overflow_lower) = if kb.len() <= 64 {
             let len = kb.len();
@@ -652,7 +765,12 @@ impl<'a> HeaderView<'a> {
             target_len,
             overflow_lower,
             hash64: h,
-            base_idx: if include_base { 0 } else { self.base.len() },
+            base_mask,
+            base_idx: if has_base_tail {
+                BASE_TAG_CAP
+            } else {
+                self.base.len()
+            },
             ops_idx: ops_start,
             ops_total: total,
         }
@@ -862,6 +980,7 @@ pub struct HeaderValuesIter<'a> {
     target_len: usize,
     overflow_lower: Option<Box<[u8]>>,
     hash64: u64,
+    base_mask: u32,
     base_idx: usize,
     ops_idx: usize,
     ops_total: usize,
@@ -876,6 +995,14 @@ impl<'a> Iterator for HeaderValuesIter<'a> {
             .overflow_lower
             .as_deref()
             .unwrap_or(&self.target_lower[..self.target_len]);
+        while self.base_mask != 0 {
+            let idx = self.base_mask.trailing_zeros() as usize;
+            self.base_mask &= self.base_mask - 1;
+            let raw = &self.view.base[idx];
+            if raw.matches(target, true) {
+                return Some(raw.value);
+            }
+        }
         while let Some(raw) = self.view.base.get(self.base_idx) {
             self.base_idx += 1;
             if raw.matches(target, true) {

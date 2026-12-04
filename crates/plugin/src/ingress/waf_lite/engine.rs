@@ -148,59 +148,121 @@ fn classify_bytes(bytes: &[u8], ctx: ScanContext) -> u8 {
     let (mut prev_space, mut prev_dash, mut prev_slash) = {
         use core::arch::x86_64::*;
 
-        // SAFETY: SSE2 is baseline on x86_64 and each iteration validates `i + 16 <= bytes.len()`.
+        // SAFETY: SSE2 is baseline on x86_64 (and AVX2 is compile-time gated below);
+        // each loop iteration checks remaining slice bounds before unaligned SIMD loads.
         unsafe {
-            let v_pct = _mm_set1_epi8(b'%' as i8);
-            let v_zero = _mm_set1_epi8(0);
-            let v_plus = _mm_set1_epi8(b'+' as i8);
-            let v_hash = _mm_set1_epi8(b'#' as i8);
-            let v_bslash = _mm_set1_epi8(b'\\' as i8);
-            let v_space = _mm_set1_epi8(b' ' as i8);
-            let v_dash = _mm_set1_epi8(b'-' as i8);
-            let v_slash = _mm_set1_epi8(b'/' as i8);
-            let v_star = _mm_set1_epi8(b'*' as i8);
-            let v_8 = _mm_set1_epi8(8);
-            let v_14 = _mm_set1_epi8(14);
-
             let mut p_sp = 0u32;
             let mut p_da = 0u32;
             let mut p_sl = 0u32;
 
-            while i + 16 <= bytes.len() {
-                let v = _mm_loadu_si128(bytes.as_ptr().add(i).cast::<__m128i>());
-                let mut dec = _mm_or_si128(_mm_cmpeq_epi8(v, v_pct), _mm_cmpeq_epi8(v, v_zero));
-                if convert_plus {
-                    dec = _mm_or_si128(dec, _mm_cmpeq_epi8(v, v_plus));
-                }
-                if _mm_movemask_epi8(dec) != 0 {
-                    return FLAG_DECODE;
-                }
+            #[cfg(target_feature = "avx2")]
+            if bytes.len() >= 32 {
+                let v_pct = _mm256_set1_epi8(b'%' as i8);
+                let v_zero = _mm256_set1_epi8(0);
+                let v_plus = _mm256_set1_epi8(b'+' as i8);
+                let v_hash = _mm256_set1_epi8(b'#' as i8);
+                let v_bslash = _mm256_set1_epi8(b'\\' as i8);
+                let v_space = _mm256_set1_epi8(b' ' as i8);
+                let v_dash = _mm256_set1_epi8(b'-' as i8);
+                let v_slash = _mm256_set1_epi8(b'/' as i8);
+                let v_star = _mm256_set1_epi8(b'*' as i8);
+                let v_8 = _mm256_set1_epi8(8);
+                let v_14 = _mm256_set1_epi8(14);
 
-                if flags == 0 {
-                    let ctrl_ws = _mm_and_si128(_mm_cmpgt_epi8(v, v_8), _mm_cmpgt_epi8(v_14, v));
-                    let mut cmp = _mm_or_si128(ctrl_ws, _mm_cmpeq_epi8(v, v_hash));
-                    if norm_backslash {
-                        cmp = _mm_or_si128(cmp, _mm_cmpeq_epi8(v, v_bslash));
+                while i + 32 <= bytes.len() {
+                    let v = _mm256_loadu_si256(bytes.as_ptr().add(i).cast::<__m256i>());
+                    let mut dec = _mm256_or_si256(
+                        _mm256_cmpeq_epi8(v, v_pct),
+                        _mm256_cmpeq_epi8(v, v_zero),
+                    );
+                    if convert_plus {
+                        dec = _mm256_or_si256(dec, _mm256_cmpeq_epi8(v, v_plus));
                     }
-                    if _mm_movemask_epi8(cmp) != 0 {
-                        flags = FLAG_COMPACT;
-                    } else {
-                        let sp = _mm_movemask_epi8(_mm_cmpeq_epi8(v, v_space)) as u32;
-                        let da = _mm_movemask_epi8(_mm_cmpeq_epi8(v, v_dash)) as u32;
-                        let sl = _mm_movemask_epi8(_mm_cmpeq_epi8(v, v_slash)) as u32;
-                        let st = _mm_movemask_epi8(_mm_cmpeq_epi8(v, v_star)) as u32;
-                        if (sp & ((sp << 1) | p_sp)) != 0
-                            || (da & ((da << 1) | p_da)) != 0
-                            || (st & ((sl << 1) | p_sl)) != 0
-                        {
-                            flags = FLAG_COMPACT;
+                    if _mm256_movemask_epi8(dec) != 0 {
+                        return FLAG_DECODE;
+                    }
+
+                    if flags == 0 {
+                        let ctrl_ws = _mm256_and_si256(
+                            _mm256_cmpgt_epi8(v, v_8),
+                            _mm256_cmpgt_epi8(v_14, v),
+                        );
+                        let mut cmp = _mm256_or_si256(ctrl_ws, _mm256_cmpeq_epi8(v, v_hash));
+                        if norm_backslash {
+                            cmp = _mm256_or_si256(cmp, _mm256_cmpeq_epi8(v, v_bslash));
                         }
-                        p_sp = (sp >> 15) & 1;
-                        p_da = (da >> 15) & 1;
-                        p_sl = (sl >> 15) & 1;
+                        if _mm256_movemask_epi8(cmp) != 0 {
+                            flags = FLAG_COMPACT;
+                        } else {
+                            let sp = _mm256_movemask_epi8(_mm256_cmpeq_epi8(v, v_space)) as u32;
+                            let da = _mm256_movemask_epi8(_mm256_cmpeq_epi8(v, v_dash)) as u32;
+                            let sl = _mm256_movemask_epi8(_mm256_cmpeq_epi8(v, v_slash)) as u32;
+                            let st = _mm256_movemask_epi8(_mm256_cmpeq_epi8(v, v_star)) as u32;
+                            if (sp & ((sp << 1) | p_sp)) != 0
+                                || (da & ((da << 1) | p_da)) != 0
+                                || (st & ((sl << 1) | p_sl)) != 0
+                            {
+                                flags = FLAG_COMPACT;
+                            }
+                            p_sp = sp >> 31;
+                            p_da = da >> 31;
+                            p_sl = sl >> 31;
+                        }
                     }
+                    i += 32;
                 }
-                i += 16;
+            }
+
+            if i + 16 <= bytes.len() {
+                let v_pct = _mm_set1_epi8(b'%' as i8);
+                let v_zero = _mm_set1_epi8(0);
+                let v_plus = _mm_set1_epi8(b'+' as i8);
+                let v_hash = _mm_set1_epi8(b'#' as i8);
+                let v_bslash = _mm_set1_epi8(b'\\' as i8);
+                let v_space = _mm_set1_epi8(b' ' as i8);
+                let v_dash = _mm_set1_epi8(b'-' as i8);
+                let v_slash = _mm_set1_epi8(b'/' as i8);
+                let v_star = _mm_set1_epi8(b'*' as i8);
+                let v_8 = _mm_set1_epi8(8);
+                let v_14 = _mm_set1_epi8(14);
+
+                while i + 16 <= bytes.len() {
+                    let v = _mm_loadu_si128(bytes.as_ptr().add(i).cast::<__m128i>());
+                    let mut dec = _mm_or_si128(_mm_cmpeq_epi8(v, v_pct), _mm_cmpeq_epi8(v, v_zero));
+                    if convert_plus {
+                        dec = _mm_or_si128(dec, _mm_cmpeq_epi8(v, v_plus));
+                    }
+                    if _mm_movemask_epi8(dec) != 0 {
+                        return FLAG_DECODE;
+                    }
+
+                    if flags == 0 {
+                        let ctrl_ws =
+                            _mm_and_si128(_mm_cmpgt_epi8(v, v_8), _mm_cmpgt_epi8(v_14, v));
+                        let mut cmp = _mm_or_si128(ctrl_ws, _mm_cmpeq_epi8(v, v_hash));
+                        if norm_backslash {
+                            cmp = _mm_or_si128(cmp, _mm_cmpeq_epi8(v, v_bslash));
+                        }
+                        if _mm_movemask_epi8(cmp) != 0 {
+                            flags = FLAG_COMPACT;
+                        } else {
+                            let sp = _mm_movemask_epi8(_mm_cmpeq_epi8(v, v_space)) as u32;
+                            let da = _mm_movemask_epi8(_mm_cmpeq_epi8(v, v_dash)) as u32;
+                            let sl = _mm_movemask_epi8(_mm_cmpeq_epi8(v, v_slash)) as u32;
+                            let st = _mm_movemask_epi8(_mm_cmpeq_epi8(v, v_star)) as u32;
+                            if (sp & ((sp << 1) | p_sp)) != 0
+                                || (da & ((da << 1) | p_da)) != 0
+                                || (st & ((sl << 1) | p_sl)) != 0
+                            {
+                                flags = FLAG_COMPACT;
+                            }
+                            p_sp = (sp >> 15) & 1;
+                            p_da = (da >> 15) & 1;
+                            p_sl = (sl >> 15) & 1;
+                        }
+                    }
+                    i += 16;
+                }
             }
             (p_sp != 0, p_da != 0, p_sl != 0)
         }

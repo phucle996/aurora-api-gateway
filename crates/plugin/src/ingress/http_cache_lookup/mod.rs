@@ -254,22 +254,23 @@ impl PreUpstreamPlugin for HttpCacheLookupPlugin {
         req.headers.insert_bypass_u64(&KEY_AGE, hit.age_secs);
         req.headers
             .insert_bypass_static(b"vary", b"Accept-Encoding");
-        if let Some(ref ct) = hit.content_type {
+        let meta = &hit.meta;
+        if let Some(ref ct) = meta.content_type {
             req.headers.insert_bypass(&KEY_CONTENT_TYPE, ct);
         }
         if let Some(enc) = hit.content_encoding {
             req.headers.insert_bypass(&KEY_CONTENT_ENCODING, enc.as_bytes());
         }
-        if let Some(ref etag) = hit.etag {
+        if let Some(ref etag) = meta.etag {
             req.headers.insert_bypass(&KEY_ETAG, etag);
         }
-        if let Some(ref loc) = hit.location {
+        if let Some(ref loc) = meta.location {
             req.headers.insert_bypass(&KEY_LOCATION, loc);
         }
-        if let Some(ref lm) = hit.last_modified {
+        if let Some(ref lm) = meta.last_modified {
             req.headers.insert_bypass(&KEY_LAST_MODIFIED, lm);
         }
-        if let Some(ref cc) = hit.cache_control {
+        if let Some(ref cc) = meta.cache_control {
             req.headers.insert_bypass(&KEY_CACHE_CONTROL, cc);
         }
 
@@ -278,7 +279,7 @@ impl PreUpstreamPlugin for HttpCacheLookupPlugin {
         } else {
             hit.body
         };
-        Action::Respond(LocalResponse::from_shared(hit.status, body))
+        Action::Respond(LocalResponse::from_shared(meta.status, body))
     }
 
     #[inline(always)]

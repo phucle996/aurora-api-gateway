@@ -4,15 +4,121 @@ use std::sync::Arc;
 
 use base64::Engine as _;
 use bytes::Bytes;
-use flate2::Compression;
-use flate2::write::{DeflateEncoder, GzEncoder};
+use flate2::{Compress, Compression, Crc, FlushCompress, Status};
+use zstd::bulk::Compressor as ZstdCompressor;
 use zstd::dict::EncoderDictionary;
 
 pub const BUILTIN_COMMON_JSON_REST_DICT: &[u8] =
     include_bytes!("dictionaries/common_json_rest.dict");
 
+struct ReusableCompress {
+    inner: Compress,
+    level: u32,
+}
+
+impl ReusableCompress {
+    fn new(level: u32, zlib_header: bool) -> Self {
+        Self {
+            inner: Compress::new(Compression::new(level), zlib_header),
+            level,
+        }
+    }
+
+    #[inline]
+    fn reset_for(&mut self, level: u32, zlib_header: bool) -> &mut Compress {
+        if self.level != level {
+            self.inner = Compress::new(Compression::new(level), zlib_header);
+            self.level = level;
+        } else {
+            self.inner.reset();
+        }
+        &mut self.inner
+    }
+}
+
+struct ReusableZstd {
+    inner: Option<ZstdCompressor<'static>>,
+    level: i32,
+    dict_ptr: usize,
+}
+
+impl ReusableZstd {
+    const fn empty() -> Self {
+        Self {
+            inner: None,
+            level: 0,
+            dict_ptr: 0,
+        }
+    }
+
+    #[inline]
+    fn compress_into(
+        &mut self,
+        payload: &[u8],
+        level: i32,
+        dict: Option<&CompiledZstdDict>,
+        out: &mut Vec<u8>,
+    ) -> io::Result<()> {
+        let dict_ptr = dict.map_or(0, |d| Arc::as_ptr(&d.dict) as usize);
+        let comp = match self.inner.as_mut() {
+            Some(c) => {
+                if dict_ptr != self.dict_ptr || (dict_ptr == 0 && self.level != level) {
+                    if let Some(d) = dict {
+                        c.set_prepared_dictionary(&d.dict)?;
+                    } else {
+                        c.set_compression_level(level)?;
+                    }
+                    self.level = level;
+                    self.dict_ptr = dict_ptr;
+                }
+                c
+            }
+            None => {
+                let c = if let Some(d) = dict {
+                    ZstdCompressor::with_prepared_dictionary(&d.dict)?
+                } else {
+                    ZstdCompressor::new(level)?
+                };
+                self.level = level;
+                self.dict_ptr = dict_ptr;
+                self.inner.insert(c)
+            }
+        };
+        let bound = zstd::zstd_safe::compress_bound(payload.len());
+        out.reserve(bound);
+        comp.compress_to_buffer(payload, out)?;
+        Ok(())
+    }
+}
+
 thread_local! {
     static SCRATCH_BUF: RefCell<Vec<u8>> = RefCell::new(Vec::with_capacity(64 * 1024));
+    static GZIP_COMPRESS: RefCell<ReusableCompress> = RefCell::new(ReusableCompress::new(6, false));
+    static DEFLATE_COMPRESS: RefCell<ReusableCompress> = RefCell::new(ReusableCompress::new(6, true));
+    static ZSTD_COMPRESS: RefCell<ReusableZstd> = const { RefCell::new(ReusableZstd::empty()) };
+}
+
+#[inline]
+fn finish_compress(compress: &mut Compress, payload: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
+    let mut consumed = 0usize;
+    out.reserve((payload.len() + (payload.len() >> 3) + 64).max(256));
+    loop {
+        let before_in = compress.total_in();
+        let before_out = compress.total_out();
+        if out.capacity() - out.len() < 256 {
+            out.reserve(4096.max(payload.len().saturating_sub(consumed)));
+        }
+        let status = compress.compress_vec(&payload[consumed..], out, FlushCompress::Finish)?;
+        consumed += (compress.total_in() - before_in) as usize;
+        match status {
+            Status::StreamEnd => return Ok(()),
+            Status::Ok | Status::BufError => {
+                if compress.total_in() == before_in && compress.total_out() == before_out {
+                    out.reserve(4096);
+                }
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -248,14 +354,28 @@ pub(crate) fn compress_to_vec(
         scratch.clear();
         match alg {
             CompressionAlgorithm::Gzip => {
-                let mut enc = GzEncoder::new(&mut *scratch, Compression::new(gzip_level));
-                enc.write_all(payload)?;
-                enc.finish()?;
+                let xfl = match gzip_level {
+                    9 => 2,
+                    1 => 4,
+                    _ => 0,
+                };
+                scratch.extend_from_slice(&[0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, xfl, 0xff]);
+                GZIP_COMPRESS.with(|c| {
+                    let mut state = c.borrow_mut();
+                    let comp = state.reset_for(gzip_level, false);
+                    finish_compress(comp, payload, &mut scratch)
+                })?;
+                let mut crc = Crc::new();
+                crc.update(payload);
+                scratch.extend_from_slice(&crc.sum().to_le_bytes());
+                scratch.extend_from_slice(&(payload.len() as u32).to_le_bytes());
             }
             CompressionAlgorithm::Deflate => {
-                let mut enc = DeflateEncoder::new(&mut *scratch, Compression::new(gzip_level));
-                enc.write_all(payload)?;
-                enc.finish()?;
+                DEFLATE_COMPRESS.with(|c| {
+                    let mut state = c.borrow_mut();
+                    let comp = state.reset_for(gzip_level, true);
+                    finish_compress(comp, payload, &mut scratch)
+                })?;
             }
             CompressionAlgorithm::Brotli => {
                 let mut enc = brotli::CompressorWriter::new(&mut *scratch, 4096, brotli_level, 20);
@@ -264,13 +384,10 @@ pub(crate) fn compress_to_vec(
                 drop(enc);
             }
             CompressionAlgorithm::Zstd => {
-                let mut enc = if let Some(d) = zstd_dict {
-                    zstd::stream::write::Encoder::with_prepared_dictionary(&mut *scratch, &d.dict)?
-                } else {
-                    zstd::stream::write::Encoder::new(&mut *scratch, zstd_level)?
-                };
-                enc.write_all(payload)?;
-                enc.finish()?;
+                ZSTD_COMPRESS.with(|c| {
+                    c.borrow_mut()
+                        .compress_into(payload, zstd_level, zstd_dict, &mut scratch)
+                })?;
             }
         }
         let out = scratch.clone();

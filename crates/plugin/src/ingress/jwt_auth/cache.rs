@@ -36,21 +36,21 @@ pub fn is_plausible_jwt_shape(token: &str) -> bool {
     if bytes.len() < 5 || bytes.len() > MAX_JWT_TOKEN_BYTES {
         return false;
     }
-    let Some(first_dot) = bytes.iter().position(|&b| b == b'.') else {
+    let Some(first_dot) = memchr::memchr(b'.', bytes) else {
         return false;
     };
     if first_dot == 0 {
         return false;
     }
     let rest = &bytes[first_dot + 1..];
-    let Some(second_rel) = rest.iter().position(|&b| b == b'.') else {
+    let Some(second_rel) = memchr::memchr(b'.', rest) else {
         return false;
     };
     if second_rel == 0 {
         return false;
     }
     let sig = &rest[second_rel + 1..];
-    !sig.is_empty() && !sig.contains(&b'.')
+    !sig.is_empty() && memchr::memchr(b'.', sig).is_none()
 }
 
 #[inline(always)]

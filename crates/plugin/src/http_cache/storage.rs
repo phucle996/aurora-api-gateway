@@ -12,17 +12,21 @@ use crate::egress::response_compression::{
 pub const NUM_SHARDS: usize = 64;
 const SHARD_MASK: usize = NUM_SHARDS - 1;
 
+pub struct CachedMeta {
+    pub status: u16,
+    pub content_type: Option<Box<[u8]>>,
+    pub etag: Option<Box<[u8]>>,
+    pub location: Option<Box<[u8]>>,
+    pub last_modified: Option<Box<[u8]>>,
+    pub cache_control: Option<Box<[u8]>>,
+}
+
 #[derive(Clone)]
 pub struct CacheLookupHit {
-    pub status: u16,
     pub age_secs: u64,
     pub body: Arc<[u8]>,
     pub content_encoding: Option<CompressionAlgorithm>,
-    pub content_type: Option<Arc<[u8]>>,
-    pub etag: Option<Arc<[u8]>>,
-    pub location: Option<Arc<[u8]>>,
-    pub last_modified: Option<Arc<[u8]>>,
-    pub cache_control: Option<Arc<[u8]>>,
+    pub meta: Arc<CachedMeta>,
 }
 
 pub struct CacheStoreInput<'a> {
@@ -41,7 +45,6 @@ pub struct CacheStoreInput<'a> {
 }
 
 struct CacheSlot {
-    status: u16,
     stored_at: u64,
     expires_at: u64,
     origin_age: u64,
@@ -52,11 +55,7 @@ struct CacheSlot {
     gzip: Option<Arc<[u8]>>,
     br: Option<Arc<[u8]>>,
     zstd: Option<Arc<[u8]>>,
-    content_type: Option<Arc<[u8]>>,
-    etag: Option<Arc<[u8]>>,
-    location: Option<Arc<[u8]>>,
-    last_modified: Option<Arc<[u8]>>,
-    cache_control: Option<Arc<[u8]>>,
+    meta: Arc<CachedMeta>,
 }
 
 impl CacheSlot {
@@ -164,15 +163,10 @@ impl HttpCacheStorage {
             .origin_age
             .saturating_add(now_secs.saturating_sub(slot.stored_at));
         Some(CacheLookupHit {
-            status: slot.status,
             age_secs,
             body,
             content_encoding,
-            content_type: slot.content_type.as_ref().map(Arc::clone),
-            etag: slot.etag.as_ref().map(Arc::clone),
-            location: slot.location.as_ref().map(Arc::clone),
-            last_modified: slot.last_modified.as_ref().map(Arc::clone),
-            cache_control: slot.cache_control.as_ref().map(Arc::clone),
+            meta: Arc::clone(&slot.meta),
         })
     }
 
@@ -198,8 +192,16 @@ impl HttpCacheStorage {
             Some(CompressionAlgorithm::Deflate) => return false,
         };
 
-        let slot = CacheSlot {
+        let meta = Arc::new(CachedMeta {
             status: input.status,
+            content_type: input.content_type.map(Box::from),
+            etag: input.etag.map(Box::from),
+            location: input.location.map(Box::from),
+            last_modified: input.last_modified.map(Box::from),
+            cache_control: input.cache_control.map(Box::from),
+        });
+
+        let slot = CacheSlot {
             stored_at: input.now_secs,
             expires_at: input.now_secs.saturating_add(input.ttl_secs),
             origin_age: input.origin_age,
@@ -210,11 +212,7 @@ impl HttpCacheStorage {
             gzip,
             br,
             zstd,
-            content_type: input.content_type.map(Arc::from),
-            etag: input.etag.map(Arc::from),
-            location: input.location.map(Arc::from),
-            last_modified: input.last_modified.map(Arc::from),
-            cache_control: input.cache_control.map(Arc::from),
+            meta,
         };
 
         let shard = self.shard_for(input.key_hash);

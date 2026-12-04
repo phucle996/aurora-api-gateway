@@ -136,15 +136,17 @@ fn contains_icase(haystack: &[u8], needle_lower: &[u8]) -> bool {
     }
     let first_lo = needle_lower[0];
     let first_hi = first_lo.to_ascii_uppercase();
-    let mut i = 0;
     let end = haystack.len() - n;
+    let mut i = 0;
     while i <= end {
-        let b = haystack[i];
-        if (b == first_lo || b == first_hi) && haystack[i..i + n].eq_ignore_ascii_case(needle_lower)
-        {
+        let Some(rel) = memchr::memchr2(first_lo, first_hi, &haystack[i..=end]) else {
+            return false;
+        };
+        let pos = i + rel;
+        if haystack[pos..pos + n].eq_ignore_ascii_case(needle_lower) {
             return true;
         }
-        i += 1;
+        i = pos + 1;
     }
     false
 }

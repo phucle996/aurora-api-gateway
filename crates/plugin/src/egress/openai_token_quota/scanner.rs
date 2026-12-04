@@ -29,15 +29,13 @@ fn skip_ws(buf: &[u8], mut i: usize) -> usize {
 fn skip_json_string(buf: &[u8], open_quote: usize) -> Option<(usize, usize)> {
     let start = open_quote + 1;
     let mut i = start;
-    while let Some(&b) = buf.get(i) {
-        if b == b'"' {
-            return Some((start, i));
+    while i < buf.len() {
+        let rel = memchr::memchr2(b'"', b'\\', &buf[i..])?;
+        let pos = i + rel;
+        if buf[pos] == b'"' {
+            return Some((start, pos));
         }
-        if b == b'\\' {
-            i = i.saturating_add(2);
-        } else {
-            i += 1;
-        }
+        i = pos.saturating_add(2);
     }
     None
 }

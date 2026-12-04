@@ -536,21 +536,91 @@ struct JoseHeader<'a> {
     crit: Option<Vec<String>>,
 }
 
+#[inline]
+fn skip_json_ws(b: &[u8], mut i: usize) -> usize {
+    while i < b.len() && matches!(b[i], b' ' | b'\t' | b'\r' | b'\n') {
+        i += 1;
+    }
+    i
+}
+
+#[inline]
+fn scan_plain_json_str(b: &[u8], i: usize) -> Option<(&[u8], usize)> {
+    if i >= b.len() || b[i] != b'"' {
+        return None;
+    }
+    let start = i + 1;
+    let rel = memchr::memchr2(b'"', b'\\', &b[start..])?;
+    let pos = start + rel;
+    if b[pos] == b'\\' {
+        return None;
+    }
+    Some((&b[start..pos], pos + 1))
+}
+
+#[inline]
+fn parse_jose_header_fast(bytes: &[u8]) -> Option<(u8, Option<&[u8]>)> {
+    let mut i = skip_json_ws(bytes, 0);
+    if bytes.get(i).copied() != Some(b'{') {
+        return None;
+    }
+    i = skip_json_ws(bytes, i + 1);
+    let mut alg_u4: Option<u8> = None;
+    let mut kid: Option<&[u8]> = None;
+
+    if bytes.get(i).copied() == Some(b'}') {
+        return None;
+    }
+
+    loop {
+        let (key, next_i) = scan_plain_json_str(bytes, i)?;
+        i = skip_json_ws(bytes, next_i);
+        if bytes.get(i).copied() != Some(b':') {
+            return None;
+        }
+        i = skip_json_ws(bytes, i + 1);
+        if key == b"crit" {
+            return None;
+        }
+        let (val, val_end) = scan_plain_json_str(bytes, i)?;
+        if key == b"alg" {
+            let s = std::str::from_utf8(val).ok()?;
+            alg_u4 = Some(JwtAlgorithm::parse_alg_u4(s)?);
+        } else if key == b"kid" {
+            kid = Some(val);
+        }
+        i = skip_json_ws(bytes, val_end);
+        match bytes.get(i).copied() {
+            Some(b',') => i = skip_json_ws(bytes, i + 1),
+            Some(b'}') => {
+                i = skip_json_ws(bytes, i + 1);
+                if i == bytes.len() {
+                    return alg_u4.map(|a| (a, kid));
+                }
+                return None;
+            }
+            _ => return None,
+        }
+    }
+}
+
 #[inline(never)]
 pub fn verify_jwt(
     token: &str,
     policy: &JwtValidationPolicy<'_>,
     now_epoch: u64,
 ) -> Result<VerifiedToken, JwtVerifyError> {
-    let first_dot = token.find('.').ok_or(JwtVerifyError::MalformedToken)?;
-    let rest = &token[first_dot + 1..];
-    let second_dot_offset = rest.find('.').ok_or(JwtVerifyError::MalformedToken)?;
+    let token_bytes = token.as_bytes();
+    let first_dot = memchr::memchr(b'.', token_bytes).ok_or(JwtVerifyError::MalformedToken)?;
+    let rest_bytes = &token_bytes[first_dot + 1..];
+    let second_dot_offset =
+        memchr::memchr(b'.', rest_bytes).ok_or(JwtVerifyError::MalformedToken)?;
     let second_dot = first_dot + 1 + second_dot_offset;
 
     if first_dot == 0
         || second_dot_offset == 0
-        || second_dot + 1 >= token.len()
-        || rest[second_dot_offset + 1..].contains('.')
+        || second_dot + 1 >= token_bytes.len()
+        || memchr::memchr(b'.', &rest_bytes[second_dot_offset + 1..]).is_some()
     {
         return Err(JwtVerifyError::MalformedToken);
     }
@@ -558,26 +628,38 @@ pub fn verify_jwt(
     let header_b64 = &token[..first_dot];
     let payload_b64 = &token[first_dot + 1..second_dot];
     let signature_b64 = &token[second_dot + 1..];
-    let signing_input = &token.as_bytes()[..second_dot];
+    let signing_input = &token_bytes[..second_dot];
 
     let mut header_stack_buf = [0u8; 512];
     let header_bytes = decode_base64url_to_slice(header_b64, &mut header_stack_buf)?;
-    let header_json: JoseHeader<'_> =
-        serde_json::from_slice(header_bytes).map_err(|_| JwtVerifyError::MalformedToken)?;
 
-    if header_json.crit.as_ref().is_some_and(|c| !c.is_empty()) {
-        return Err(JwtVerifyError::MalformedToken);
-    }
-
-    let header_alg_u4 =
-        JwtAlgorithm::parse_alg_u4(header_json.alg).ok_or(JwtVerifyError::AlgorithmMismatch)?;
-
-    let slot_idx = match header_json.kid.as_deref() {
-        Some(kid_str) => {
-            let kid_u64 = hash_kid_salted(kid_str.as_bytes(), policy.boot_salt);
-            policy.key_table.resolve_slot_by_kid_u64(kid_u64)?
+    let (header_alg_u4, slot_idx) = if let Some((alg_u4, kid_opt)) =
+        parse_jose_header_fast(header_bytes)
+    {
+        let idx = match kid_opt {
+            Some(kid_bytes) => {
+                let kid_u64 = hash_kid_salted(kid_bytes, policy.boot_salt);
+                policy.key_table.resolve_slot_by_kid_u64(kid_u64)?
+            }
+            None => policy.key_table.resolve_slot_without_kid()?,
+        };
+        (alg_u4, idx)
+    } else {
+        let header_json: JoseHeader<'_> =
+            serde_json::from_slice(header_bytes).map_err(|_| JwtVerifyError::MalformedToken)?;
+        if header_json.crit.as_ref().is_some_and(|c| !c.is_empty()) {
+            return Err(JwtVerifyError::MalformedToken);
         }
-        None => policy.key_table.resolve_slot_without_kid()?,
+        let alg_u4 =
+            JwtAlgorithm::parse_alg_u4(header_json.alg).ok_or(JwtVerifyError::AlgorithmMismatch)?;
+        let idx = match header_json.kid.as_deref() {
+            Some(kid_str) => {
+                let kid_u64 = hash_kid_salted(kid_str.as_bytes(), policy.boot_salt);
+                policy.key_table.resolve_slot_by_kid_u64(kid_u64)?
+            }
+            None => policy.key_table.resolve_slot_without_kid()?,
+        };
+        (alg_u4, idx)
     };
 
     let slot_alg_u4 = policy.key_table.alg_u4(slot_idx);
