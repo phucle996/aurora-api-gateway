@@ -49,3 +49,5 @@ Ingress authentication plugin validating opaque or JWT bearer tokens against an 
 - **Cold path (Cache MISS)**: suspends only the requesting NGINX request via `NGX_AGAIN` while `aurora-shadow-{worker_id}` performs single-flight coalesced HTTP/1.1 keep-alive (plain/TLS/mTLS) introspection and wakes NGINX over `eventfd`.
 - **Stale-while-revalidate**: refreshes tokens entering the last 10% of TTL asynchronously on `aurora-shadow-{worker_id}`.
 - **Security**: strips client-supplied target headers in `claims_to_headers` when absent from IdP responses or on `fallback_behavior: "allow"`, strips matched credentials from headers/cookies/query when `hide_credentials: true`, requires `Bearer <token>` on `Authorization`, and sets `Cache-Control: no-store` on all `401`/`403`/`502` rejections.
+
+- [COMPARE.md](COMPARE.md) — Dual-KVM Linux-native benchmark & capability comparison against Apache APISIX `3.21.0` (and audit of Vanilla NGINX, Envoy, Kong, and HAProxy) backed by real Keycloak `26.0.7`.
