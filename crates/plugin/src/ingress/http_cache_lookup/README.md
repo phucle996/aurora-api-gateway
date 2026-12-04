@@ -19,3 +19,5 @@ Ingress plugin that serves cached HTTP responses directly from an in-memory shar
 | `preferred_encodings` | `string[]` | yes | Ordered unique subset of `zstd`, `br`, `gzip` |
 | `max_memory_mb` | `usize` | yes | `1..=50%` RAM |
 | `default_ttl_secs` | `u64` | yes | `1..=31536000` |
+
+- Benchmark report: [COMPARE.md](COMPARE.md)

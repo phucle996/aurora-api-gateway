@@ -57,6 +57,7 @@ Validated strictly via `validate_api_metering_config` (`#[serde(deny_unknown_fie
 - [plugin.rs](plugin.rs) — SWAR key hashing, `ApiMeteringPlugin`, and ingress hot path.
 - [sync.rs](sync.rs) — Unified background flush/reconcile/shutdown-drain loop.
 - [providers/mod.rs](providers/mod.rs) — ETP validation, dispatch, bounded HTTP/1.1 reader, and per-backend clients (`resp.rs`, `upstash.rs`, `postgres.rs`, `mysql.rs`, `dynamodb.rs`).
+- Benchmark report: [COMPARE.md](COMPARE.md)
 
 ## Verification
 

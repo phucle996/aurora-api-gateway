@@ -22,3 +22,5 @@ Egress plugin that stores cacheable upstream HTTP responses into an in-memory sh
 | `key_headers` | `string[]` | required | Must match `http_cache_lookup` in the same zone |
 | `async_precompression` | `bool` | required | Background `gzip`/`br`/`zstd` encoding on shadow thread |
 | `max_memory_mb` | `usize` | required | `1..=50%` RAM |
+
+- Benchmark report: [COMPARE.md](../../ingress/http_cache_lookup/COMPARE.md)
