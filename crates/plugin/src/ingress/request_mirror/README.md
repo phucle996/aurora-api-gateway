@@ -58,3 +58,5 @@ Unknown keys are rejected (`#[serde(deny_unknown_fields)]`). Only `endpoint` is 
 cargo test -p aurora-plugin --lib ingress::request_mirror
 cargo test -p aurora-ffi
 ```
+
+- [COMPARE.md](COMPARE.md) — Dual-KVM Linux-native benchmark & capability comparison against Vanilla NGINX, APISIX, and Envoy.
