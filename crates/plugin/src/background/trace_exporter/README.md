@@ -54,3 +54,5 @@ Requires a non-empty `targets` array (`Vec<TraceTargetConfig>`). Unknown fields 
 ```bash
 cargo test -p aurora-plugin --lib trace_exporter
 ```
+
+- Benchmark report: [COMPARE.md](COMPARE.md)

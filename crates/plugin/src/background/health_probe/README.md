@@ -48,3 +48,5 @@ Unknown fields are rejected (`#[serde(deny_unknown_fields)]`).
 ```bash
 cargo test -p aurora-plugin --lib health_probe
 ```
+
+- Benchmark report: [COMPARE.md](COMPARE.md)
