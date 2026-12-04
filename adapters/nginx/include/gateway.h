@@ -66,6 +66,7 @@ static ngx_inline void aurora_add_elapsed_ns(uint64_t *acc, uint64_t t0) {
 #define AURORA_CTX_BODY_READ_DONE    ((uint16_t)(1U << 5))
 #define AURORA_CTX_BODY_WAIT_PENDING ((uint16_t)(1U << 6))
 #define AURORA_CTX_BODY_NEED_PREFIX  ((uint16_t)(1U << 7))
+#define AURORA_CTX_BODY_NEED_FULL    ((uint16_t)(1U << 8))
 
 #define AURORA_BODY_CAPTURE_SHA256   ((uint8_t)(1U << 0))
 #define AURORA_BODY_HAS_SHA256       ((uint8_t)(1U << 1))

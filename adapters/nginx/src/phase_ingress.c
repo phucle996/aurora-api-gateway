@@ -73,6 +73,87 @@ static void extract_request_body_prefix(const ngx_http_request_t *r,
   }
 }
 
+static AURORA_COLD void extract_request_body_full(ngx_http_request_t *r,
+                                                  const uint8_t **out_ptr,
+                                                  size_t *out_len,
+                                                  ngx_flag_t *out_truncated) {
+  *out_ptr       = NULL;
+  *out_len       = 0;
+  *out_truncated = 0;
+
+  if (r->request_body == NULL || r->request_body->bufs == NULL) {
+    return;
+  }
+
+  ngx_chain_t *cl = r->request_body->bufs;
+  if (AURORA_LIKELY(cl->next == NULL && cl->buf != NULL && ngx_buf_in_memory(cl->buf)
+                    && cl->buf->last > cl->buf->pos)) {
+    *out_ptr = cl->buf->pos;
+    *out_len = (size_t)(cl->buf->last - cl->buf->pos);
+    return;
+  }
+
+  size_t total = 0;
+  for (ngx_chain_t *c = cl; c != NULL; c = c->next) {
+    if (c->buf == NULL) {
+      continue;
+    }
+    off_t sz = ngx_buf_size(c->buf);
+    if (sz > 0) {
+      if ((uint64_t)sz > (uint64_t)(SIZE_MAX - total)) {
+        *out_truncated = 1;
+        return;
+      }
+      total += (size_t)sz;
+    }
+  }
+  if (total == 0) {
+    return;
+  }
+
+  uint8_t *dst = ngx_pnalloc(r->pool, total);
+  if (AURORA_UNLIKELY(dst == NULL)) {
+    *out_truncated = 1;
+    return;
+  }
+
+  size_t copied = 0;
+  for (; cl != NULL; cl = cl->next) {
+    ngx_buf_t *b = cl->buf;
+    if (b == NULL) {
+      continue;
+    }
+    if (ngx_buf_in_memory(b) && b->last > b->pos) {
+      size_t blen = (size_t)(b->last - b->pos);
+      if (blen > total - copied) {
+        blen = total - copied;
+      }
+      if (blen > 0) {
+        ngx_memcpy(dst + copied, b->pos, blen);
+        copied += blen;
+      }
+    } else if (b->in_file && b->file != NULL && b->file_last > b->file_pos) {
+      size_t flen = (size_t)(b->file_last - b->file_pos);
+      if (flen > total - copied) {
+        flen = total - copied;
+      }
+      if (flen > 0) {
+        ssize_t n = ngx_read_file(b->file, dst + copied, flen, b->file_pos);
+        if (n > 0) {
+          copied += (size_t)n;
+        } else {
+          *out_truncated = 1;
+        }
+      }
+    }
+  }
+
+  if (copied > 0) {
+    *out_ptr = dst;
+    *out_len = copied;
+  }
+}
+
 static AURORA_COLD ngx_int_t send_ingress_response(ngx_http_request_t *r,
                                                    ngx_http_gateway_ctx_t *ctx,
                                                    const AuroraIngressOutcome *out) {
@@ -253,7 +334,8 @@ static AURORA_COLD ngx_int_t start_ingress_body_capture(ngx_http_request_t *r,
   }
 
   ngx_flag_t need_limit  = max_body_bytes > 0;
-  ngx_flag_t need_prefix = (body_flags & AURORA_INGRESS_FLAG_BODY) != 0;
+  ngx_flag_t need_full   = (body_flags & AURORA_INGRESS_FLAG_BODY_FULL) != 0;
+  ngx_flag_t need_prefix = !need_full && ((body_flags & AURORA_INGRESS_FLAG_BODY) != 0);
   ngx_flag_t need_sha256 = (body_flags & AURORA_INGRESS_FLAG_BODY_SHA256) != 0
                            && max_sha256_bytes > 0
                            && (r->headers_in.chunked
@@ -282,10 +364,12 @@ static AURORA_COLD ngx_int_t start_ingress_body_capture(ngx_http_request_t *r,
     }
   }
 
-  if (!need_prefix && !need_sha256) {
+  if (!need_full && !need_prefix && !need_sha256) {
     return NGX_OK;
   }
-  if (need_prefix) {
+  if (need_full) {
+    ctx->state_flags |= AURORA_CTX_BODY_NEED_FULL;
+  } else if (need_prefix) {
     ctx->state_flags |= AURORA_CTX_BODY_NEED_PREFIX;
   }
   ctx->state_flags |= AURORA_CTX_BODY_WAIT_PENDING;
@@ -296,7 +380,9 @@ static AURORA_COLD ngx_int_t start_ingress_body_capture(ngx_http_request_t *r,
     if (rb != NULL) {
       rb->flags &= (uint8_t)~AURORA_BODY_CAPTURE_SHA256;
     }
-    ctx->state_flags &= (uint16_t)~(AURORA_CTX_BODY_WAIT_PENDING | AURORA_CTX_BODY_NEED_PREFIX);
+    ctx->state_flags &=
+        (uint16_t)~(AURORA_CTX_BODY_WAIT_PENDING | AURORA_CTX_BODY_NEED_PREFIX
+                    | AURORA_CTX_BODY_NEED_FULL);
     aurora_add_elapsed_ns(&ctx->gateway_ns, t0);
     return brc;
   }
@@ -360,7 +446,13 @@ static AURORA_NOINLINE ngx_int_t execute_ingress_phase(ngx_http_request_t *r,
   in.alloc_ctx        = r->pool;
   in.in_headers       = in_hdrs;
   in.in_headers_count = in_hdrs_count;
-  if (AURORA_UNLIKELY(ctx->state_flags & AURORA_CTX_BODY_NEED_PREFIX)) {
+  if (AURORA_UNLIKELY(ctx->state_flags & AURORA_CTX_BODY_NEED_FULL)) {
+    ngx_flag_t full_truncated = 0;
+    extract_request_body_full(r, &in.req_body, &in.req_body_len, &full_truncated);
+    if (full_truncated) {
+      in.in_flags |= AURORA_INGRESS_IN_BODY_TRUNCATED;
+    }
+  } else if (AURORA_UNLIKELY(ctx->state_flags & AURORA_CTX_BODY_NEED_PREFIX)) {
     ngx_flag_t prefix_truncated = 0;
     extract_request_body_prefix(r, &in.req_body, &in.req_body_len, &prefix_truncated);
     if (prefix_truncated) {

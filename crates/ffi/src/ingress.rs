@@ -382,8 +382,14 @@ unsafe fn run_ingress_plugins(ctx: &IngressExecCtx<'_>, out: &mut AuroraIngressO
     raw_storage.push_synthetic(b"host", host_bytes);
 
     let req_body_raw = unsafe { c_slice(input.req_body, input.req_body_len) };
-    let body_cap = req_body_raw.len().min(AURORA_INGRESS_MAX_BODY_BYTES);
-    let body = &req_body_raw[..body_cap];
+    let need_full_body = (space.plans[plan_id as usize].ingress_flags
+        & aurora_plugin::bundle::INGRESS_FLAG_BODY_FULL)
+        != 0;
+    let body = if need_full_body {
+        req_body_raw
+    } else {
+        &req_body_raw[..req_body_raw.len().min(AURORA_INGRESS_MAX_BODY_BYTES)]
+    };
 
     let http_version = HttpVersion::from_u8(
         ((input.in_flags & AURORA_INGRESS_IN_HTTP_VER_MASK) >> AURORA_INGRESS_IN_HTTP_VER_SHIFT)
@@ -426,6 +432,7 @@ unsafe fn run_ingress_plugins(ctx: &IngressExecCtx<'_>, out: &mut AuroraIngressO
         req_body_raw.len(),
         input.content_length,
         req.body.len(),
+        need_full_body,
     );
     if !input.req_body_sha256.is_null() {
         let mut digest = [0u8; 32];
@@ -487,9 +494,10 @@ fn compute_body_truncated(
     raw_len: usize,
     content_length: u64,
     captured_len: usize,
+    full_body: bool,
 ) -> bool {
     (in_flags & AURORA_INGRESS_IN_BODY_TRUNCATED) != 0
-        || raw_len > AURORA_INGRESS_MAX_BODY_BYTES
+        || (!full_body && raw_len > AURORA_INGRESS_MAX_BODY_BYTES)
         || content_length > captured_len as u64
 }
 
@@ -500,8 +508,9 @@ mod tests {
     #[test]
     fn body_truncation_flags() {
         let cap = AURORA_INGRESS_MAX_BODY_BYTES;
-        assert!(compute_body_truncated(AURORA_INGRESS_IN_BODY_TRUNCATED, cap, 0, cap));
-        assert!(!compute_body_truncated(0, 1024, 1024, 1024));
-        assert!(compute_body_truncated(0, 0, 50_000, 0));
+        assert!(compute_body_truncated(AURORA_INGRESS_IN_BODY_TRUNCATED, cap, 0, cap, false));
+        assert!(!compute_body_truncated(0, 1024, 1024, 1024, false));
+        assert!(compute_body_truncated(0, 0, 50_000, 0, false));
+        assert!(!compute_body_truncated(0, 65_536, 65_536, 65_536, true));
     }
 }

@@ -184,11 +184,10 @@ pub fn validate_plugin_config(plugin: &mut PluginConfig) -> Result<(), PluginErr
                 serde_json::to_value(normalized).map_err(|e| PluginError::Config(e.to_string()))?;
         }
         "request_mirror" => {
-            let normalized =
-                crate::ingress::request_mirror::validation::validate_request_mirror_config(
-                    &plugin.id,
-                    &plugin.config,
-                )?;
+            let normalized = crate::ingress::request_mirror::validate_request_mirror_config(
+                &plugin.id,
+                &plugin.config,
+            )?;
             plugin.config =
                 serde_json::to_value(normalized).map_err(|e| PluginError::Config(e.to_string()))?;
         }

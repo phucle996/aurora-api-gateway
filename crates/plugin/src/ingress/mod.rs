@@ -158,6 +158,11 @@ pub trait PreUpstreamPlugin: Send + Sync {
     }
 
     #[inline]
+    fn needs_full_body(&self) -> bool {
+        false
+    }
+
+    #[inline]
     fn etp_id(&self) -> Option<&str> {
         None
     }
@@ -229,11 +234,21 @@ impl IngressPlugin {
         }
     }
 
+    #[inline]
+    pub fn needs_full_body(&self) -> bool {
+        match self {
+            Self::Guard(_) => false,
+            Self::Request(p) => p.needs_full_body(),
+        }
+    }
+
     /// Returns `true` if this plugin inspects raw request body bytes (32 KB prefix) rather than
     /// delegating body hashing solely to streaming SHA-256.
     #[inline]
     pub fn needs_body_prefix(&self) -> bool {
-        !self.capability().is_payload_passthrough() && self.body_hash_limit() == 0
+        !self.capability().is_payload_passthrough()
+            && self.body_hash_limit() == 0
+            && !self.needs_full_body()
     }
 
     #[inline]
@@ -428,7 +443,7 @@ pub fn instantiate(
         "rate_limit" => Ok(IngressPlugin::Request(Arc::new(RateLimitPlugin::from_config(config)?))),
         "header_mutation" => Ok(IngressPlugin::Request(Arc::new(HeaderMutationPlugin::from_config(config)?))),
         "canary" => Ok(IngressPlugin::Request(Arc::new(CanaryPlugin::from_config(config, upstream_ids)?))),
-        "request_mirror" => Ok(IngressPlugin::Request(Arc::new(RequestMirrorPlugin::from_config(config, upstream_ids)?))),
+        "request_mirror" => Ok(IngressPlugin::Request(Arc::new(RequestMirrorPlugin::from_config(config)?))),
         "url_rewrite" => Ok(IngressPlugin::Request(Arc::new(UrlRewritePlugin::from_config(config)?))),
         "http_cache_lookup" => Ok(IngressPlugin::Request(Arc::new(HttpCacheLookupPlugin::from_config(config)?))),
         "fault_injection" => Ok(IngressPlugin::Request(Arc::new(FaultInjectionPlugin::from_config(config)?))),

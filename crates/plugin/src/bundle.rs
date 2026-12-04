@@ -48,6 +48,7 @@ pub const INGRESS_FLAG_BODY: u8 = 1 << 0;
 pub const INGRESS_FLAG_BODY_SHA256: u8 = 1 << 1;
 pub const INGRESS_FLAG_REQUIRE_CONTENT_LENGTH: u8 = 1 << 2;
 pub const INGRESS_FLAG_BODY_LIMIT: u8 = 1 << 3;
+pub const INGRESS_FLAG_BODY_FULL: u8 = 1 << 4;
 
 pub const EGRESS_FLAG_HEAD: u16 = 1 << 0;
 pub const EGRESS_FLAG_BODY: u16 = 1 << 1;
@@ -543,6 +544,9 @@ fn compile_space_from_parts(
             };
             if plug.needs_body_prefix() {
                 ingress_flags |= INGRESS_FLAG_BODY;
+            }
+            if plug.needs_full_body() {
+                ingress_flags |= INGRESS_FLAG_BODY_FULL;
             }
             let hash_limit = plug.body_hash_limit();
             if hash_limit > 0 {

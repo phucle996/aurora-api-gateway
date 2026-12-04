@@ -1,96 +1,60 @@
-# Request Mirroring Plugin (`request_mirror`)
+# Request Mirror (`request_mirror`)
 
-**`request_mirror`** provides fire-and-forget traffic shadowing during the `ingress` phase without adding network I/O latency to primary client responses.
+Phase 1 ingress (`PreUpstreamPlugin`) asynchronous traffic shadowing plugin. Samples matched HTTP requests on the frontline NGINX worker, serializes a single contiguous HTTP/1.1 wire frame, and enqueues it non-blocking into a bounded channel drained by `aurora-shadow-{worker_id}` (`SCHED_IDLE`) over persistent HTTP/1.1 keep-alive connections.
 
 ```text
-  Inbound Request (aurora-worker-{i})
-    │
-    ▼  Phase 4 (`RequestMirrorPlugin::on_upstream_request`)
-  [1] ignore_methods (u16 bitmask) ──► skip ───────────────────┐
-  [2] request_id SplitMix64 entropy < threshold_u64 ──► miss ─┤
-    │ match                                                   │
-    ▼                                                         ▼
-  Set upper u16 of targets: u32 = [mirror_id | primary_id]    Action::Continue
-    │
-    ▼  Phase 5 (`downstream.rs` -> `pipeline::mirror`)
-    ├──► Primary Upstream (low 16 bits, untouched hot-path pipe)
-    └──► Non-blocking `try_dispatch_shadow` (`mpsc(1024)`) ──► `aurora-shadow-{i}` (`SCHED_IDLE`)
-                                                                    └──► Pooled HTTP/1.1, H2, H3, or gRPC Mirror Delivery
-                                                                         (1000 ms op timeout; responses discarded)
+NGX_HTTP_ACCESS_PHASE -> RequestMirrorPlugin::on_upstream_request()
+  |-- ignore_methods bitmask / SplitMix64 sampling -> unsampled: Action::Continue (~3 ns, 0 alloc)
+  '-- sampled -> serialize wire frame -> try_send(bounded queue) -> Action::Continue immediately
+                                                 |
+                                                 v  (if full: drop immediately, 0 impact on primary)
+  aurora-shadow-{worker_id} (SCHED_IDLE, PerWorker)
+    '-> persistent HTTP/1.1 keep-alive pool (TCP / rustls TLS) -> mirror endpoint
 ```
 
----
+## Configuration
 
-## 1. What This Plugin Does
+Unknown keys are rejected (`#[serde(deny_unknown_fields)]`). Only `endpoint` is required.
 
-- **Non-Blocking Shadow Offload**: Copies matching L7 requests asynchronously to a secondary upstream (`mirror_upstream`) while `aurora-worker-{i}` serves the primary response independently.
-- **Deterministic Stateless Sampling**: Uses the low 64 bits of the ingress `request_id` (`aurora_engine::request_id::entropy`) directly against a pre-computed `u64` threshold for uniform fractional sampling (`0.0..=100.0%`).
-- **Pre-Compiled Method Filtering**: Evaluates HTTP method exclusions (`ignore_methods`) before payload cloning or task allocation using a single `u16` register bitmask (with ASCII fallback for custom methods).
-- **Verbatim Header & Body Forwarding**: Preserves the client `Host`, query string, custom headers, and HTTP body chunks without injecting custom mirror marker headers into upstream payloads.
-
----
-
-## 2. Where It Sits in Aurora Edge
-
-| Property | Specification |
-| :--- | :--- |
-| **Phase & Hook** | `ingress` (`on_upstream_request(&self, req, targets: &mut u32)`) |
-| **Background Weight** | `pbww() == 0` (uses per-request [`try_dispatch_shadow`](file:///home/phucle/.gemini/antigravity/worktrees/aurora-gateway/background_plugin_development/crates/aurora-plugin/src/hook.rs#L60) on `aurora-shadow-{i}`) |
-| **Capability** | `PluginCapability::header_only(AccessLevel::Read)` — read-only headers; never mutates request headers or short-circuits |
-| **Protocol Coverage** | `SupportedProtocols::ALL_L7` (HTTP/1.1, HTTP/2, HTTP/3, gRPC-TCP, gRPC-UDP; `GrpcUpstream::Rdma` is currently a no-op) |
-| **Composition with Canary** | Writes only bits `31..16` via `target_set_mirror()`, preserving primary/canary bits `15..0` |
-
----
-
-## 3. Requirements & Prerequisites
-
-1. **Pre-Declared Upstream Pool**: The `mirror_upstream` ID must already exist in `upstreams.json` at snapshot compilation (`RequestMirrorPlugin::from_config`), mapping to a valid `u16` index `< 0xFFFF` (`TARGET_UNASSIGNED`).
-2. **Protocol Parity Awareness**: If `mirror_upstream` equals the primary `upstream_id` on the same route (`mirror_id == primary_id`), Phase 5 suppresses self-mirroring to avoid duplicate traffic storms.
-3. **Strict Declarative Schema**: All 3 configuration keys (`mirror_upstream`, `sample_percent`, `ignore_methods`) are mandatory in `plugins.json`.
-
----
-
-## 4. Quick Start Configuration
+| Field | Type | Default | Constraints |
+| :--- | :--- | :--- | :--- |
+| `endpoint` | `string` | required | `http://host[:port][/base_path]` or `https://...` (no query/fragment). |
+| `sample_percent` | `f64` | `100.0` | `(0.0, 100.0]`. |
+| `ignore_methods` | `string[]` | `[]` | Standard HTTP methods (`GET`, `POST`, `PUT`, `DELETE`, `PATCH`, `HEAD`, `OPTIONS`, `CONNECT`, `TRACE`). |
+| `mirror_body` | `bool` | `false` | When `false`, declares header-only read (NGINX skips body capture). When `true`, enables `INGRESS_FLAG_BODY_FULL` so NGINX passes the complete request body (bounded centrally by `resource_limit.max_body_bytes`). |
+| `host_override` | `string?` | `null` | Overrides outbound `Host` header (defaults to `endpoint` authority). |
+| `add_headers` | `map<string,string>` | `{}` | Up to `32` static headers appended to mirrored requests (forbids hop-by-hop/framing headers and `Host`). |
+| `queue_capacity` | `usize` | `1024` | Bounded per-worker queue slots (`64..=16384`). |
+| `concurrency` | `usize` | `8` | Persistent keep-alive connections / max in-flight mirror requests per worker (`1..=64`). |
+| `connect_timeout_ms` | `u64` | `500` | TCP + TLS handshake timeout (`50..=10000`). |
+| `request_timeout_ms` | `u64` | `2000` | End-to-end mirror write + response-drain timeout (`100..=30000`). |
+| `tls` | `OutboundTlsConfig` | `{}` | Optional CA PEM, mTLS client cert/key, or `insecure_skip_verify` for `https://` endpoints. |
 
 ```json
 {
-  "schema_version": 1,
-  "plugins": [
-    {
-      "id": "request_mirror",
-      "config": {
-        "mirror_upstream": "orders-staging",
-        "sample_percent": 10.0,
-        "ignore_methods": ["POST", "PUT", "PATCH", "DELETE"]
-      }
+  "id": "shadow_staging",
+  "kind": "request_mirror",
+  "config": {
+    "endpoint": "http://10.0.1.20:8083/shadow",
+    "sample_percent": 10.0,
+    "ignore_methods": ["DELETE"],
+    "mirror_body": true,
+    "add_headers": {
+      "X-Aurora-Mirror": "1"
     }
-  ]
-}
-```
-
-Attach the plugin to any L7 route in `routes.json`:
-
-```json
-{
-  "id": "orders-api-route",
-  "kind": "l7",
-  "listener": "http-in",
-  "match": { "path_prefix": "/api/v1/orders" },
-  "upstream": "orders-production",
-  "plugins": {
-    "ingress": ["request_mirror"],
-    "egress": []
   }
 }
 ```
 
----
+## Operational & Failure-Isolation Invariants
 
-## 5. Documentation Directory
+- **Strict primary isolation**: The frontline NGINX worker never performs mirror I/O or waits on mirror sockets. If the mirror endpoint stalls, returns `5xx`, or drops packets, the bounded queue fills and subsequent mirror jobs are dropped in $O(1)$ without adding latency to primary traffic.
+- **Pipeline placement**: Place `request_mirror` after auth/WAF/rate-limit/`url_rewrite` plugins so rejected requests are not mirrored and rewritten URIs (`req.rewrite_uri`) are mirrored faithfully.
+- **Full-body fidelity**: With `mirror_body: true`, `INGRESS_FLAG_BODY_FULL` forwards the complete request payload without 32 KiB truncation; request size bounds remain centralized in `resource_limit.max_body_bytes`.
 
-| Document | Audience & Scope |
-| :--- | :--- |
-| [**RUNBOOK.md**](file:///home/phucle/.gemini/antigravity/worktrees/aurora-gateway/background_plugin_development/crates/aurora-plugin/src/ingress/request_mirror/RUNBOOK.md) | Configuration constraints, operational presets, backpressure limits, and incident triage |
-| [**ARCHITECTURE.md**](file:///home/phucle/.gemini/antigravity/worktrees/aurora-gateway/background_plugin_development/crates/aurora-plugin/src/ingress/request_mirror/ARCHITECTURE.md) | `u32` target register layout, `MethodMask`, SplitMix64 sampling, Phase 5 tee streaming, and failure isolation |
-| [**BENCHMARK.md**](file:///home/phucle/.gemini/antigravity/worktrees/aurora-gateway/background_plugin_development/crates/aurora-plugin/src/ingress/request_mirror/BENCHMARK.md) | Isolated KVM benchmarks vs Nginx `1.31.10`, Envoy `1.40.2`, and APISIX `3.21.0` + `x86-64-v3` ASM audit |
-| [**TEST.md**](file:///home/phucle/.gemini/antigravity/worktrees/aurora-gateway/background_plugin_development/crates/aurora-plugin/src/ingress/request_mirror/TEST.md) | Verified unit & integration test suite (`aurora-plugin` and `aurora-gateway`) |
+## Verification
+
+```bash
+cargo test -p aurora-plugin --lib ingress::request_mirror
+cargo test -p aurora-ffi
+```
