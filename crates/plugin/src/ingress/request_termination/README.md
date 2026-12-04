@@ -62,3 +62,5 @@ Minimal bodyless example:
 cargo test -p aurora-plugin --lib ingress::request_termination
 cargo test -p aurora-ffi
 ```
+
+- [COMPARE.md](COMPARE.md) — Dual-KVM Linux-native benchmark & capability comparison against APISIX, Kong, and HAProxy.
