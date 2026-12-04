@@ -63,3 +63,5 @@ Zero-allocation, shared-arena egress plugin that meters LLM prompt, completion, 
 - [scanner.rs](scanner.rs) — JSON-string-aware 16 KiB tail usage scanner (`TokenUsage`).
 - [sync.rs](sync.rs) — Unified background sync loop (`QuotaSyncCtx`) with exhausted-slot cooldown.
 - [providers/](providers/mod.rs) — ETP dispatch, bounded HTTP/1.1 reader, and per-protocol adapters (`resp.rs`, `upstash.rs`, `postgres.rs`, `mysql.rs`, `dynamodb.rs`).
+
+- Benchmark report: [COMPARE.md](COMPARE.md)
