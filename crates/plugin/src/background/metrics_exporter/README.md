@@ -71,8 +71,7 @@ Requires non-empty `etp_id` pointing to `Otlp` or `Statsd` (`etp_kind`, if set, 
 cargo test -p aurora-plugin --lib metrics_exporter
 ```
 
-## 4. Metric Catalog, Benchmarks & Comparisons
+## 4. Metric Catalog & Comparisons
 
 - [METRICS.md](./METRICS.md) — Exact wire names, units, nanosecond histogram bounds, and StatsD dialects.
-- [BENCHMARK.md](./BENCHMARK.md) — 2-KVM collector ceilings, scrape storm stability, and `x86-64-v3` ASM audit.
 - [Prometheus COMPARE.md](./providers/prometheus/COMPARE.md) | [OTLP-JSON COMPARE.md](./providers/otlp/json/COMPARE.md) | [OTLP-Proto COMPARE.md](./providers/otlp/proto/COMPARE.md) | [StatsD COMPARE.md](./providers/statsd/COMPARE.md)

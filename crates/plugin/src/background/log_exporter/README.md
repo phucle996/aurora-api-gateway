@@ -32,9 +32,9 @@ Requires non-empty `etp_id` (validated against `EtpKind` at `attach_etp()`). Opt
 | `database` | ClickHouse | ETP `database` | ASCII alphanumeric or `_`; writes to `aurora_access_logs` |
 | `format` | ClickHouse, Kafka | CH: `"row_binary"`; Kafka: `"json"` | CH: `"row_binary"` \| `"json"`; Kafka: `"json"` \| `"text"` \| `"binary"` |
 | `compression` | ES, Kafka, S3 | ES: `"gzip"`; Kafka/S3: `"zstd"` | ES: `"gzip"` \| `"none"`; Kafka/S3: `"zstd"` \| `"gzip"` \| `"none"` |
-| `index` / `op_type` / `pipeline` | Elasticsearch | ETP `index` or `"velda-logs"` / `"create"` | `op_type`: `"create"` \| `"index"` (`"create"` required for Data Streams) |
+| `index` / `op_type` / `pipeline` | Elasticsearch | ETP `index` / `"create"` | `op_type`: `"create"` \| `"index"` (`"create"` required for Data Streams) |
 | `service_name` / `labels` | Loki, OTLP *(svc)* | `"aurora-edge"` / `{}` | Non-empty `service_name`; Prometheus `[a-zA-Z_][a-zA-Z0-9_]*` label keys |
-| `prefix` | S3 | `"velda-logs"` | Object prefix (`..` rejected) |
+| `prefix` | S3 | ETP `prefix` | Object prefix (`..` rejected) |
 | `topic` / `acks` / `partitioner` / `metadata_refresh_ms` | Kafka | `acks="leader"`, `partitioner="round_robin"`, `300_000` | Topic `<=249` `[A-Za-z0-9._-]`; `acks`: `none\|0\|leader\|1\|all\|-1`; `partitioner`: `round_robin\|route\|peer_ip`; refresh `1_000..=3_600_000` |
 
 ```json
@@ -74,7 +74,6 @@ Requires non-empty `etp_id` (validated against `EtpKind` at `attach_etp()`). Opt
 cargo test -p aurora-plugin --lib log_exporter
 ```
 
-## 4. Benchmarks & Comparisons
+## 4. Comparisons
 
-- [BENCHMARK.md](./BENCHMARK.md) — 2-KVM multi-sink suite and `x86-64-v3` ASM audit.
 - [ClickHouse COMPARE.md](./providers/clickhouse/COMPARE.md) | [Elasticsearch COMPARE.md](./providers/elasticsearch/COMPARE.md) | [Kafka COMPARE.md](./providers/kafka/COMPARE.md) | [OTLP-JSON COMPARE.md](./providers/otlp/json/COMPARE.md) | [OTLP-Proto COMPARE.md](./providers/otlp/proto/COMPARE.md) | [Loki-JSON COMPARE.md](./providers/loki/json/COMPARE.md) | [Loki-Proto COMPARE.md](./providers/loki/proto/COMPARE.md) | [Stdout COMPARE.md](./providers/stdout/COMPARE.md)

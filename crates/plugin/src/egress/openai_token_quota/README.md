@@ -1,64 +1,65 @@
-# OpenAI Token Quota (`openai_token_quota`)
+# Egress `openai_token_quota` Plugin
 
-Zero-allocation, shared-arena egress plugin for counting LLM prompt, completion, total, and cached tokens directly from upstream OpenAI-compatible, Anthropic, and Gemini JSON payloads and injecting standard response headers.
+Zero-allocation, shared-arena egress plugin that meters LLM prompt, completion, total, and cached tokens from OpenAI-compatible, Anthropic, and Gemini responses and leases micro-quotas asynchronously in distributed mode.
 
----
+## Architecture
 
-## Execution Flow
-
-```mermaid
-flowchart TD
-    A["Upstream L7Response"] --> B["Quét tối đa 4096 B cuối<br/>(scan_token_usage)"]
-    B -->|"Không có usage"| C["Gắn header:<br/>x-ai-metering-status: no_usage_found"]
-    B -->|"Có usage"| D["Gộp consumer_id_headers<br/>(vd: abc.123 → u64 FNV-1a)"]
-    D --> E["Cộng dồn vào SharedUsageArena<br/>(Slot 64B, probe tối đa 8 slot)"]
-    E --> F["Trả 4 header token chuẩn +<br/>x-ai-metering-status: success"]
+```text
+  Upstream L7Response (STAGE_BODY)
+    │
+    ▼
+  [1] JSON-String-Aware Tail Scanner (last <= 16 KiB, ignores quoted content)
+    │  None -> x-ai-metering-status: no_usage_found
+    ▼
+  [2] Hierarchical Consumer Key (\x1f separator, 128-bit overflow hash tag)
+    │
+    ▼
+  [3] SharedUsageArena (4096B-aligned contiguous 128B slots, 2-level dirty bitmap)
+    │  Distributed mode (rem <= watermark & cooldown elapsed) -> Notify
+    ▼
+  [4] Unified Shadow Sync (9 SoT ETP backends, exhausted cooldown)
 ```
 
----
+- **Hot Path (`on_response`)**: Skips empty-body `STAGE_HEAD` invocations cleanly, scans at most the last 16 KiB with full JSON string/escape tracking (immune to prompt-injected `"usage"` text inside assistant content), deducts clamped `total_tokens` in `SharedUsageArena`, and emits `x-ai-{prompt,completion,total,cached}-tokens` plus `x-ai-metering-status`.
+- **Contiguous Arena**: Page-aligned 128-byte slots (`2` cache lines) with lock-free init-before-publish (`HASH_LOCKED` + seqlock `slot_gen`) and a 2-level dirty bitmap so background sync visits only dirty slots instead of scanning up to 1M slots.
+- **Distributed SoT Sync**: Single cooperative sync loop over `aurora:plugin:<plugin_id>:<consumer_key>` (or `<key_prefix>:plugin:<plugin_id>:<consumer_key>`) with exhausted-slot cooldown so depleted accounts do not hammer the backing store.
 
-## Configuration (`plugins.json`)
+## Configuration
 
-```json
-{
-  "plugins": [
-    {
-      "id": "openai_token_quota",
-      "config": {
-        "mode": "distributed",
-        "consumer_id_headers": ["x-tenant-id", "x-user-id"],
-        "ledger_slots": 4096,
-        "etp_id": "redis-quota",
-        "micro_quota_batch": 5000,
-        "refill_watermark": 1000,
-        "sync_interval_ms": 500
-      }
-    }
-  ]
-}
-```
+| Field | Default | Description |
+|---|---:|---|
+| `mode` | `"local"` | `"local"` (RAM-only) or `"distributed"` (background micro-quota leasing via ETP) |
+| `consumer_id_headers` | *(required)* | Ordered request header names joined by `\x1f` to identify consumers |
+| `ledger_slots` | `4096` | Power-of-2 slot count (`64..=1048576`, `128 B` per slot) |
+| `local_default_quota` | `0` | Initial token quota per slot in `"local"` mode (`0` = pure counter) |
+| `etp_id` | `null` | Attached SoT ETP ID (required when `mode == "distributed"`) |
+| `micro_quota_batch` | `5000` | Tokens leased per refill batch (`>= 1`) |
+| `batch_users` | `64` | Maximum consumers per backend batch (`1..=512`) |
+| `refill_watermark` | `1000` | Local remaining threshold triggering background refill |
+| `sync_interval_ms` | `500` | Background sweep interval in milliseconds (`>= 50`) |
+| `shadow_weight` | `25` | Background task scheduling weight (`1..=100`) |
 
-| Field | Type | Required | Default | Description |
-| :--- | :--- | :---: | :---: | :--- |
-| `mode` | `String` | No | `"local"` | `"local"` (RAM-only) or `"distributed"` (Shadow Worker leases micro-quotas via Lua-free `DECRBY` + compensating `INCRBY` from any supported KV ETP at `velda:plugin:<plugin_id>:<key>`). |
-| `consumer_id_headers` | `Vec<String>` | Yes | — | Ordered request headers combined hierarchically with `.` (e.g. `abc.123`) into a 64-bit FNV-1a consumer hash. |
-| `ledger_slots` | `usize` | No | `4096` | Tổng số slot `128 B` cấp phát trước trong vùng nhớ liên tục `SharedUsageArena` (mỗi user `abc.123` chiếm 1 slot; lũy thừa của 2 trong `64..=1048576`, mặc định `4096` slot = `512 KB`). |
-| `local_default_quota` | `i64` | No | `0` | Hạn mức khởi tạo local mỗi slot trong chế độ `"local"` (`0` = pure counter). |
-| `etp_id` | `String` | If `distributed` | `null` | Identifier của SoT ETP entry trong `etp.json` / `EtpRegistry` (`redis`, `valkey`, `dragonfly`, `aws_elasticache`, `gcp_memorystore`, `upstash`, `postgres`, `mysql`, hoặc `dynamodb`; SQL/DDB tự khởi tạo `velda.velda_openai_token_quota` / `velda_openai_token_quota`). |
-| `micro_quota_batch` | `u64` | No | `5000` | Kích thước gói micro-quota lấy từ backend KV mỗi lần refill. |
-| `batch_users` | `usize` | No | `64` | Số lượng consumer keys tối đa gom vào 1 pipelined `DECRBY` Round-Trip (gom theo shard khi dùng Cluster, `1..=512`). |
-| `refill_watermark` | `i64` | No | `1000` | Ngưỡng `local_remaining` kích hoạt Shadow Worker xin thêm micro-quota từ KV backend. |
-| `sync_interval_ms` | `u64` | No | `500` | Chu kỳ quét nền của Shadow Worker (ms). |
-| `shadow_weight` | `u32` | No | `25` | Trọng số điều phối tác vụ Shadow Worker (`1..=100`, cùng thang đo `BackgroundPlugin::weight`). |
+### Supported Distributed SoT ETPs (`etp_id`)
 
----
+- **RESP2 (`DECRBY` + compensating `INCRBY`)**: `redis`, `valkey`, `dragonfly`, `aws_elasticache`, `gcp_memorystore`
+- **HTTP REST**: `upstash` (`/pipeline`), `dynamodb` (SigV4 `UpdateItem` on table `aurora_openai_token_quota`)
+- **SQL**: `postgres` (pipelined Extended Query CTE on `aurora.aurora_openai_token_quota`), `mysql` (batched `FOR UPDATE` + `CASE` update on `aurora.aurora_openai_token_quota`)
 
 ## Emitted Response Headers
 
 | Header | Condition | Value |
-| :--- | :--- | :--- |
+|---|---|---|
 | `x-ai-prompt-tokens` | Usage found | Prompt/input token count |
 | `x-ai-completion-tokens` | Usage found | Completion/output token count |
 | `x-ai-total-tokens` | Usage found | Total token count |
-| `x-ai-cached-tokens` | Usage found | Cached prompt token count (`"0"` unconditionally when zero) |
-| `x-ai-metering-status` | Always | `"success"` or `"no_usage_found"` |
+| `x-ai-cached-tokens` | Usage found | Cached prompt token count (`"0"` when zero) |
+| `x-ai-metering-status` | Non-empty body | `"success"`, `"quota_exhausted"`, or `"no_usage_found"` |
+
+## Module Layout
+
+- [mod.rs](mod.rs) — `OpenAiTokenQuotaConfig`, `QuotaMode`, config validation, public re-exports.
+- [plugin.rs](plugin.rs) — `OpenAiTokenQuotaPlugin`, `PostResponsePlugin` hot path, non-aliasing consumer key extraction.
+- [arena.rs](arena.rs) — Page-aligned `SharedUsageArena`, seqlock-protected slots, 2-level dirty bitmap.
+- [scanner.rs](scanner.rs) — JSON-string-aware 16 KiB tail usage scanner (`TokenUsage`).
+- [sync.rs](sync.rs) — Unified background sync loop (`QuotaSyncCtx`) with exhausted-slot cooldown.
+- [providers/](providers/mod.rs) — ETP dispatch, bounded HTTP/1.1 reader, and per-protocol adapters (`resp.rs`, `upstash.rs`, `postgres.rs`, `mysql.rs`, `dynamodb.rs`).

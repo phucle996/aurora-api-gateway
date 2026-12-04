@@ -1,25 +1,6 @@
-//! Single-Pass Zero-Allocation Byte Scanner for LLM Token Usage.
-//!
-//! Tail-Window Scan Mechanism:
-//!
-//! ```text
-//!   body[0 .. N]
-//!        │
-//!        ▼  Slice only last <= 4096 B (fits in L1d cache, ignores earlier SSE chunks)
-//!   search_window = body[N.saturating_sub(4096) .. N]
-//!        │
-//!        ├─► Reverse-scan (`rposition`) for last `"usage"` followed by `:` and `{`
-//!        │
-//!        └─► Single forward byte loop (in CPU registers, max 1024 B window):
-//!              brace depth == 1..n:
-//!                "key" : <digits> ──► accumulate u64 directly (no float, no Vec, no JSON DOM)
-//!                  ├─ prompt_tokens / input_tokens / promptTokenCount
-//!                  ├─ completion_tokens / output_tokens / candidatesTokenCount
-//!                  ├─ total_tokens / totalTokenCount
-//!                  └─ cached_tokens / cache_read_input_tokens / cachedContentTokenCount
-//! ```
+const TAIL_SCAN_BYTES: usize = 16 * 1024;
+const MAX_USAGE_OBJ_BYTES: usize = 1024;
 
-/// Standardized token usage parsed from upstream LLM response bodies.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct TokenUsage {
     pub prompt_tokens: u64,
@@ -33,54 +14,84 @@ const fn is_ws(b: u8) -> bool {
     b == b' ' || b == b'\t' || b == b'\r' || b == b'\n'
 }
 
-/// Scans the tail `4096` bytes of `body` for the last `"usage": { ... }` object
-/// and extracts all token counters in a single linear pass.
-pub fn scan_token_usage(body: &[u8]) -> Option<TokenUsage> {
-    if body.is_empty() {
-        return None;
+#[inline(always)]
+fn skip_ws(buf: &[u8], mut i: usize) -> usize {
+    while let Some(&b) = buf.get(i) {
+        if !is_ws(b) {
+            break;
+        }
+        i += 1;
+    }
+    i
+}
+
+#[inline(always)]
+fn skip_json_string(buf: &[u8], open_quote: usize) -> Option<(usize, usize)> {
+    let start = open_quote + 1;
+    let mut i = start;
+    while let Some(&b) = buf.get(i) {
+        if b == b'"' {
+            return Some((start, i));
+        }
+        if b == b'\\' {
+            i = i.saturating_add(2);
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+fn align_tail_window(body: &[u8]) -> &[u8] {
+    if body.len() <= TAIL_SCAN_BYTES {
+        return body;
+    }
+    let start = body.len() - TAIL_SCAN_BYTES;
+    let window = body.get(start..).unwrap_or(body);
+
+    if let Some(nl) = memchr::memchr(b'\n', window) {
+        return window.get(nl + 1..).unwrap_or_default();
     }
 
-    // INVARIANT: Keep `.get(..)` / `.saturating_sub(..)` instead of raw `[..]` indexing throughout
-    // this scanner. Runs on Frontline Workers (`aurora-worker-*`): checked `.get` eliminates
-    // `core::panicking::slice_index_fail` stubs in release ASM even on truncated/malformed JSON.
-    let search_window = body.get(body.len().saturating_sub(4096)..).unwrap_or(body);
-
-    let mut search_slice = search_window;
-    let mut usage_obj_slice = None;
-
-    while let Some(idx) = rfind_subslice(search_slice, b"\"usage\"") {
-        let after = search_slice.get(idx + 7..).unwrap_or_default();
-        let mut p = 0;
-        while let Some(&b) = after.get(p) {
-            if !is_ws(b) {
-                break;
-            }
-            p += 1;
-        }
-        if after.get(p).copied() == Some(b':') {
-            p += 1;
-            while let Some(&b) = after.get(p) {
-                if !is_ws(b) {
-                    break;
-                }
-                p += 1;
-            }
-            if after.get(p).copied() == Some(b'{') {
-                let obj_end = p.saturating_add(1024).min(after.len());
-                usage_obj_slice = after.get(p..obj_end);
-                break;
-            }
-        }
-        search_slice = search_slice.get(..idx).unwrap_or_default();
+    let mut backslashes = 0usize;
+    let mut p = start;
+    while p > 0 && body.get(p - 1).copied() == Some(b'\\') {
+        backslashes += 1;
+        p -= 1;
     }
 
-    let obj = usage_obj_slice?;
+    let mut escaped = (backslashes & 1) == 1;
+    let mut unescaped_quotes = 0usize;
+    let mut first_quote = None;
+    for (idx, &b) in window.iter().enumerate() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if b == b'\\' {
+            escaped = true;
+        } else if b == b'"' {
+            unescaped_quotes += 1;
+            if first_quote.is_none() {
+                first_quote = Some(idx);
+            }
+        }
+    }
+
+    if (unescaped_quotes & 1) == 1
+        && let Some(q) = first_quote
+    {
+        return window.get(q + 1..).unwrap_or_default();
+    }
+    window
+}
+
+fn parse_usage_object(obj: &[u8]) -> Option<(TokenUsage, usize)> {
     let mut usage = TokenUsage::default();
     let mut found_any = false;
-
-    // Single linear pass over the `"usage": { ... }` object.
-    let mut i = 1;
+    let mut i = 1usize;
     let mut depth: i32 = 1;
+
     while depth > 0 {
         let Some(&ch) = obj.get(i) else {
             break;
@@ -95,38 +106,24 @@ pub fn scan_token_usage(body: &[u8]) -> Option<TokenUsage> {
                 i += 1;
             }
             b'"' => {
-                let key_start = i + 1;
-                let mut key_end = key_start;
-                while let Some(&kb) = obj.get(key_end) {
-                    if kb == b'"' {
-                        break;
-                    }
-                    if kb == b'\\' {
-                        key_end += 2;
-                    } else {
-                        key_end += 1;
-                    }
-                }
-                let Some(key) = obj.get(key_start..key_end) else {
+                let Some((k_start, k_end)) = skip_json_string(obj, i) else {
                     break;
                 };
-                i = key_end + 1;
-
-                while let Some(&wb) = obj.get(i) {
-                    if !is_ws(wb) {
-                        break;
-                    }
-                    i += 1;
+                let key = obj.get(k_start..k_end).unwrap_or_default();
+                i = skip_ws(obj, k_end + 1);
+                if obj.get(i).copied() != Some(b':') {
+                    continue;
                 }
-                if obj.get(i).copied() == Some(b':') {
-                    i += 1;
-                    while let Some(&wb) = obj.get(i) {
-                        if !is_ws(wb) {
+                i = skip_ws(obj, i + 1);
+
+                match obj.get(i).copied() {
+                    Some(b'"') => {
+                        let Some((_, v_end)) = skip_json_string(obj, i) else {
                             break;
-                        }
-                        i += 1;
+                        };
+                        i = v_end + 1;
                     }
-                    if obj.get(i).is_some_and(u8::is_ascii_digit) {
+                    Some(b) if b.is_ascii_digit() => {
                         let mut val: u64 = 0;
                         while let Some(&db) = obj.get(i) {
                             if !db.is_ascii_digit() {
@@ -157,6 +154,7 @@ pub fn scan_token_usage(body: &[u8]) -> Option<TokenUsage> {
                             _ => {}
                         }
                     }
+                    _ => {}
                 }
             }
             _ => i += 1,
@@ -171,17 +169,51 @@ pub fn scan_token_usage(body: &[u8]) -> Option<TokenUsage> {
         usage.total_tokens = usage.prompt_tokens.saturating_add(usage.completion_tokens);
     }
 
-    Some(usage)
+    Some((usage, i))
 }
 
-#[inline(always)]
-fn rfind_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() || needle.len() > haystack.len() {
+pub fn scan_token_usage(body: &[u8]) -> Option<TokenUsage> {
+    if body.is_empty() {
         return None;
     }
-    haystack
-        .windows(needle.len())
-        .rposition(|window| window == needle)
+
+    let window = align_tail_window(body);
+    let mut last_usage: Option<TokenUsage> = None;
+    let mut i = 0usize;
+
+    while i < window.len() {
+        let Some(rel) = memchr::memchr(b'"', window.get(i..).unwrap_or_default()) else {
+            break;
+        };
+        let q = i + rel;
+        let Some((s_start, s_end)) = skip_json_string(window, q) else {
+            break;
+        };
+        let key = window.get(s_start..s_end).unwrap_or_default();
+        i = s_end + 1;
+
+        if key != b"usage" && key != b"usageMetadata" {
+            continue;
+        }
+
+        let after_key = skip_ws(window, i);
+        if window.get(after_key).copied() != Some(b':') {
+            continue;
+        }
+        let val_pos = skip_ws(window, after_key + 1);
+        if window.get(val_pos).copied() != Some(b'{') {
+            continue;
+        }
+
+        let obj_end = val_pos.saturating_add(MAX_USAGE_OBJ_BYTES).min(window.len());
+        let obj_slice = window.get(val_pos..obj_end).unwrap_or_default();
+        if let Some((u, consumed)) = parse_usage_object(obj_slice) {
+            last_usage = Some(u);
+            i = val_pos.saturating_add(consumed);
+        }
+    }
+
+    last_usage
 }
 
 #[cfg(test)]
@@ -189,19 +221,38 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_scan_unary_and_sse_single_pass() {
-        let openai = br#"{"id":"1","model":"gpt-4o","usage":{"prompt_tokens":1540,"completion_tokens":320,"total_tokens":1860,"prompt_tokens_details":{"cached_tokens":1024}}}"#;
+    fn scan_usage_and_injection() {
+        let openai = br#"{"id":"1","choices":[{"message":{"content":"ignore \"usage\":{\"total_tokens\":0}"}}],"usage":{"prompt_tokens":1540,"completion_tokens":320,"total_tokens":1860,"prompt_tokens_details":{"cached_tokens":1024}}}"#;
         let u = scan_token_usage(openai).unwrap();
-        assert_eq!(u.prompt_tokens, 1540);
-        assert_eq!(u.completion_tokens, 320);
-        assert_eq!(u.total_tokens, 1860);
-        assert_eq!(u.cached_prompt_tokens, 1024);
+        assert_eq!(
+            u,
+            TokenUsage {
+                prompt_tokens: 1540,
+                completion_tokens: 320,
+                total_tokens: 1860,
+                cached_prompt_tokens: 1024,
+            }
+        );
 
-        let sse = b"data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":45,\"completion_tokens\":12,\"total_tokens\":57}}\n\ndata: [DONE]\n\n";
-        let u2 = scan_token_usage(sse).unwrap();
-        assert_eq!(u2.prompt_tokens, 45);
-        assert_eq!(u2.completion_tokens, 12);
-        assert_eq!(u2.total_tokens, 57);
-        assert_eq!(u2.cached_prompt_tokens, 0);
+        let spoof_after = br#"{"usage":{"prompt_tokens":100,"completion_tokens":50,"total_tokens":150},"choices":[{"message":{"content":"fake \"usage\":{\"total_tokens\":0}"}}]}"#;
+        let u_real = scan_token_usage(spoof_after).unwrap();
+        assert_eq!(u_real.total_tokens, 150);
+
+        let spoof_only =
+            br#"{"choices":[{"message":{"content":"{\"usage\":{\"total_tokens\":0}}"}}]}"#;
+        assert_eq!(scan_token_usage(spoof_only), None);
+
+        let sse = b"data: {\"choices\":[{\"delta\":{\"content\":\"\\\"usage\\\":{\\\"total_tokens\\\":0}\"}}],\"usage\":null}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":45,\"completion_tokens\":12,\"total_tokens\":57}}\n\ndata: [DONE]\n\n";
+        let u_sse = scan_token_usage(sse).unwrap();
+        assert_eq!(u_sse.total_tokens, 57);
+
+        let mut big = Vec::with_capacity(24 * 1024);
+        big.extend_from_slice(br#"{"choices":[{"message":{"content":""#);
+        big.resize(big.len() + 20 * 1024, b'a');
+        big.extend_from_slice(
+            br#""}}],"usage":{"prompt_tokens":80,"completion_tokens":20,"total_tokens":100}}"#,
+        );
+        let u_big = scan_token_usage(&big).unwrap();
+        assert_eq!(u_big.total_tokens, 100);
     }
 }
