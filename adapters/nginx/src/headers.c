@@ -109,24 +109,6 @@ void ngx_http_gateway_collect_headers(ngx_pool_t *pool,
   }
 }
 
-static ngx_int_t ensure_fresh_last_part(ngx_pool_t *pool,
-                                        ngx_list_t *list,
-                                        ngx_list_part_t *after) {
-  ngx_list_part_t *fresh = ngx_palloc(pool, sizeof(ngx_list_part_t));
-  if (AURORA_UNLIKELY(fresh == NULL)) {
-    return NGX_ERROR;
-  }
-  fresh->elts = ngx_palloc(pool, list->nalloc * list->size);
-  if (AURORA_UNLIKELY(fresh->elts == NULL)) {
-    return NGX_ERROR;
-  }
-  fresh->nelts = 0;
-  fresh->next  = NULL;
-  after->next  = fresh;
-  list->last   = fresh;
-  return NGX_OK;
-}
-
 static void sync_request_shortcut_remove(ngx_http_request_t *r,
                                          const u_char *name,
                                          uint32_t name_len) {
@@ -139,10 +121,11 @@ static void sync_request_shortcut_remove(ngx_http_request_t *r,
   }
 }
 
-/* QUIRK: ngx_http_proxy_create_request ignores header[i].hash == 0 on r->headers_in.headers,
- * so request header removal must physically unlink slots from the ngx_list_t without moving
- * surviving ngx_table_elt_t entries (preserving r->headers_in.* shortcut pointers). */
+/* QUIRK: ngx_http_proxy_create_request ignores header[i].hash == 0 on r->headers_in.headers
+ * and assumes every linked ngx_list_part_t after the head has nelts >= 1. Physically unlink
+ * removed slots without moving surviving ngx_table_elt_t entries and never append empty parts. */
 static void remove_request_header_matches(ngx_http_request_t *r,
+                                          ngx_http_gateway_ctx_t *ctx,
                                           const u_char *name,
                                           uint32_t name_len) {
   ngx_list_t      *list = &r->headers_in.headers;
@@ -167,21 +150,28 @@ static void remove_request_header_matches(ngx_http_request_t *r,
 
     elts[i].hash = 0;
     if (part->nelts == 1) {
-      if (part->next != NULL) {
-        if (prev != NULL) {
-          prev->next = part->next;
-          part       = part->next;
-          i          = 0;
-        } else {
-          ngx_list_part_t *nxt = part->next;
-          *part                = *nxt;
-          if (list->last == nxt) {
-            list->last = part;
+      if (prev != NULL) {
+        prev->next = part->next;
+        if (list->last == part) {
+          list->last = prev;
+          if (ctx != NULL) {
+            ctx->state_flags |= AURORA_CTX_HDRS_SPLIT;
           }
-          i = 0;
         }
+        part = part->next;
+        i    = 0;
+      } else if (part->next != NULL) {
+        ngx_list_part_t *nxt = part->next;
+        *part                = *nxt;
+        if (list->last == nxt) {
+          list->last = part;
+        }
+        i = 0;
       } else {
         part->nelts = 0;
+        if (ctx != NULL) {
+          ctx->state_flags |= AURORA_CTX_HDRS_SPLIT;
+        }
         break;
       }
     } else if (i == part->nelts - 1) {
@@ -192,10 +182,8 @@ static void remove_request_header_matches(ngx_http_request_t *r,
     } else if (i == 0) {
       part->elts = elts + 1;
       part->nelts--;
-      if (list->last == part) {
-        if (AURORA_UNLIKELY(ensure_fresh_last_part(r->pool, list, part) != NGX_OK)) {
-          return;
-        }
+      if (list->last == part && ctx != NULL) {
+        ctx->state_flags |= AURORA_CTX_HDRS_SPLIT;
       }
     } else {
       ngx_list_part_t *tail = ngx_palloc(r->pool, sizeof(ngx_list_part_t));
@@ -208,8 +196,9 @@ static void remove_request_header_matches(ngx_http_request_t *r,
       part->nelts = i;
       part->next  = tail;
       if (list->last == part) {
-        if (AURORA_UNLIKELY(ensure_fresh_last_part(r->pool, list, tail) != NGX_OK)) {
-          return;
+        list->last = tail;
+        if (ctx != NULL) {
+          ctx->state_flags |= AURORA_CTX_HDRS_SPLIT;
         }
       }
       prev = part;
@@ -219,6 +208,38 @@ static void remove_request_header_matches(ngx_http_request_t *r,
   }
 
   sync_request_shortcut_remove(r, name, name_len);
+}
+
+static ngx_table_elt_t *push_request_header_slot(ngx_http_request_t *r,
+                                                 ngx_http_gateway_ctx_t *ctx) {
+  ngx_list_t *list = &r->headers_in.headers;
+  if (AURORA_UNLIKELY(ctx != NULL && (ctx->state_flags & AURORA_CTX_HDRS_SPLIT))) {
+    ctx->state_flags &= (uint16_t)~AURORA_CTX_HDRS_SPLIT;
+    if (list->part.nelts == 0 && list->part.next == NULL) {
+      void *elts = ngx_palloc(r->pool, list->nalloc * list->size);
+      if (AURORA_UNLIKELY(elts == NULL)) {
+        return NULL;
+      }
+      list->part.elts  = elts;
+      list->part.nelts = 1;
+      list->last       = &list->part;
+      return (ngx_table_elt_t *)elts;
+    }
+    ngx_list_part_t *fresh = ngx_palloc(r->pool, sizeof(ngx_list_part_t));
+    if (AURORA_UNLIKELY(fresh == NULL)) {
+      return NULL;
+    }
+    fresh->elts = ngx_palloc(r->pool, list->nalloc * list->size);
+    if (AURORA_UNLIKELY(fresh->elts == NULL)) {
+      return NULL;
+    }
+    fresh->nelts     = 1;
+    fresh->next      = NULL;
+    list->last->next = fresh;
+    list->last       = fresh;
+    return (ngx_table_elt_t *)fresh->elts;
+  }
+  return ngx_list_push(list);
 }
 
 static void invalidate_header_matches(ngx_list_t *list, const u_char *name, uint32_t name_len) {
@@ -240,8 +261,8 @@ static void invalidate_header_matches(ngx_list_t *list, const u_char *name, uint
   }
 }
 
-static ngx_table_elt_t *push_mutated_header(ngx_pool_t *pool,
-                                            ngx_list_t *list,
+static ngx_table_elt_t *fill_mutated_header(ngx_pool_t *pool,
+                                            ngx_table_elt_t *h,
                                             const AuroraHeader *m) {
   u_char *lc = ngx_pnalloc(pool, m->name_len);
   if (AURORA_UNLIKELY(lc == NULL)) {
@@ -249,10 +270,6 @@ static ngx_table_elt_t *push_mutated_header(ngx_pool_t *pool,
   }
   ngx_strlow(lc, (u_char *)m->name, m->name_len);
 
-  ngx_table_elt_t *h = ngx_list_push(list);
-  if (AURORA_UNLIKELY(h == NULL)) {
-    return NULL;
-  }
   ngx_memzero(h, sizeof(*h));
   h->hash        = ngx_hash_key(lc, m->name_len);
   h->key.len     = m->name_len;
@@ -263,9 +280,20 @@ static ngx_table_elt_t *push_mutated_header(ngx_pool_t *pool,
   return h;
 }
 
+static ngx_table_elt_t *push_mutated_header(ngx_pool_t *pool,
+                                            ngx_list_t *list,
+                                            const AuroraHeader *m) {
+  ngx_table_elt_t *h = ngx_list_push(list);
+  if (AURORA_UNLIKELY(h == NULL)) {
+    return NULL;
+  }
+  return fill_mutated_header(pool, h, m);
+}
+
 void ngx_http_gateway_apply_header_mutations(ngx_http_request_t *r,
                                              const AuroraHeader *hdrs,
                                              uint32_t count) {
+  ngx_http_gateway_ctx_t *ctx = ngx_http_get_module_ctx(r, ngx_http_gateway_module);
   for (uint32_t k = 0; k < count; k++) {
     const AuroraHeader *m = &hdrs[k];
     if (AURORA_UNLIKELY(m->name == NULL || m->name_len == 0)) {
@@ -276,12 +304,16 @@ void ngx_http_gateway_apply_header_mutations(ngx_http_request_t *r,
     }
 
     if (m->op == AURORA_HEADER_OP_REMOVE || m->op == AURORA_HEADER_OP_SET) {
-      remove_request_header_matches(r, m->name, m->name_len);
+      remove_request_header_matches(r, ctx, m->name, m->name_len);
     }
     if (m->op == AURORA_HEADER_OP_REMOVE) {
       continue;
     }
-    ngx_table_elt_t *h = push_mutated_header(r->pool, &r->headers_in.headers, m);
+    ngx_table_elt_t *slot = push_request_header_slot(r, ctx);
+    if (AURORA_UNLIKELY(slot == NULL)) {
+      return;
+    }
+    ngx_table_elt_t *h = fill_mutated_header(r->pool, slot, m);
     if (AURORA_UNLIKELY(h == NULL)) {
       return;
     }
