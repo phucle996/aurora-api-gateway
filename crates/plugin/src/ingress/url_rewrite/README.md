@@ -1,82 +1,38 @@
-# URL Rewrite Plugin (`url_rewrite`)
+# Ingress `url_rewrite` Plugin
 
-High-speed literal HTTP URI (`path` + `query`) transformation plugin executing in the `ingress` phase on Frontline Traffic Workers (`aurora-worker-{i}`) via compiled Aho-Corasick automata and multi-target SIMD byte scanning.
+Zero-regex, $O(N)$ URI path and query rewriter with separated path/query FFI marshaling (ABI v10) and post-rewrite traversal/HPP guards.
 
-```text
-  Control / Sync Compile Path (`aurora-control-worker` / `UrlRewritePlugin::new`)
-    UrlRewriteConfig (#[serde(deny_unknown_fields)])
-      ├─► path_rules[]  ──► AhoCorasick (MatchKind::LeftmostLongest) + literal replacements[]
-      └─► remove_params ──► AhoCorasick (DFA, StartKind::Both, LeftmostLongest) + key lens[]
+## Execution Order
 
-  Frontline Worker Hot Path (`PreUpstreamPlugin`, SupportedProtocols::ALL_HTTP)
-    on_upstream_request(req, _targets)
-      ├─► 1. Path Pass  : pe.ac.find_iter(path_bytes) -> stack [PathMatchSpan; 8] -> exact new_path_len
-      ├─► 2. Query Pass : Keep (unanchored is_match bypass -> SIMD '&'/'=' scan -> Anchored::Yes key check)
-      │                 | Drop
-      │                 | Replace(literal)
-      ├─► 3. Fast Bypass: (!path_changed && !query_changed) -> Action::Continue  [0 B heap alloc]
-      └─► 4. URI Rebuild: BytesMut::with_capacity(exact_len) + simd_copy_nonoverlapping
-                          -> PathAndQuery -> starts_with('/') check -> Uri::from_parts
-                          (invalid URI or empty path -> Action::Status(InternalStatus::BadRequest))
-```
+1. **Path Rewrite** (first matching tier wins):
+   - `path_exact`: $O(1)$ exact path replacement.
+   - `path_prefix`: Longest-prefix-first segment-boundary strip or replace (`/api/v1` strips `/api/v1` to `/`, `/api/v1/x` to `/x`, and leaves `/api/v10/x` untouched).
+   - `path_template`: Zero-regex $O(N)$ parameterized segment matching (`:param` single segment, trailing `*rest` wildcard, max 16 stack captures).
+   - `path_rules`: Single-pass `AhoCorasickKind::DFA` (`LeftmostLongest`) literal substring replace.
+2. **Query Rewrite**:
+   - `drop`: Strips query completely.
+   - `replace`: Replaces query with literal `query_replace`.
+   - `keep` (default): Strips `remove_params` and any existing duplicates of `set_params` keys via anchored DFA + `memchr`, then appends `set_params` (prevents HTTP Parameter Pollution).
+3. **Post-Rewrite Security Guard & FFI Marshaling**:
+   - Rejects (`400`) paths that do not start with `/`, start with `//`, contain control bytes / `\` / `#`, or synthesize a `..` traversal segment after rewrite.
+   - Preserves decoded spaces (`0x20`) and UTF-8 bytes from NGINX `r->uri`, rejects `%` escapes in static replacement targets (preventing NGINX `%25` double-encoding), and passes `[path][query]` + `rewrite_path_len` across FFI so decoded `?` (`%3F`) in paths never truncates into `r->args`.
 
----
+## Configuration
 
-## 1. What This Plugin Does
+All fields are optional (`#[serde(default)]`); at least one path or query transformation must be declared.
 
-- **Literal Multi-Rule Path Rewriting**: Matches and substitutes literal substrings inside `req.uri.path()` in a single `LeftmostLongest` Aho-Corasick pass with zero regex backtracking (`O(N)` worst-case linear time regardless of rule count).
-- **Three-Policy Query Transformation**:
-  - `keep`: Preserves incoming query parameters while optionally stripping exact keys (`remove_params`) and/or appending a static suffix (`query_append`).
-  - `drop`: Strips the entire query string (`? ...`) from the URI.
-  - `replace`: Replaces the entire query string verbatim with a configured literal (`query_replace`).
-- **Zero-Allocation Fast Bypass**: Requests whose path matches no changing rule and whose query requires no mutation return `Action::Continue` immediately without allocating `BytesMut` or cloning `Uri`.
-- **No-Magic Strict Literal Semantics**: Replacements never implicitly inject or strip `/` characters. If rewriting strips a path down to an empty string (`""`) or a value without a leading `/`, `url_rewrite` fails closed with HTTP `400 Bad Request` (`InternalStatus::BadRequest`).
+| Field | Default | Description |
+|---|---:|---|
+| `path_exact` | `[]` | `[{ match_path, replace }]` — exact path match |
+| `path_prefix` | `[]` | `[{ match_prefix, replace }]` — segment-safe prefix strip (`""`) or replace |
+| `path_template` | `[]` | `[{ match_template, target }]` — $O(N)$ `:param` / trailing `*rest` template |
+| `path_rules` | `[]` | `[{ find, replace }]` — literal DFA substring replacement |
+| `query_mode` | `"keep"` | `"keep"`, `"drop"`, or `"replace"` |
+| `query_replace` | `null` | Literal query string (required when `query_mode == "replace"`) |
+| `remove_params` | `[]` | Exact query parameter keys to strip (`query_mode == "keep"`) |
+| `set_params` | `[]` | `[{ key, value }]` — deduplicating upsert (`query_mode == "keep"`) |
 
----
+## Module Layout
 
-## 2. Where It Sits in Aurora Edge
-
-| Property | Value |
-| :--- | :--- |
-| **Plugin ID** | `url_rewrite` |
-| **Execution Phase** | `PreUpstreamPlugin` (`pbww() == 0`), inline on Frontline Workers (`aurora-worker-{i}`) |
-| **Timing Relative to Routing** | Evaluates **after** route matching (`aurora-router`) and **before** upstream header encoding (`ingress`) |
-| **Supported Protocols** | `SupportedProtocols::ALL_HTTP` (`http/1.1`, `http/2`, `http/3`; HTTP routes only) |
-| **Capability Declaration** | `PluginCapability::new(AccessLevel::Write, AccessLevel::None)` |
-| **Boundary Separation** | Mutates `req.uri` (`PathAndQuery`) only. `Host` / `:authority` rewrites belong to `header_mutation`; path traversal dot-segment normalization belongs to Ingress (`normalize_path`) and `waf_lite`. |
-
----
-
-## 3. Requirements & Prerequisites
-
-- **Explicit Complete Config**: `UrlRewriteConfig` enforces `#[serde(deny_unknown_fields)]` and validates at least one effective transformation (`path_rules`, `query_mode: "drop" | "replace"`, `remove_params`, or `query_append`). All five schema fields must be supplied explicitly in `plugins.json`.
-- **Target Attachment**: Referenced by ID (e.g. `"url_rewrite"`) inside `route.plugins.ingress[]` on an `http` listener route.
-
----
-
-## 4. Quick Start Configuration
-
-```json
-{
-  "id": "url_rewrite",
-  "config": {
-    "path_rules": [
-      { "find": "/api/v1/legacy", "replace": "/modern" },
-      { "find": "/api/v1", "replace": "/v2" }
-    ],
-    "query_mode": "keep",
-    "query_replace": null,
-    "remove_params": ["utm_source", "token"],
-    "query_append": "edge=velda"
-  }
-}
-```
-
----
-
-## 5. Documentation Directory
-
-- [**RUNBOOK.md**](./RUNBOOK.md) — Parameter constraints, production presets, wire vs internal signals, and troubleshooting playbook.
-- [**ARCHITECTURE.md**](./ARCHITECTURE.md) — Memory layout, multi-target SIMD (`AVX2` / `SSE2` / `NEON` / 64-bit `SWAR`), stack span planning, and fail-closed proofs.
-- [**BENCHMARK.md**](./BENCHMARK.md) — Isolated KVM native-proxy benchmarks, formal mathematical models, and `x86-64-v3` release ASM audit.
-- [**TEST.md**](./TEST.md) — Verified unit and integration test suite coverage.
+- [mod.rs](mod.rs) — Config types, fail-fast validation, `UrlRewritePlugin`, `PreUpstreamPlugin`.
+- [engine.rs](engine.rs) — Compiled path/query DFA + template engine and post-rewrite safety validator.

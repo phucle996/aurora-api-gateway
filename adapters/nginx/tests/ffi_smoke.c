@@ -10,7 +10,7 @@
 _Static_assert(sizeof(AuroraHeader) == 40, "AuroraHeader ABI mismatch");
 _Static_assert(sizeof(AuroraSha256Ctx) == 256, "AuroraSha256Ctx ABI mismatch");
 _Static_assert(sizeof(AuroraIngressInput) == 176, "AuroraIngressInput ABI mismatch");
-_Static_assert(sizeof(AuroraIngressOutcome) == 2672, "AuroraIngressOutcome ABI mismatch");
+_Static_assert(sizeof(AuroraIngressOutcome) == 2680, "AuroraIngressOutcome ABI mismatch");
 _Static_assert(sizeof(AuroraEgressInput) == 168, "AuroraEgressInput ABI mismatch");
 _Static_assert(sizeof(AuroraEgressOutcome) == 2592, "AuroraEgressOutcome ABI mismatch");
 _Static_assert(sizeof(AuroraLogInput) == 128, "AuroraLogInput ABI mismatch");
@@ -21,7 +21,7 @@ _Static_assert(offsetof(AuroraIngressInput, request_id) == 152, "ingress request
 _Static_assert(offsetof(AuroraIngressInput, ja4) == 160, "ingress ja4 offset mismatch");
 _Static_assert(offsetof(AuroraIngressInput, tls_traits) == 168, "ingress tls_traits offset mismatch");
 _Static_assert(offsetof(AuroraIngressInput, wire_traits) == 170, "ingress wire_traits offset mismatch");
-_Static_assert(offsetof(AuroraIngressOutcome, headers) == 112, "ingress headers offset mismatch");
+_Static_assert(offsetof(AuroraIngressOutcome, headers) == 120, "ingress headers offset mismatch");
 _Static_assert(offsetof(AuroraEgressInput, body) == 128, "egress body offset mismatch");
 _Static_assert(offsetof(AuroraEgressInput, now_unix_nanos) == 160, "egress now_unix_nanos offset mismatch");
 _Static_assert(offsetof(AuroraEgressOutcome, headers) == 16, "egress headers offset mismatch");

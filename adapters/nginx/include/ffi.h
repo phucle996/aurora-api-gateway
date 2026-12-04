@@ -4,7 +4,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define AURORA_ABI_VERSION 9
+#define AURORA_ABI_VERSION 10
 #define AURORA_MAX_HEADERS 64
 
 #define AURORA_INGRESS_ALLOW 0
@@ -128,6 +128,7 @@ typedef struct {
   const uint8_t *target_upstream;
   size_t         target_upstream_len;
   const uint8_t *rewrite_uri;
+  size_t         rewrite_path_len;
   size_t         rewrite_uri_len;
 
   uint32_t       respond_status;
@@ -210,7 +211,7 @@ typedef struct {
 _Static_assert(sizeof(AuroraHeader) == 40, "AuroraHeader ABI size mismatch");
 _Static_assert(sizeof(AuroraSha256Ctx) == 256, "AuroraSha256Ctx ABI size mismatch");
 _Static_assert(sizeof(AuroraIngressInput) == 176, "AuroraIngressInput ABI size mismatch");
-_Static_assert(sizeof(AuroraIngressOutcome) == 2672, "AuroraIngressOutcome ABI size mismatch");
+_Static_assert(sizeof(AuroraIngressOutcome) == 2680, "AuroraIngressOutcome ABI size mismatch");
 _Static_assert(sizeof(AuroraEgressInput) == 168, "AuroraEgressInput ABI size mismatch");
 _Static_assert(sizeof(AuroraEgressOutcome) == 2592, "AuroraEgressOutcome ABI size mismatch");
 _Static_assert(sizeof(AuroraLogInput) == 128, "AuroraLogInput ABI size mismatch");
@@ -220,7 +221,7 @@ _Static_assert(offsetof(AuroraIngressInput, request_id) == 152, "AuroraIngressIn
 _Static_assert(offsetof(AuroraIngressInput, ja4) == 160, "AuroraIngressInput ja4 offset mismatch");
 _Static_assert(offsetof(AuroraIngressInput, tls_traits) == 168, "AuroraIngressInput tls_traits offset mismatch");
 _Static_assert(offsetof(AuroraIngressInput, wire_traits) == 170, "AuroraIngressInput wire_traits offset mismatch");
-_Static_assert(offsetof(AuroraIngressOutcome, headers) == 112, "AuroraIngressOutcome offset mismatch");
+_Static_assert(offsetof(AuroraIngressOutcome, headers) == 120, "AuroraIngressOutcome offset mismatch");
 _Static_assert(offsetof(AuroraEgressInput, body) == 128, "AuroraEgressInput body offset mismatch");
 _Static_assert(offsetof(AuroraEgressInput, now_unix_nanos) == 160, "AuroraEgressInput offset mismatch");
 _Static_assert(offsetof(AuroraEgressOutcome, headers) == 16, "AuroraEgressOutcome headers offset mismatch");

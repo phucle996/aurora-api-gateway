@@ -73,7 +73,10 @@ pub use targets::{
     TARGET_UNASSIGNED, TARGETS_CANCELLED, target_cancel_all, target_init, target_mirror,
     target_pair, target_primary, target_set_mirror, target_set_primary,
 };
-pub use url_rewrite::{PathRewriteRule, QueryRewriteMode, UrlRewriteConfig, UrlRewritePlugin};
+pub use url_rewrite::{
+    ExactRewriteRule, PathRewriteRule, PrefixRewriteRule, QueryParamSet, QueryRewriteMode,
+    TemplateRewriteRule, UrlRewriteConfig, UrlRewritePlugin,
+};
 pub use waf_lite::{WafLiteConfig, WafLitePlugin};
 
 /// Sub-trait implemented by pure request-head guards (`ip_filter`, `waf_lite`, etc.).

@@ -432,11 +432,12 @@ unsafe fn run_ingress_plugins(ctx: &IngressExecCtx<'_>, out: &mut AuroraIngressO
             }
             if let Some(ref rw) = req.rewrite_uri {
                 let Ok((p, l)) =
-                    (unsafe { alloc_and_copy(input.alloc_ctx, input.alloc_fn, rw.as_bytes()) })
+                    (unsafe { alloc_and_copy(input.alloc_ctx, input.alloc_fn, &rw.bytes) })
                 else {
                     return 1;
                 };
                 out.rewrite_uri = p;
+                out.rewrite_path_len = rw.path_len;
                 out.rewrite_uri_len = l;
             }
             if unsafe {

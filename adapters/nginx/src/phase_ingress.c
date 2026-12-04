@@ -265,18 +265,15 @@ static AURORA_COLD ngx_int_t start_ingress_body_capture(ngx_http_request_t *r,
 
 static AURORA_COLD void apply_rewrite_uri(ngx_http_request_t *r,
                                           const uint8_t *rewrite_uri,
+                                          size_t rewrite_path_len,
                                           size_t rewrite_uri_len) {
-  const u_char *qmark =
-      ngx_strlchr((u_char *)rewrite_uri, (u_char *)rewrite_uri + rewrite_uri_len, '?');
-  if (qmark != NULL) {
-    size_t uri_len = (size_t)(qmark - rewrite_uri);
-    r->uri.data    = (u_char *)rewrite_uri;
-    r->uri.len     = uri_len;
-    r->args.data   = (u_char *)(qmark + 1);
-    r->args.len    = (uri_len < rewrite_uri_len) ? (rewrite_uri_len - uri_len - 1) : 0;
+  size_t path_len = (rewrite_path_len <= rewrite_uri_len) ? rewrite_path_len : rewrite_uri_len;
+  r->uri.data     = (u_char *)rewrite_uri;
+  r->uri.len      = path_len;
+  if (rewrite_uri_len > path_len) {
+    r->args.data = (u_char *)(rewrite_uri + path_len);
+    r->args.len  = rewrite_uri_len - path_len;
   } else {
-    r->uri.data  = (u_char *)rewrite_uri;
-    r->uri.len   = rewrite_uri_len;
     r->args.len  = 0;
     r->args.data = NULL;
   }
@@ -391,8 +388,8 @@ static AURORA_NOINLINE ngx_int_t execute_ingress_phase(ngx_http_request_t *r,
     ctx->upstream_target.data = (u_char *)out.target_upstream;
     ctx->upstream_target.len  = out.target_upstream_len;
   }
-  if (AURORA_UNLIKELY(out.rewrite_uri != NULL && out.rewrite_uri_len > 0)) {
-    apply_rewrite_uri(r, out.rewrite_uri, out.rewrite_uri_len);
+  if (AURORA_UNLIKELY(out.rewrite_uri != NULL && out.rewrite_path_len > 0)) {
+    apply_rewrite_uri(r, out.rewrite_uri, out.rewrite_path_len, out.rewrite_uri_len);
   }
   if (out.headers_count > 0) {
     ngx_http_gateway_apply_header_mutations(

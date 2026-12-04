@@ -195,7 +195,7 @@ pub fn validate_plugin_config(plugin: &mut PluginConfig) -> Result<(), PluginErr
         }
         "url_rewrite" => {
             let normalized =
-                crate::ingress::url_rewrite::validation::validate_url_rewrite_config(
+                crate::ingress::url_rewrite::validate_url_rewrite_config(
                     &plugin.id,
                     &plugin.config,
                 )?;

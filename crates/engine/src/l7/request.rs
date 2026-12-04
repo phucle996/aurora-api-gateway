@@ -36,13 +36,31 @@ pub struct L7RequestInit<'a> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RewrittenUri {
+    pub bytes: Vec<u8>,
+    pub path_len: usize,
+}
+
+impl RewrittenUri {
+    #[inline(always)]
+    pub fn path(&self) -> &[u8] {
+        &self.bytes[..self.path_len]
+    }
+
+    #[inline(always)]
+    pub fn query(&self) -> &[u8] {
+        &self.bytes[self.path_len..]
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct L7Request<'a> {
     pub method: HttpMethod,
     pub version: HttpVersion,
     pub host: &'a [u8],
     pub path: &'a [u8],
     pub query: &'a [u8],
-    pub rewrite_uri: Option<String>,
+    pub rewrite_uri: Option<RewrittenUri>,
     pub headers: HeaderView<'a>,
     pub body: &'a [u8],
     pub body_truncated: bool,

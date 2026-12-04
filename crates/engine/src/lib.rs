@@ -17,7 +17,7 @@ pub use header::{
     HEADER_FLAG_BYPASS, HEADER_OP_ADD, HEADER_OP_REMOVE, HEADER_OP_SET, HeaderDirectiveItem,
     HeaderKey, HeaderView, RawHeader, X_REQUEST_ID_NAME, header_key,
 };
-pub use l7::{HttpVersion, L7Request, L7RequestInit, L7Response, LocalResponse};
+pub use l7::{HttpVersion, L7Request, L7RequestInit, L7Response, LocalResponse, RewrittenUri};
 pub use lifecycle::Action;
 pub use lut::HttpMethod;
 pub use radix::FlatHostRouter;
