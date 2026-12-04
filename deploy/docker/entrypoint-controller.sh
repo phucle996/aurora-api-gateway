@@ -1,14 +1,24 @@
 #!/usr/bin/env bash
-set -e
+set -euo pipefail
 
 mkdir -p /data
+
 if [ ! -f /data/admin.token ]; then
-  if [ -n "$AURORA_ADMIN_TOKEN" ]; then
-    echo -n "$AURORA_ADMIN_TOKEN" > /data/admin.token
-  else
-    echo -n "${AURORA_DEFAULT_ADMIN_TOKEN:-71b268cadc82c2ecfff176c7dfd5c4ac77a0e6a3cd0ae3a7d87b1b9bb686b994}" > /data/admin.token
-  fi
-  chmod 600 /data/admin.token
+    if [ -n "${AURORA_ADMIN_TOKEN:-}" ]; then
+        printf '%s' "${AURORA_ADMIN_TOKEN}" > /data/admin.token
+    else
+        openssl rand -hex 32 > /data/admin.token
+    fi
+    chmod 600 /data/admin.token
 fi
 
-exec /app/aurora-controller
+if [ ! -f /data/sync.token ]; then
+    if [ -n "${AURORA_SYNC_TOKEN:-}" ]; then
+        printf '%s' "${AURORA_SYNC_TOKEN}" > /data/sync.token
+    else
+        openssl rand -hex 32 > /data/sync.token
+    fi
+    chmod 600 /data/sync.token
+fi
+
+exec /usr/local/bin/aurora-controller

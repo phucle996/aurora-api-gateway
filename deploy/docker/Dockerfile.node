@@ -1,22 +1,16 @@
-# ── Stage 1: Rust Builder ────────────────────────────────────────
 FROM rust:1.98 AS rust-builder
-
 WORKDIR /app
-
 COPY Cargo.toml Cargo.lock ./
 COPY crates/ crates/
 COPY adapters/ adapters/
+RUN cargo build --release -p aurora-control-worker -p aurora-ffi
 
-RUN cargo build --release -p aurora-control-worker \
-    && cargo build --release -p aurora-ffi
-
-# ── Stage 2: Static Aurora Gateway Builder ──────────────────────────
 FROM debian:trixie-slim AS gateway-builder
-
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential \
     curl \
     ca-certificates \
+    patch \
     libpcre2-dev \
     libssl-dev \
     zlib1g-dev \
@@ -32,7 +26,7 @@ RUN curl -fsSL https://nginx.org/download/nginx-1.30.4.tar.gz -o nginx-1.30.4.ta
 
 COPY scripts/patches/ /build/patches/
 WORKDIR /build/nginx-1.30.4
-RUN if [ -f /build/patches/nginx-strip-static.patch ]; then patch -p1 < /build/patches/nginx-strip-static.patch; fi \
+RUN for p in /build/patches/*.patch; do [ -f "$p" ] && patch -p1 < "$p"; done \
     && ./configure \
     --prefix=/etc/nginx \
     --sbin-path=/usr/local/bin/aurora-gateway \
@@ -64,13 +58,10 @@ RUN if [ -f /build/patches/nginx-strip-static.patch ]; then patch -p1 < /build/p
     --with-stream_ssl_module \
     --with-stream_realip_module \
     --add-module=/app/adapters/nginx \
-    && make -j$(nproc) \
-    && mkdir -p /opt/bin \
-    && cp objs/nginx /opt/bin/aurora-gateway
+    && make -j"$(nproc)" \
+    && install -Dm755 objs/nginx /opt/bin/aurora-gateway
 
-# ── Stage 3: Production Runtime ──────────────────────────────────
 FROM debian:trixie-slim
-
 RUN apt-get update && apt-get install -y --no-install-recommends \
     libssl3t64 \
     libpcre2-8-0 \
@@ -78,10 +69,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     zlib1g \
     ca-certificates \
     curl \
-    jq \
     gettext-base \
     && useradd -r -s /bin/false nginx \
-    && mkdir -p /var/log/nginx /var/cache/nginx /run/aurora /var/lib/aurora /var/lib/aurora-policy /var/lib/aurora-routing /etc/aurora /etc/nginx /opt/aurora-dependencies /opt/nginx/usr/sbin /opt/modules \
+    && mkdir -p /var/log/nginx /run/aurora /var/lib/aurora/client_temp /var/lib/aurora/proxy_temp \
+       /var/lib/aurora-policy /var/lib/aurora-routing /etc/aurora /etc/nginx \
     && rm -rf /var/lib/apt/lists/*
 
 ENV WORKER_MODE=control-plane \
@@ -89,13 +80,10 @@ ENV WORKER_MODE=control-plane \
 
 COPY --from=gateway-builder /opt/bin/aurora-gateway /usr/local/bin/aurora-gateway
 COPY --from=rust-builder /app/target/release/aurora-control-worker /usr/local/bin/aurora-control-worker
-
 COPY deploy/docker/nginx-node.conf.template /etc/nginx/nginx-node.conf.template
 COPY deploy/docker/entrypoint-node.sh /entrypoint.sh
-COPY scripts/aurora-tune-network.sh /usr/local/bin/aurora-tune-network.sh
 
-RUN chmod +x /usr/local/bin/aurora-control-worker /usr/local/bin/aurora-gateway /entrypoint.sh /usr/local/bin/aurora-tune-network.sh
+RUN chmod +x /usr/local/bin/aurora-control-worker /usr/local/bin/aurora-gateway /entrypoint.sh
 
-EXPOSE 80 443 9145
-
+EXPOSE 80 443 8081 19081 19090
 ENTRYPOINT ["/entrypoint.sh"]

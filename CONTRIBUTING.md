@@ -102,7 +102,7 @@ Before opening a PR, ensure code adheres to standard formatting:
 1. **Title**: Follow Conventional Commits format.
 2. **Summary**: Describe the problem being solved, key architectural decisions, and why the change is necessary.
 3. **Testing**: List the automated tests added or modified, and describe manual verification steps.
-4. **Documentation**: Update relevant documents in `docs/` or README if your change modifies configurations, API schemas, or system behaviors.
+4. **Documentation**: Update the owning module's `README.md` if your change modifies configurations, API schemas, or system behaviors.
 
 ---
 

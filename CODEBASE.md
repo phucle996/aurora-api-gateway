@@ -1,33 +1,37 @@
-# Codebase ownership and boundaries
+# Codebase Ownership & Boundaries
 
-Development rules are maintained in [AGENTS.md](AGENTS.md). Start with the workflow being changed: identify its owner, authoritative inputs, durable state, retry behavior and failure boundary before changing implementation.
+Before modifying code, identify the owning workflow, authoritative state, durable boundary, and failure semantics.
 
-## Control plane
+## Control Plane (`control-plane/`)
 
-The Go module is `github.com/phucle996/aurora-api-gateway/control-plane`. HTTP handlers decode requests; workflow services enforce authority and orchestrate mutations; dedicated repository ports read and mutate SQLite projections. Providers run background work such as spec scheduling. Composition belongs to `internal/app`.
+Go module `github.com/phucle996/aurora-api-gateway/control-plane`. Every domain lives in a flat vertical slice under `internal/<branch>/` (`ssl`, `upstream`, `etp`, `listener`, `plugin`, `route`, `sync`, `configops`, `changeops`, `backup`, `audit`, `auth`, `obs`) with its own `route.go`, `handler.go`, `service.go`, `validate.go`, and CTE-first SQLite `repo.go`.
 
-Extension manifests in [the catalog](control-plane/internal/extensionmanifest/manifests) define schemas, renderers, defaults and UI metadata. The spec scheduler resolves persisted extension instances against these manifests. UI configuration is not an independent authority for what a node can execute.
+- **Authority**: SQLite WAL database (`AURORA_CP_DB_PATH`). No per-node inventory is persisted; dataplanes are stateless.
+- **Spec Compilation**: `internal/sync/` compiles enabled objects into immutable **Spec v5** releases with monotonic generations, SHA-256 digests, and cached Brotli payloads.
+- **GitOps (`internal/changeops/`)**: Users draft private spec commits, open Pull Requests with server-computed diffs, push updated commits, and admins apply PRs atomically while snapshotting `applied_diff_json`.
+- **Observability Proxy (`internal/obs/`)**: Stores encrypted/write-only TLS/mTLS connection profiles and proxies read-only queries to Prometheus/VictoriaMetrics, Loki/ClickHouse/Elasticsearch, and Tempo/Jaeger.
 
-## Node agent
+## Dataplane Control Worker (`crates/control-worker/`)
 
-[Spec synchronization](crates/agent/src/sync/spec.rs) owns periodic gRPC reconciliation and local `node-spec.json` recovery. [Materialization](crates/agent/src/spec/materialize/mod.rs) produces workflow-specific policies and NGINX configuration. [Extension dispatch](crates/agent/src/extension/dispatcher.rs) owns Prometheus, OTLP metrics/logs/traces and std-log worker lifecycles; it is not a generic runtime for every catalog entry.
+Standalone Rust/Tokio process running in either `control-plane` mode (periodic HTTP(S)/JSON `GET /api/v1/sync/spec` with `ETag` + Brotli) or `local` mode (watching a local Spec v5 JSON file).
 
-See [spec-sync-architecture.md](docs/spec-sync-architecture.md) for ordering and failure behavior. Individual file replacement is atomic; the entire materialized configuration set is not a single filesystem transaction.
+- Materializes NGINX upstreams, L7 servers, and L4 stream configs atomically per file.
+- Validates syntax via `aurora-gateway -t` before triggering reload.
+- Packs the compiled policy/plugin/ETP snapshot into POSIX shared memory (`/dev/shm/aurora_bundle.shm`) using an A/B seqlock protocol.
 
-## Request evaluation
+## Dataplane Core (`adapters/nginx/` & `crates/*`)
 
-The [NGINX adapter](adapters/nginx) invokes the [Rust FFI](crates/ffi) and [engine](crates/engine) on supported request phases. Policy preparation happens outside request evaluation. Do not infer support for body inspection, authentication providers or other features solely from architecture diagrams or extension names.
+- **`adapters/nginx/`**: NGINX C module implementing ABI v9 hooks for `NGX_HTTP_ACCESS_PHASE`, response header/body filters, and `NGX_HTTP_LOG_PHASE`.
+- **`crates/ffi/`**: `libaurora_ffi.a` static library exposing C ABI v9 entrypoints (`aurora_phase_ingress`, `aurora_phase_egress`, `aurora_phase_log`, `aurora_policy_sync`) and owning the per-worker `SCHED_IDLE` shadow thread.
+- **`crates/engine/`**: Core routing, request/response action types, and phase execution loop.
+- **`crates/plugin/`**: 32 validated plugins across `ingress`, `egress`, and `background` phases.
+- **`crates/etp/`**: 28 External Transport Provider connectors with TLS/mTLS/STARTTLS and connection pooling.
+- **`crates/observability/`**: Cacheline-aligned core-local metrics, lock-free SPSC telemetry rings, Prometheus `/metrics` server, and async Loki/OTLP wire encoders.
 
-## Telemetry and logs
+## Management Console (`ui/`)
 
-NGINX publishes counters through shared memory and access logs through a Unix datagram socket. Agent collectors and log subscriptions feed independent exporters. [Observability](docs/observability.md) describes delivery limits.
+React 19 + TypeScript + Vite SPA built into `control-plane/internal/console/dist/` and embedded into `aurora-controller` via Go `embed`. Rebuild `ui` (`make ui`) before compiling a distributable `aurora-controller` binary.
 
-The std-log output boundary is also used by process diagnostics because both write to the same standard streams. Keeping the record-writing contract together is necessary to preserve framing and backpressure behavior across those two producers; it is not a general shared utility layer.
+## Microservice Testbed (`backend/`)
 
-## Console
-
-The [React console](ui) renders management workflows and manifest forms. Vite builds into `control-plane/internal/console/dist`; Go embeds these assets. Build the UI before building a distributable controller binary.
-
-## Verification
-
-Use behavioral tests at the changed boundary: authorization and persisted authority for mutations; stale/replayed specs and activation failure for sync; backpressure, framing and shutdown for log output. Unit tests do not establish successful NGINX activation or remote collector interoperability. See [CONTRIBUTING.md](CONTRIBUTING.md) and the [Makefile](Makefile).
+Go microservice social network (**Pulse**: `web`, `auth`, `feed`, `search`, `notify`) backed by PostgreSQL 16 + Redis 7 + Next.js 15 UI (`backend/web/`), plus a traffic generator (`backend/cmd/simulator/`). Isolated in its own Go module (`aurora-backend`) with zero dependency on `control-plane/` or `crates/`.

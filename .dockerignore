@@ -1,7 +1,14 @@
 target/
 build/
 dist/
-ui/node_modules/
+**/node_modules/
 ui/dist/
+backend/web/.next/
+backend/web/out/
 .git/
+.agent/
+.cache/
 *.log
+*.db
+*.db-wal
+*.db-shm

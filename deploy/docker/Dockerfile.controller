@@ -1,13 +1,11 @@
-# ── Stage 1: UI Builder ──────────────────────────────────────────
-FROM node:26-alpine AS ui-builder
+FROM node:24-alpine AS ui-builder
 WORKDIR /app/ui
 COPY ui/package*.json ./
 RUN npm ci
 COPY ui/ ./
 RUN npm run build
 
-# ── Stage 2: Go Controller Builder ───────────────────────────────
-FROM golang:1.27-bookworm AS go-builder
+FROM golang:1.26-bookworm AS go-builder
 WORKDIR /app
 COPY control-plane/go.mod control-plane/go.sum ./control-plane/
 RUN cd control-plane && go mod download
@@ -15,26 +13,22 @@ COPY control-plane/ ./control-plane/
 COPY --from=ui-builder /app/control-plane/internal/console/dist ./control-plane/internal/console/dist
 RUN cd control-plane && CGO_ENABLED=0 go build -buildvcs=false -trimpath -ldflags="-s -w" -o /app/aurora-controller ./cmd
 
-# ── Stage 3: Production Runtime ──────────────────────────────────
-FROM ubuntu:24.04
-
+FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     curl \
-    sqlite3 \
+    openssl \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
-
-COPY --from=go-builder /app/aurora-controller /app/aurora-controller
+COPY --from=go-builder /app/aurora-controller /usr/local/bin/aurora-controller
 COPY deploy/docker/entrypoint-controller.sh /entrypoint.sh
+RUN chmod +x /entrypoint.sh /usr/local/bin/aurora-controller && mkdir -p /data
 
-RUN chmod +x /entrypoint.sh /app/aurora-controller && mkdir -p /data
-
-ENV AURORA_HTTP_ADDR="0.0.0.0:8080"
-ENV AURORA_SQLITE_PATH="/data/aurora.db"
-ENV AURORA_ADMIN_TOKEN_FILE="/data/admin.token"
+ENV AURORA_CP_ADDR="0.0.0.0:8080" \
+    AURORA_CP_DB_PATH="/data/control-plane.db" \
+    AURORA_ADMIN_TOKEN_FILE="/data/admin.token" \
+    AURORA_SYNC_TOKEN_FILE="/data/sync.token"
 
 EXPOSE 8080
-
 ENTRYPOINT ["/entrypoint.sh"]

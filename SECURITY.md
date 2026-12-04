@@ -60,4 +60,4 @@ Aurora API Gateway is built on key security invariants:
    - Atomic hot-reloads of compiled policies ensure zero downtime and prevent half-applied state transitions.
    - Invalid syntax or malformed rules are rejected at compile time before reaching worker nodes.
 
-For more details on security design, read [Threat Model](docs/THREAT_MODEL.md) and [Runtime Contract](docs/RUNTIME.md).
+For more details on architecture and runtime boundaries, read [CODEBASE.md](CODEBASE.md) and [adapters/nginx/ARCHITECTURE.md](adapters/nginx/ARCHITECTURE.md).

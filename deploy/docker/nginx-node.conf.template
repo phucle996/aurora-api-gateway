@@ -1,12 +1,7 @@
-env NODE_ROLE;
-env AURORA_METRICS_SCOPE;
-env NODE_VERSION;
-env AURORA_SERVER_URL;
-env AURORA_AUTH_TOKEN;
 worker_processes auto;
 worker_cpu_affinity auto;
 worker_rlimit_nofile 65535;
-pid /var/run/nginx.pid;
+pid /run/aurora/nginx.pid;
 error_log /var/log/nginx/error.log notice;
 worker_shutdown_timeout 30s;
 
@@ -15,6 +10,9 @@ events {
 }
 
 http {
+    client_body_temp_path /var/lib/aurora/client_temp;
+    proxy_temp_path /var/lib/aurora/proxy_temp;
+
     resolver ${NGINX_RESOLVER} valid=10s ipv6=off;
     include /var/lib/aurora-policy/active-upstreams.conf;
     http2 on;
@@ -25,32 +23,11 @@ http {
     set_real_ip_from ::1;
     real_ip_recursive off;
 
-    # In-process background telemetry & logging is handled by Aurora Shadow Worker
     access_log off;
     client_max_body_size 0;
     sendfile on;
-    lingering_close always;
-    lingering_time 30s;
-    lingering_timeout 5s;
     keepalive_timeout 65s;
     keepalive_requests 100000;
-
-    server {
-        listen 80;
-        server_name localhost;
-
-        gateway on;
-
-        default_type text/plain;
-
-        location = /ok {
-            return 200 "Aurora demo backend: allowed.\n";
-        }
-
-        location = /__aurora_blocked {
-            return 200 "Aurora demo backend: this file must not be served in enforce mode.\n";
-        }
-    }
 
     include /var/lib/aurora-routing/active-domain-routing.conf;
 

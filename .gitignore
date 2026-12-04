@@ -21,3 +21,6 @@ backend/aurora-backend
 backend/web/.next/
 backend/web/out/
 /docs/diagrams/
+
+__pycache__/
+*.pyc

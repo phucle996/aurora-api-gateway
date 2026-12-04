@@ -36,9 +36,6 @@ bash scripts/build-nginx-module.sh 1.30.4
 cc -std=gnu11 -O2 -Wall -Wextra -Werror -Iadapters/nginx/include \
   adapters/nginx/tests/ffi_smoke.c target/release/libaurora_ffi.a \
   -lpthread -ldl -lm -o /tmp/ffi_smoke_v9 && /tmp/ffi_smoke_v9
-
-# End-to-end live NGINX + aurora-control-worker verification
-bash scripts/test-nginx-live.sh
 ```
 
 ## Documentation

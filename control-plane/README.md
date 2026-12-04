@@ -9,14 +9,17 @@ Dataplanes are strictly stateless: `aurora-control-worker` polls `/api/v1/sync/s
 Each domain is an isolated vertical slice under `internal/<branch>/` with a dedicated `route.go` route table, `handler.go` handlers, `service.go` workflow logic, `validate.go` fail-fast validation, and CTE-first SQLite queries in `repo.go`.
 
 ```text
-Admin API (RequireAdmin + Audit)         Dataplane Sync API (RequireSync)
-  |-- ssl / upstream / etp                 |-- GET  /api/v1/sync/spec (Brotli + ETag/304)
-  |-- listener / plugin / route            '-> POST /api/v1/sync/spec/report
-  |-- config (export / apply)
-  |-- backup (VACUUM / ATTACH restore)           ^
-  |-- sync (releases / rollback / validate)      |
-  '-> audit (logs)                               |
-          |                                      |
+Admin / RBAC API (middleware.Set + Audit)    Dataplane Sync API (RequireSync)
+  |-- ssl / upstream / etp                     |-- GET  /api/v1/sync/spec (Brotli + ETag/304)
+  |-- listener / plugin / route                '-> POST /api/v1/sync/spec/report
+  |-- changeops (private commits / PRs / diff)
+  |-- obs (metrics / logs / traces proxy)            ^
+  |-- auth (users / roles / sessions / tokens)       |
+  |-- config (export / apply)                        |
+  |-- backup (VACUUM / ATTACH restore)               |
+  |-- sync (releases / rollback / validate)          |
+  '-> audit (logs)                                   |
+          |                                          |
           '--> SQLite WAL --> SyncScheduler (Spec v5 + monotonic generation)
 ```
 
@@ -58,12 +61,28 @@ make controller
 - `GET /healthz` — liveness probe
 - `GET /readyz` — SQLite readiness probe
 
-### Auth
+### Auth & RBAC
 - `POST /api/v1/auth/login` — authenticate with username/password (rate-limited: 5 req/min/IP); default first-boot account `admin`/`admin` requires immediate password change
-- `GET /api/v1/auth/me` *(admin)* — current principal (includes `must_change_password`)
-- `POST /api/v1/auth/logout` *(admin)* — revoke active session
-- `POST /api/v1/auth/password` *(admin)* — change password (clears `must_change_password` and revokes other sessions)
-- `GET /api/v1/auth/tokens`, `POST /api/v1/auth/tokens`, `DELETE /api/v1/auth/tokens/:id` *(admin)* — manage revocable `admin`/`sync` API tokens
+- `GET /api/v1/auth/me` — current principal (includes `must_change_password` and granted RBAC permissions)
+- `POST /api/v1/auth/logout` — revoke active session
+- `POST /api/v1/auth/password` — change password (clears `must_change_password` and revokes other sessions)
+- `GET/POST/DELETE /api/v1/auth/tokens` — manage revocable `admin`/`sync` API tokens
+- `GET/POST/PUT/DELETE /api/v1/auth/users` & `GET/POST/PUT/DELETE /api/v1/auth/roles` *(rbac)* — manage users, custom roles, and fine-grained permissions (`spec:*`, `pr:*`, `obs:*`, `rbac:*`, `backup:*`, `audit:read`)
+
+### GitOps Change Requests (`changeops`)
+- `GET/POST/DELETE /api/v1/changes/commits` *(spec:write)* — private draft spec commits visible only to their author
+- `GET/POST /api/v1/changes/prs` — open a Pull Request from a private commit (`merge` or `replace` mode)
+- `GET /api/v1/changes/prs/:id` — inspect PR details, live computed diff (or immutable `applied_diff_json` post-merge), and reviews
+- `POST /api/v1/changes/prs/:id/commit` — push an updated spec commit directly onto an open PR
+- `POST /api/v1/changes/prs/:id/review` *(pr:review)* — approve or request changes
+- `POST /api/v1/changes/prs/:id/apply` *(pr:apply)* — atomically apply PR spec, snapshot pre-apply diff, and reconcile Spec v5
+- `POST /api/v1/changes/prs/:id/close` — close PR without applying
+
+### Observability Proxy (`obs`)
+- `GET/POST/PUT/DELETE /api/v1/obs/connections` & `POST /api/v1/obs/connections/:id/test` *(obs:connections)* — manage Prometheus/VictoriaMetrics, Loki/ClickHouse/Elasticsearch, and Tempo/Jaeger connections with TLS/mTLS (write-only client keys)
+- `GET /api/v1/obs/metrics/query` & `/query_range` *(obs:metrics:read)* — PromQL proxy
+- `GET /api/v1/obs/logs/query` *(obs:logs:read)* — LogQL / ClickHouse / ES log proxy
+- `GET /api/v1/obs/traces/search` & `/api/v1/obs/traces/:traceId` *(obs:traces:read)* — Tempo / Jaeger trace proxy
 
 ### Core Objects *(admin)*
 Each object supports `GET /`, `POST /`, `GET /:id`, `PUT /:id`, `PATCH /:id/enabled`, `DELETE /:id`:

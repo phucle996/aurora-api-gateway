@@ -60,7 +60,7 @@ Links all 6 compiled module objects (`{module,ctx,headers,phase_ingress,phase_eg
 
 ## 4. Prior Tier-2 Pinned-Core NGINX HTTP Reference
 
-Pre-refactor pinned-core reference (`scripts/bench-nginx-adapter.sh`, `oha -c 64 -z 5s`, Core 0 gateway / Core 1 upstream / Cores 2–5 loadgen; re-run after rebuilding `ngx_http_gateway_module.so` to capture updated live HTTP deltas):
+Pre-refactor single-core reference (`oha -c 64 -z 5s`, Core 0 gateway / Core 1 upstream / Cores 2–5 loadgen; see root [COMPARE.md](../../COMPARE.md) and [scripts/bench_compare.py](../../scripts/bench_compare.py) for multi-gateway dual-KVM benchmarks):
 
 | Scenario | Throughput (req/s) | P50 | P99 | Worker RSS |
 |---|---:|---:|---:|---:|
