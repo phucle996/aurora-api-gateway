@@ -1,107 +1,45 @@
-# HMAC Authentication Plugin (`hmac_auth`)
+# `hmac_auth`
 
-Constant-time HMAC-SHA256 / HMAC-SHA512 request authentication plugin executed during the `ingress` phase on HTTP traffic (`SupportedProtocols::ALL_HTTP`). Validates caller identity, request integrity (`METHOD`, `PATH`, sorted query, signed headers, and SHA-256 payload digest), timestamp drift, and optional single-use nonce anti-replay protection.
+Ingress RFC 2104 HMAC-SHA256 / HMAC-SHA512 request authentication plugin executing inline during `NGX_HTTP_ACCESS_PHASE` (`aurora_phase_ingress`) on `SupportedProtocols::ALL_HTTP`.
 
-```text
-+---------------------------------------------------------------------------------+
-|                         HMAC AUTHENTICATION HOT PATH                            |
-+---------------------------------------------------------------------------------+
-|  L7Request (req.headers: HeaderStore)                                       |
-|    |                                                                            |
-|    +---> [1] access_key_header (prehashed) ─► CredentialTable::lookup           |
-|    |                                          (zero-hash AGU bit-shift / pext)  |
-|    +---> [2] timestamp_header (prehashed)  ─► |ingress_sec - ts| <= clock_skew  |
-|    +---> [3] nonce_header (if enforce_nonce) ─► compute 128-bit fingerprint     |
-|    +---> [4] signature_header ─► decode hex/base64 onto stack (32B / 64B)       |
-|    +---> [5] payload SHA-256  ─► body digest vs content_sha256_header / empty   |
-|    +---> [6] streaming HMAC   ─► hmac::Context::with_key ─► constant_time_eq    |
-|    +---> [7] NonceCache       ─► single-lock check_and_record_fp (post-verify)  |
-|    +---> [8] x-consumer-id    ─► set precompiled value OR remove spoofed header |
-|                                                                                 |
-|  Any failure ─► insert_bypass(WWW-Authenticate) ─► Action::Reject(Unauthorized) |
-+---------------------------------------------------------------------------------+
+## Behavior
+
+- **Canonical signing**: Computes `METHOD\nPATH\nSORTED_QUERY\n<signed_headers>\n<joined_signed_headers>\n<payload_sha256>` directly from raw request bytes (`HttpMethod`, `path`, `query`, prehashed `HeaderKey` lookups with HTTP/2 `:authority` fallback for `host`) staged on stack into `ring::hmac::Context`.
+- **Payload hashing**:
+  - `max_payload_hash == 0`: skips body reads and signs literal `UNSIGNED-PAYLOAD` (`AccessLevel::None` body capability).
+  - `max_payload_hash > 0`: uses streaming pre-hashed `req.body_sha256` (populated via FFI `StreamingSha256Storage`) or inline SHA-256 up to `max_payload_hash`. Truncated, chunked, or oversized payloads require a valid 64-hex `content_sha256_header`. If `content_sha256_header` is present on any request, it must be a valid 64-character ASCII hex digest matching the computed payload hash.
+- **Credential storage**: Flat contiguous `CredentialTable` (`Box<[CredentialEntry]>` + open-addressed `u16` index table seeded with `SystemRandom`). Plaintext `secret_key` values are compiled into `ring::hmac::Key` at construction and dropped rather than retained.
+- **Anti-replay**: When `enforce_nonce` is `true`, validates nonces post-HMAC against a per-worker 4-way set-associative `NonceCache` (`1,024` sets × `4` ways, keyed SipHash-2-4-128 over `(access_key_id, 0x00, nonce)`). Expired slots are reclaimed lazily on insert; full sets clock-evict. Boundary replays at `now == req_timestamp + clock_skew_seconds` are rejected.
+- **Security & header hygiene**:
+  - Duplicate `access_key_header`, `signature_header`, `timestamp_header`, `nonce_header`, or `content_sha256_header` headers are rejected.
+  - Digest comparison is branchless constant-time (`canonical::constant_time_eq`).
+  - Rejections return `401 Unauthorized` (`{"error":"unauthorized"}`) with `WWW-Authenticate: HMAC realm="aurora"` and `Cache-Control: no-store`.
+  - On success, sets `x-consumer-id` from the matched credential or strips client-supplied `x-consumer-id` when `consumer_id` is `null`. When `hide_credentials` is `true`, strips `access_key_header`, `signature_header`, `timestamp_header`, and `nonce_header` before forwarding upstream.
+
+## Configuration
+
+| Field | Type | Default | Notes |
+| --- | --- | --- | --- |
+| `access_key_header` | `string` | required | RFC 9110 header name for caller access key ID |
+| `signature_header` | `string` | required | RFC 9110 header name for signature; forbidden inside `signed_headers` |
+| `signature_algorithm` | `"hmac-sha256"` \| `"hmac-sha512"` | required | Normalized to lowercase |
+| `signature_encoding` | `"hex"` \| `"base64"` | required | Normalized to lowercase; hex decode is case-insensitive |
+| `timestamp_header` | `string` | required | Unix epoch seconds header; must appear in `signed_headers` |
+| `clock_skew_seconds` | `u64` | required | `1..=86400` |
+| `signed_headers` | `string[]` | required | Non-empty, unique RFC 9110 names; normalized to lowercase |
+| `max_payload_hash` | `u64` | required | `0..=134217728` (128 MiB); `0` uses `UNSIGNED-PAYLOAD` |
+| `content_sha256_header` | `string` | required | Header carrying pre-computed 64-hex SHA-256 payload digest |
+| `nonce_header` | `string` | required | Must appear in `signed_headers` when `enforce_nonce` is `true` |
+| `enforce_nonce` | `bool` | required | Allocates per-worker `NonceCache` only when `true` |
+| `hide_credentials` | `bool` | `false` | Strip auth headers upstream after verification |
+| `credentials` | `object[]` | required | `1..=65535` entries (`access_key_id`, `secret_key` >= 16 bytes, optional `consumer_id`) |
+
+## FFI Surface
+
+`canonical::StreamingSha256Storage` (`#[repr(C, align(8))]`, 256 bytes) and `streaming_sha256_{init,update,finish}` back `AuroraSha256Ctx` in `crates/ffi` for zero-heap streaming body hashing in NGINX.
+
+## Verification
+
+```bash
+cargo test -p aurora-plugin -- ingress::hmac_auth
 ```
-
----
-
-## 1. What This Plugin Does
-
-- **Zero-Hash Static Credential Lookup**: Compiles configured `credentials` into `CredentialTable`, resolving `access_key_id` via distinguishing bit-shifts / BMI2 `pext` directly into AGU-indexed `Option<Box<CredentialEntry>>` pointer slots instead of runtime HashMap hashing.
-- **Canonical Request Integrity Verification**: Streams `METHOD`, `PATH`, sorted query string, pre-hashed signed headers (with `:authority` fallback for HTTP/2 and HTTP/3), signed header list, and payload SHA-256 digest directly into `ring::hmac::Context`.
-- **Anti-Replay Window & Nonce Tracking**: Rejects expired/future timestamps outside `clock_skew_seconds` and enforces single-use nonces inside a sharded `NonceCache` when `enforce_nonce` is enabled.
-- **Authoritative Consumer Identity Injection**: Stamps pre-compiled `x-consumer-id` for downstream services when `consumer_id` is configured, or explicitly deletes any client-supplied `x-consumer-id` when `consumer_id` is `None`.
-
----
-
-## 2. Where It Sits in Aurora Edge
-
-| Property | Value |
-| :--- | :--- |
-| **Plugin ID** | `hmac_auth` |
-| **Phase** | `ingress` |
-| **Worker Affinity** | Frontline Traffic Workers (`aurora-worker-{i}`) |
-| **PBWW (`pbww()`)** | `0` (pure inline hot path, no background tasks) |
-| **Capability** | `(AccessLevel::Write, AccessLevel::Read)` if `validate_request_body == true`; otherwise `header_only(AccessLevel::Write)` |
-| **Supported Protocols** | `SupportedProtocols::ALL_HTTP` (HTTP/1.1, HTTP/2, HTTP/3) |
-| **Failure Wire Action** | `Action::Reject(RejectReason::Unauthorized)` with bypass header `www-authenticate: HMAC realm="aurora-gateway"` |
-
----
-
-## 3. Canonical Signature Specification
-
-Clients sign the following canonical UTF-8/ASCII sequence using the shared `secret_key` (`HMAC-SHA256` or `HMAC-SHA512`):
-
-```text
-HTTP_METHOD\n
-CANONICAL_PATH\n
-CANONICAL_QUERY_STRING\n
-CANONICAL_SIGNED_HEADERS\n
-SIGNED_HEADERS_LIST\n
-PAYLOAD_HASH
-```
-
-- `HTTP_METHOD`: Uppercase HTTP method (`GET`, `POST`, ...).
-- `CANONICAL_PATH`: Request URI path (`/` when empty).
-- `CANONICAL_QUERY_STRING`: Query `key=val` pairs sorted lexicographically by key then value and joined by `&` (empty line if no query).
-- `CANONICAL_SIGNED_HEADERS`: Each header in `signed_headers` in declared order as `lowercase_name:trimmed_value\n` (comma-joined if multi-value; uses URI `:authority` for `host` on HTTP/2 & HTTP/3 when `Host` header is absent).
-- `SIGNED_HEADERS_LIST`: Semicolon-separated lowercase `signed_headers` (e.g. `host;x-timestamp;x-nonce`).
-- `PAYLOAD_HASH`: Lowercase SHA-256 hex digest of the body (`e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855` for empty body), or literal `UNSIGNED-PAYLOAD` when `validate_request_body` is `false`.
-
----
-
-## 4. Quick Start Configuration
-
-```json
-{
-  "id": "hmac_auth",
-  "config": {
-    "access_key_header": "x-access-key-id",
-    "signature_header": "x-signature",
-    "signature_algorithm": "hmac-sha256",
-    "signature_encoding": "hex",
-    "timestamp_header": "x-timestamp",
-    "clock_skew_seconds": 60,
-    "signed_headers": ["host", "x-timestamp", "x-nonce"],
-    "validate_request_body": true,
-    "content_sha256_header": "x-content-sha256",
-    "nonce_header": "x-nonce",
-    "enforce_nonce": true,
-    "credentials": [
-      {
-        "access_key_id": "partner_fintech_01",
-        "secret_key": "replace_with_32_byte_random_secret_key",
-        "consumer_id": "fintech-partner-prod"
-      }
-    ]
-  }
-}
-```
-
----
-
-## 5. Documentation Directory
-
-- **[Operational Runbook](RUNBOOK.md)**: Complete parameter reference, deployment recipes, observability signals, and incident triage playbook.
-- **[Architectural Specification](ARCHITECTURE.md)**: `CredentialTable` bit-extraction / AGU dispatch, streaming `hmac::Context`, `NonceCache`, and security invariants.
-- **[Performance Benchmark Report](BENCHMARK.md)**: 5-tier diagnostic matrix and verified `x86-64-v3` release assembly audit.
-- **[Test Verification Report](TEST.md)**: `cargo test` commands and verified unit test catalog across all `hmac_auth` submodules.

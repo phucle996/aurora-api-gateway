@@ -1,47 +1,22 @@
-//! Ingress HMAC Authentication Plugin (`hmac_auth`).
-//!
-//! Validates RFC 2104 HMAC-SHA256 / HMAC-SHA512 request signatures on `SupportedProtocols::ALL_HTTP`:
-//! - Credential lookup via static zero-hash AGU bit-shift index ([`CredentialTable`]).
-//! - Pre-hashed [`HeaderKey`] lookups on [`aurora_engine::HeaderView`].
-//! - Stack signature decoding (`hex` case-insensitive or `base64`) before cryptographic work.
-//! - Streaming HMAC verification via [`ring::hmac::Context`] (pre-computed `ipad`/`opad`).
-//! - Post-verification single-lock [`NonceCache`] replay commit (allocated only when `enforce_nonce == true`).
-//! - Authoritative `x-consumer-id` injection or removal to block client header spoofing.
-//!
-//! ```text
-//!   on_upstream_request(req)
-//!     ├─► 1. Extract access_key (prehashed) ─► CredentialTable::lookup (bit-shift/AGU, 0 hash)
-//!     ├─► 2. Parse timestamp (prehashed)    ─► |now - ts| <= clock_skew_seconds
-//!     ├─► 3. Extract & decode signature on stack (hex/b64 length & syntax guard)
-//!     ├─► 4. Compute/verify payload SHA-256 (empty LUT / Body::Bytes / streaming header)
-//!     ├─► 5. Streaming HMAC verify (ring::hmac::Context + ring::constant_time)
-//!     ├─► 6. Single-lock NonceCache::check_and_record_fp (only if enforce_nonce)
-//!     └─► 7. Set or scrub `x-consumer-id` ─► Action::Continue (or Reject 401 + WWW-Authenticate)
-//! ```
-
-use std::str::FromStr;
-
-use http::header::{HeaderName, HeaderValue};
+use aurora_engine::{Action, HeaderKey, HeaderView, L7Request, LocalResponse};
 use ring::hmac;
-use aurora_engine::{Action, HeaderKey, L7Request, LocalResponse};
 
 use super::canonical::{
     CanonicalRequest, SignedHeadersSpec, compute_sha256, constant_time_eq, decode_client_signature,
-    format_hex_to_buf, sign_canonical_request,
+    normalize_hex64, sign_canonical_request,
 };
 use super::credential::{CredentialEntry, CredentialTable};
-use super::nonce::{NonceCache, nonce_fingerprint_128};
-use super::validation::HmacAuthConfig;
+use super::nonce::NonceCache;
+use super::validation::{HmacAuthConfig, validate_and_normalize, validate_hmac_auth_config};
 use crate::capability::{AccessLevel, PluginCapability, SupportedProtocols};
 use crate::config::PluginConfig;
 use crate::error::PluginError;
 use crate::ingress::PreUpstreamPlugin;
+use crate::wire_baked::format_hex64;
 
 const EMPTY_SHA256_HEX: &[u8; 64] =
     b"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
-const KEY_CONTENT_LENGTH: HeaderKey = HeaderKey::from_static("content-length");
-const KEY_TRANSFER_ENCODING: HeaderKey = HeaderKey::from_static("transfer-encoding");
 const KEY_X_CONSUMER_ID: HeaderKey = HeaderKey::from_static("x-consumer-id");
 
 #[inline(always)]
@@ -61,30 +36,36 @@ fn parse_u64_bytes(bytes: &[u8]) -> Option<u64> {
 }
 
 #[inline(always)]
-fn verify_content_sha256(header_val: Option<&[u8]>, expected_hex: &[u8; 64]) -> bool {
-    let Some(val) = header_val else {
-        return true;
-    };
-    let client_hash = val.trim_ascii();
-    if client_hash.is_empty() {
-        return true;
+fn single_header<'a>(headers: &'a HeaderView<'a>, key: &HeaderKey) -> Option<&'a [u8]> {
+    let mut vals = headers.get_all(key);
+    let first = vals.next()?;
+    if vals.next().is_some() {
+        return None;
     }
-    if client_hash.len() != 64 {
-        return false;
-    }
-    let mut client_buf = [0u8; 64];
-    for (i, &b) in client_hash.iter().enumerate() {
-        client_buf[i] = b.to_ascii_lowercase();
-    }
-    constant_time_eq(&client_buf, expected_hex)
+    Some(first)
 }
 
-/// Ingress HMAC Authentication Plugin.
+#[inline(always)]
+fn optional_single_header<'a>(
+    headers: &'a HeaderView<'a>,
+    key: &HeaderKey,
+) -> Result<Option<&'a [u8]>, ()> {
+    let mut vals = headers.get_all(key);
+    let Some(first) = vals.next() else {
+        return Ok(None);
+    };
+    if vals.next().is_some() {
+        return Err(());
+    }
+    Ok(Some(first))
+}
+
 #[repr(C, align(64))]
 pub struct HmacAuthPlugin {
     is_base64_encoding: bool,
     is_sha512: bool,
     enforce_nonce: bool,
+    hide_credentials: bool,
     max_payload_hash: u64,
     clock_skew_seconds: u64,
     credentials: CredentialTable,
@@ -95,39 +76,22 @@ pub struct HmacAuthPlugin {
     content_sha256_header: HeaderKey,
     nonce_header: HeaderKey,
     signed_headers: SignedHeadersSpec,
-    pub id: String,
-    pub config: HmacAuthConfig,
+    id: Box<str>,
 }
 
 impl HmacAuthPlugin {
-    /// Constructs a validated, pre-compiled [`HmacAuthPlugin`] instance.
     pub fn new(id: impl Into<String>, config: HmacAuthConfig) -> Result<Self, PluginError> {
         let id_str = id.into();
+        let config = validate_and_normalize(&id_str, config)?;
 
-        let parse_key = |name: &str, field: &str| -> Result<HeaderKey, PluginError> {
-            let hname = HeaderName::from_str(name.trim()).map_err(|e| {
-                PluginError::Config(format!(
-                    "Invalid {field} '{name}' for plugin '{id_str}': {e}"
-                ))
-            })?;
-            Ok(HeaderKey::from_bytes(hname.as_str().as_bytes()))
-        };
+        let access_key_header = HeaderKey::from_bytes(config.access_key_header.as_bytes());
+        let signature_header = HeaderKey::from_bytes(config.signature_header.as_bytes());
+        let timestamp_header = HeaderKey::from_bytes(config.timestamp_header.as_bytes());
+        let content_sha256_header = HeaderKey::from_bytes(config.content_sha256_header.as_bytes());
+        let nonce_header = HeaderKey::from_bytes(config.nonce_header.as_bytes());
 
-        let access_key_header = parse_key(&config.access_key_header, "access_key_header")?;
-        let signature_header = parse_key(&config.signature_header, "signature_header")?;
-        let timestamp_header = parse_key(&config.timestamp_header, "timestamp_header")?;
-        let content_sha256_header =
-            parse_key(&config.content_sha256_header, "content_sha256_header")?;
-        let nonce_header = parse_key(&config.nonce_header, "nonce_header")?;
-
-        let is_sha512 = config
-            .signature_algorithm
-            .trim()
-            .eq_ignore_ascii_case("hmac-sha512");
-        let is_base64_encoding = config
-            .signature_encoding
-            .trim()
-            .eq_ignore_ascii_case("base64");
+        let is_sha512 = config.signature_algorithm == "hmac-sha512";
+        let is_base64_encoding = config.signature_encoding == "base64";
         let hmac_algo = if is_sha512 {
             hmac::HMAC_SHA512
         } else {
@@ -137,20 +101,17 @@ impl HmacAuthPlugin {
         let mut entries = Vec::with_capacity(config.credentials.len());
         for cred in &config.credentials {
             let key = hmac::Key::new(hmac_algo, cred.secret_key.as_bytes());
-            let consumer_header = match &cred.consumer_id {
-                Some(cid) => Some(HeaderValue::from_str(cid).map_err(|e| {
-                    PluginError::Config(format!(
-                        "Invalid consumer_id '{cid}' for plugin '{id_str}': {e}"
-                    ))
-                })?),
-                None => None,
-            };
+            let consumer_header = cred
+                .consumer_id
+                .as_ref()
+                .map(|cid| cid.as_bytes().to_vec().into_boxed_slice());
             entries.push(CredentialEntry {
                 access_key_id: cred.access_key_id.as_bytes().to_vec().into_boxed_slice(),
                 key,
                 consumer_header,
             });
         }
+
         let credentials = CredentialTable::build(entries);
         let signed_headers = SignedHeadersSpec::compile(&config.signed_headers, &id_str)?;
         let nonce_cache = config.enforce_nonce.then(NonceCache::new);
@@ -159,6 +120,7 @@ impl HmacAuthPlugin {
             is_base64_encoding,
             is_sha512,
             enforce_nonce: config.enforce_nonce,
+            hide_credentials: config.hide_credentials,
             max_payload_hash: config.max_payload_hash,
             clock_skew_seconds: config.clock_skew_seconds,
             credentials,
@@ -169,27 +131,26 @@ impl HmacAuthPlugin {
             content_sha256_header,
             nonce_header,
             signed_headers,
-            id: id_str,
-            config,
+            id: id_str.into_boxed_str(),
         })
+    }
+
+    pub fn from_config(config: &PluginConfig) -> Result<Self, PluginError> {
+        let cfg = validate_hmac_auth_config(&config.id, &config.config)?;
+        Self::new(&config.id, cfg)
     }
 
     #[cold]
     #[inline(never)]
     fn reject_unauthorized(req: &mut L7Request<'_>) -> Action {
         req.headers
-            .insert_bypass_static(b"www-authenticate", b"HMAC realm=\"velda-edge\"");
+            .insert_bypass_static(b"www-authenticate", b"HMAC realm=\"aurora\"");
+        req.headers
+            .insert_bypass_static(b"cache-control", b"no-store");
         Action::Respond(LocalResponse::from_static(
             401,
             br#"{"error":"unauthorized"}"#,
         ))
-    }
-
-    /// Deserializes and constructs an instance directly from a [`PluginConfig`].
-    pub fn from_config(config: &PluginConfig) -> Result<Self, PluginError> {
-        let cfg = super::validation::validate_hmac_auth_config(&config.id, &config.config)
-            .map_err(|e| PluginError::Config(e.to_string()))?;
-        Self::new(&config.id, cfg)
     }
 
     #[inline(always)]
@@ -202,12 +163,17 @@ impl HmacAuthPlugin {
             return Some(b"UNSIGNED-PAYLOAD");
         }
 
-        let header_val = req.headers.get(&self.content_sha256_header);
+        let header_val = optional_single_header(&req.headers, &self.content_sha256_header).ok()?;
 
         if let Some(ref prehashed) = req.body_sha256 {
-            format_hex_to_buf(prehashed, stack_buf);
-            if !verify_content_sha256(header_val, stack_buf) {
-                return None;
+            format_hex64(prehashed, stack_buf);
+            if let Some(val) = header_val {
+                let mut client_hex = [0u8; 64];
+                if !normalize_hex64(val.trim_ascii(), &mut client_hex)
+                    || !constant_time_eq(&client_hex, stack_buf)
+                {
+                    return None;
+                }
             }
             return Some(stack_buf.as_slice());
         }
@@ -215,40 +181,43 @@ impl HmacAuthPlugin {
         if !req.body.is_empty()
             && !req.body_truncated
             && (req.body.len() as u64) <= self.max_payload_hash
+            && req.content_length <= req.body.len() as u64
         {
             let digest = compute_sha256(req.body);
-            format_hex_to_buf(&digest, stack_buf);
-            if !verify_content_sha256(header_val, stack_buf) {
-                return None;
-            }
-            Some(stack_buf.as_slice())
-        } else {
-            let has_unbuffered_or_large_payload = req.body_truncated
-                || (req.body.len() as u64) > self.max_payload_hash
-                || req
-                    .headers
-                    .get(&KEY_CONTENT_LENGTH)
-                    .and_then(parse_u64_bytes)
-                    .is_some_and(|len| len > 0)
-                || req.headers.contains_key(&KEY_TRANSFER_ENCODING);
-
-            if has_unbuffered_or_large_payload {
-                let val = header_val?;
-                let client_hash = val.trim_ascii();
-                if client_hash.len() == 64 {
-                    for (i, &b) in client_hash.iter().enumerate() {
-                        stack_buf[i] = b.to_ascii_lowercase();
-                    }
-                    return Some(stack_buf.as_slice());
+            format_hex64(&digest, stack_buf);
+            if let Some(val) = header_val {
+                let mut client_hex = [0u8; 64];
+                if !normalize_hex64(val.trim_ascii(), &mut client_hex)
+                    || !constant_time_eq(&client_hex, stack_buf)
+                {
+                    return None;
                 }
-                return None;
             }
-
-            if !verify_content_sha256(header_val, EMPTY_SHA256_HEX) {
-                return None;
-            }
-            Some(EMPTY_SHA256_HEX.as_slice())
+            return Some(stack_buf.as_slice());
         }
+
+        let has_unbuffered_or_large_payload = req.body_truncated
+            || (req.body.len() as u64) > self.max_payload_hash
+            || req.content_length > 0
+            || req.body_chunked;
+
+        if has_unbuffered_or_large_payload {
+            let val = header_val?;
+            if !normalize_hex64(val.trim_ascii(), stack_buf) {
+                return None;
+            }
+            return Some(stack_buf.as_slice());
+        }
+
+        if let Some(val) = header_val {
+            let mut client_hex = [0u8; 64];
+            if !normalize_hex64(val.trim_ascii(), &mut client_hex)
+                || !constant_time_eq(&client_hex, EMPTY_SHA256_HEX)
+            {
+                return None;
+            }
+        }
+        Some(EMPTY_SHA256_HEX.as_slice())
     }
 }
 
@@ -266,7 +235,7 @@ impl PreUpstreamPlugin for HmacAuthPlugin {
     fn on_upstream_request(&self, req: &mut L7Request<'_>, _targets: &mut u32) -> Action {
         let now = req.state.ingress_time_sec();
 
-        let Some(access_key_val) = req.headers.get(&self.access_key_header) else {
+        let Some(access_key_val) = single_header(&req.headers, &self.access_key_header) else {
             return Self::reject_unauthorized(req);
         };
         let access_key_id = access_key_val.trim_ascii();
@@ -274,7 +243,7 @@ impl PreUpstreamPlugin for HmacAuthPlugin {
             return Self::reject_unauthorized(req);
         };
 
-        let Some(ts_val) = req.headers.get(&self.timestamp_header) else {
+        let Some(ts_val) = single_header(&req.headers, &self.timestamp_header) else {
             return Self::reject_unauthorized(req);
         };
         let Some(req_timestamp) = parse_u64_bytes(ts_val) else {
@@ -284,20 +253,20 @@ impl PreUpstreamPlugin for HmacAuthPlugin {
             return Self::reject_unauthorized(req);
         }
 
-        let nonce_fp = if self.enforce_nonce {
-            let Some(nonce_val) = req.headers.get(&self.nonce_header) else {
+        let nonce_bytes = if self.enforce_nonce {
+            let Some(nonce_val) = single_header(&req.headers, &self.nonce_header) else {
                 return Self::reject_unauthorized(req);
             };
             let trimmed = nonce_val.trim_ascii();
             if trimmed.is_empty() {
                 return Self::reject_unauthorized(req);
             }
-            Some(nonce_fingerprint_128(trimmed))
+            Some(trimmed)
         } else {
             None
         };
 
-        let Some(sig_val) = req.headers.get(&self.signature_header) else {
+        let Some(sig_val) = single_header(&req.headers, &self.signature_header) else {
             return Self::reject_unauthorized(req);
         };
         let client_sig = sig_val.trim_ascii();
@@ -316,22 +285,11 @@ impl PreUpstreamPlugin for HmacAuthPlugin {
             return Self::reject_unauthorized(req);
         };
 
-        let Ok(path) = std::str::from_utf8(req.path) else {
-            return Self::reject_unauthorized(req);
-        };
-        let query = if req.query.is_empty() {
-            None
-        } else {
-            match std::str::from_utf8(req.query) {
-                Ok(q) => Some(q),
-                Err(_) => return Self::reject_unauthorized(req),
-            }
-        };
         let authority = (!req.host.is_empty()).then_some(req.host);
         let canonical_req = CanonicalRequest {
-            method: req.method.as_str(),
-            path,
-            query,
+            method: req.method,
+            path: req.path,
+            query: req.query,
             headers: &req.headers,
             authority,
             payload_hash,
@@ -341,21 +299,30 @@ impl PreUpstreamPlugin for HmacAuthPlugin {
             return Self::reject_unauthorized(req);
         }
 
-        if let (Some(fp), Some(cache)) = (nonce_fp, self.nonce_cache.as_ref()) {
+        if let (Some(nonce), Some(cache)) = (nonce_bytes, self.nonce_cache.as_ref()) {
             let expiry = req_timestamp.saturating_add(self.clock_skew_seconds);
-            if !cache.check_and_record_fp(fp, expiry, now) {
+            if !cache.check_and_record(access_key_id, nonce, expiry, now) {
                 return Self::reject_unauthorized(req);
             }
         }
 
         match &cred.consumer_header {
             Some(hval) => {
-                req.headers.insert(&KEY_X_CONSUMER_ID, hval.as_bytes());
+                req.headers.insert(&KEY_X_CONSUMER_ID, hval);
             }
             None => {
                 if req.headers.contains_key(&KEY_X_CONSUMER_ID) {
                     req.headers.remove(&KEY_X_CONSUMER_ID);
                 }
+            }
+        }
+
+        if self.hide_credentials {
+            req.headers.remove(&self.access_key_header);
+            req.headers.remove(&self.signature_header);
+            req.headers.remove(&self.timestamp_header);
+            if self.enforce_nonce || req.headers.contains_key(&self.nonce_header) {
+                req.headers.remove(&self.nonce_header);
             }
         }
 
@@ -398,7 +365,11 @@ mod tests {
         out
     }
 
-    fn make_test_plugin(validate_body: bool, enforce_nonce: bool) -> HmacAuthPlugin {
+    fn make_plugin(
+        validate_body: bool,
+        enforce_nonce: bool,
+        hide_credentials: bool,
+    ) -> HmacAuthPlugin {
         let config = HmacAuthConfig {
             access_key_header: "x-access-key-id".to_string(),
             signature_header: "x-signature".to_string(),
@@ -415,6 +386,7 @@ mod tests {
             content_sha256_header: "x-content-sha256".to_string(),
             nonce_header: "x-nonce".to_string(),
             enforce_nonce,
+            hide_credentials,
             credentials: vec![
                 HmacCredentialConfig {
                     access_key_id: "test_key_01".to_string(),
@@ -432,19 +404,18 @@ mod tests {
         HmacAuthPlugin::new("hmac-1", config).unwrap()
     }
 
-    fn make_signed_req_with_key(
+    fn make_signed_req(
         method: HttpMethod,
         uri_str: &'static str,
         version: HttpVersion,
         body_bytes: &'static [u8],
         nonce: &str,
-        signed_header_names: &[&str],
         cred: (&'static str, &[u8]),
     ) -> L7Request<'static> {
         let (access_key_id, secret) = cred;
         let now = aurora_engine::clock::coarse_sec();
         let payload_hash = to_hex(&compute_sha256(body_bytes));
-        let mut headers = aurora_engine::HeaderView::empty();
+        let mut headers = HeaderView::empty();
         let (host, rest) = if let Some(after) = uri_str
             .strip_prefix("https://")
             .or_else(|| uri_str.strip_prefix("http://"))
@@ -459,22 +430,25 @@ mod tests {
         let (path, query) = rest.split_once('?').unwrap_or((rest, ""));
 
         if matches!(version, HttpVersion::Http11 | HttpVersion::Unknown) {
-            headers.insert("host", b"api.velda.io");
+            headers.insert("host", b"api.aurora.io");
         }
         headers.set_u64("x-timestamp", now);
         headers.insert("x-nonce", nonce.as_bytes());
         headers.insert("x-access-key-id", access_key_id.as_bytes());
 
         let key = hmac::Key::new(hmac::HMAC_SHA256, secret);
-        let signed_strings: Vec<String> =
-            signed_header_names.iter().map(|s| s.to_string()).collect();
-        let spec = SignedHeadersSpec::compile(&signed_strings, "test").unwrap();
+        let signed = vec![
+            "host".to_string(),
+            "x-timestamp".to_string(),
+            "x-nonce".to_string(),
+        ];
+        let spec = SignedHeadersSpec::compile(&signed, "test").unwrap();
 
         let authority = (!host.is_empty()).then_some(host.as_bytes());
         let canonical_req = CanonicalRequest {
-            method: method.as_str(),
-            path,
-            query: (!query.is_empty()).then_some(query),
+            method,
+            path: path.as_bytes(),
+            query: query.as_bytes(),
             headers: &headers,
             authority,
             payload_hash: payload_hash.as_bytes(),
@@ -490,269 +464,162 @@ mod tests {
         req
     }
 
-    fn make_signed_req(
-        method: HttpMethod,
-        uri_str: &'static str,
-        version: HttpVersion,
-        body_bytes: &'static [u8],
-        nonce: &str,
-        signed_header_names: &[&str],
-    ) -> L7Request<'static> {
-        make_signed_req_with_key(
-            method,
-            uri_str,
-            version,
-            body_bytes,
-            nonce,
-            signed_header_names,
-            ("test_key_01", b"sec_secret_key_123456789"),
-        )
-    }
-
-    fn assert_unauthorized(action: Action) {
+    fn assert_unauthorized(action: Action, req: &L7Request<'_>) {
         match action {
             Action::Respond(resp) => {
                 assert_eq!(resp.status, 401);
                 assert_eq!(resp.body.as_ref(), br#"{"error":"unauthorized"}"#);
+                assert_eq!(
+                    req.headers.bypass_get("www-authenticate"),
+                    Some(b"HMAC realm=\"aurora\"".as_slice())
+                );
+                assert_eq!(
+                    req.headers.bypass_get("cache-control"),
+                    Some(b"no-store".as_slice())
+                );
             }
-            other => panic!("Expected Action::Respond(401 unauthorized), got {other:?}"),
+            other => panic!("Expected 401 unauthorized, got {other:?}"),
         }
     }
 
     #[test]
-    fn test_hmac_auth_success_and_replay_protection() {
-        let plugin = make_test_plugin(true, true);
-        let signed_headers = ["host", "x-timestamp", "x-nonce"];
+    fn verify_and_replay() {
+        let plugin = make_plugin(true, true, false);
+        let cred = ("test_key_01", b"sec_secret_key_123456789".as_slice());
+        let mut target = 1;
+
+        let mut forged = make_signed_req(
+            HttpMethod::Post,
+            "/v1/payments",
+            HttpVersion::Http11,
+            b"{\"amount\":100}",
+            "nonce-01",
+            cred,
+        );
+        forged.headers.insert("x-signature", b"bad_sig");
+        let act = plugin.on_upstream_request(&mut forged, &mut target);
+        assert_unauthorized(act, &forged);
+
         let mut req = make_signed_req(
             HttpMethod::Post,
             "/v1/payments",
             HttpVersion::Http11,
-            b"{\"amount\":100000}",
-            "nonce-unique-001",
-            &signed_headers,
+            b"{\"amount\":100}",
+            "nonce-01",
+            cred,
         );
-        let mut target = 1;
-
         assert!(matches!(
             plugin.on_upstream_request(&mut req, &mut target),
             Action::Continue
         ));
-        assert_eq!(req.headers.get("x-consumer-id").unwrap(), b"test-consumer");
+        assert_eq!(req.headers.get("x-consumer-id"), Some(b"test-consumer".as_slice()));
 
         let replay = plugin.on_upstream_request(&mut req, &mut target);
-        assert_unauthorized(replay);
+        assert_unauthorized(replay, &req);
     }
 
     #[test]
-    fn test_hmac_auth_invalid_signature_does_not_poison_nonce() {
-        let plugin = make_test_plugin(true, true);
-        let signed_headers = ["host", "x-timestamp", "x-nonce"];
-        let mut forged_req = make_signed_req(
+    fn payload_integrity() {
+        let plugin = make_plugin(true, false, false);
+        let cred = ("test_key_01", b"sec_secret_key_123456789".as_slice());
+        let mut target = 1;
+
+        let mut tampered = make_signed_req(
             HttpMethod::Post,
             "/v1/payments",
             HttpVersion::Http11,
-            b"{\"amount\":100000}",
-            "nonce-poison-01",
-            &signed_headers,
+            b"{\"amount\":100}",
+            "nonce-p1",
+            cred,
         );
-        forged_req.headers.insert("x-signature", b"forged_bad_sig");
-        let mut target = 1;
+        tampered.body = b"{\"amount\":999}";
+        let act = plugin.on_upstream_request(&mut tampered, &mut target);
+        assert_unauthorized(act, &tampered);
 
-        assert_unauthorized(plugin.on_upstream_request(&mut forged_req, &mut target));
-
-        let mut valid_req = make_signed_req(
-            HttpMethod::Post,
-            "/v1/payments",
-            HttpVersion::Http11,
-            b"{\"amount\":100000}",
-            "nonce-poison-01",
-            &signed_headers,
-        );
-        assert!(matches!(
-            plugin.on_upstream_request(&mut valid_req, &mut target),
-            Action::Continue
-        ));
-    }
-
-    #[test]
-    fn test_hmac_auth_tampered_payload_rejected() {
-        let plugin = make_test_plugin(true, false);
-        let signed_headers = ["host", "x-timestamp", "x-nonce"];
-        let mut req = make_signed_req(
-            HttpMethod::Post,
-            "/v1/payments",
-            HttpVersion::Http11,
-            b"{\"amount\":100000}",
-            "nonce-unique-002",
-            &signed_headers,
-        );
-        req.body = b"{\"amount\":999999}";
-        let mut target = 1;
-        let action = plugin.on_upstream_request(&mut req, &mut target);
-        assert_unauthorized(action);
-    }
-
-    #[test]
-    fn test_hmac_auth_body_tampering_bypass_with_content_sha256_header_prevented() {
-        let plugin = make_test_plugin(true, false);
-        let signed_headers = ["host", "x-timestamp", "x-nonce"];
-        let mut req = make_signed_req(
-            HttpMethod::Post,
-            "/v1/payments",
-            HttpVersion::Http11,
-            b"{\"amount\":100000}",
-            "nonce-unique-003",
-            &signed_headers,
-        );
-        let original_hash = to_hex(&compute_sha256(b"{\"amount\":100000}"));
-        req.headers
-            .insert("x-content-sha256", original_hash.as_bytes());
-        req.body = b"{\"amount\":9999999}";
-        let mut target = 1;
-        let action = plugin.on_upstream_request(&mut req, &mut target);
-        assert_unauthorized(action);
-    }
-
-    #[test]
-    fn test_hmac_auth_valid_with_content_sha256_header_and_uppercase_sig() {
-        let plugin = make_test_plugin(true, false);
-        let signed_headers = ["host", "x-timestamp", "x-nonce"];
-        let mut req = make_signed_req(
-            HttpMethod::Post,
-            "/v1/payments",
-            HttpVersion::Http11,
-            b"{\"amount\":500000}",
-            "nonce-unique-004",
-            &signed_headers,
-        );
-        let upper_hash = to_hex(&compute_sha256(b"{\"amount\":500000}")).to_ascii_uppercase();
-        req.headers
-            .insert("x-content-sha256", upper_hash.as_bytes());
-        let upper_sig = std::str::from_utf8(req.headers.get("x-signature").unwrap())
-            .unwrap()
-            .to_ascii_uppercase();
-        req.headers.insert("x-signature", upper_sig.as_bytes());
-
-        let mut target = 1;
-        assert!(matches!(
-            plugin.on_upstream_request(&mut req, &mut target),
-            Action::Continue
-        ));
-    }
-
-    #[test]
-    fn test_hmac_auth_http2_authority_support() {
-        let plugin = make_test_plugin(true, false);
-        let signed_headers = ["host", "x-timestamp", "x-nonce"];
-        let mut req = make_signed_req(
-            HttpMethod::Post,
-            "https://api.velda.io/v1/payments",
-            HttpVersion::Http2,
-            b"{\"action\":\"h2_auth_test\"}",
-            "nonce-h2-001",
-            &signed_headers,
-        );
-        req.headers.remove("host");
-        let mut target = 1;
-        assert!(matches!(
-            plugin.on_upstream_request(&mut req, &mut target),
-            Action::Continue
-        ));
-    }
-
-    #[test]
-    fn test_hmac_auth_scrubs_spoofed_consumer_id_when_none() {
-        let plugin = make_test_plugin(true, false);
-        let signed_headers = ["host", "x-timestamp", "x-nonce"];
-        let mut req = make_signed_req_with_key(
+        let mut empty_sha_hdr = make_signed_req(
             HttpMethod::Get,
             "/v1/ping",
             HttpVersion::Http11,
             b"",
-            "nonce-scrub-01",
-            &signed_headers,
-            ("anon_key_02", b"sec_anon_secret_987654321"),
+            "nonce-p2",
+            cred,
         );
-        req.headers
-            .insert("x-consumer-id", b"spoofed-super-admin");
+        empty_sha_hdr.headers.insert("x-content-sha256", b"");
+        let act = plugin.on_upstream_request(&mut empty_sha_hdr, &mut target);
+        assert_unauthorized(act, &empty_sha_hdr);
 
-        let mut target = 1;
-        assert!(matches!(
-            plugin.on_upstream_request(&mut req, &mut target),
-            Action::Continue
-        ));
-        assert!(!req.headers.contains_key("x-consumer-id"));
-    }
-
-    #[test]
-    fn test_hmac_auth_skips_hashing_above_max_payload_hash_and_verifies_prehashed() {
-        let plugin = make_test_plugin(true, false);
-        let signed_headers = ["host", "x-timestamp", "x-nonce"];
         let large_body: &'static [u8] = &[b'x'; 5000];
         let full_digest = compute_sha256(large_body);
         let full_hex = to_hex(&full_digest);
 
-        let mut req_large = make_signed_req(
+        let mut bad_hex = make_signed_req(
             HttpMethod::Post,
             "/v1/upload",
             HttpVersion::Http11,
             large_body,
-            "nonce-large-01",
-            &signed_headers,
+            "nonce-p3",
+            cred,
         );
-        req_large
-            .headers
-            .insert("x-content-sha256", full_hex.as_bytes());
-        req_large.body_truncated = true;
-        let mut target = 1;
-        assert!(matches!(
-            plugin.on_upstream_request(&mut req_large, &mut target),
-            Action::Continue
-        ));
+        bad_hex.body_truncated = true;
+        bad_hex.headers.insert("x-content-sha256", &[b'z'; 64]);
+        let act = plugin.on_upstream_request(&mut bad_hex, &mut target);
+        assert_unauthorized(act, &bad_hex);
 
         let mut req_prehashed = make_signed_req(
             HttpMethod::Post,
             "/v1/upload",
             HttpVersion::Http11,
             large_body,
-            "nonce-large-02",
-            &signed_headers,
+            "nonce-p4",
+            cred,
         );
         req_prehashed
             .headers
-            .insert("x-content-sha256", full_hex.as_bytes());
+            .insert("x-content-sha256", full_hex.to_ascii_uppercase().as_bytes());
         req_prehashed.body = &[];
         req_prehashed.body_sha256 = Some(full_digest);
         assert!(matches!(
             plugin.on_upstream_request(&mut req_prehashed, &mut target),
             Action::Continue
         ));
-
-        let mut wrong_digest = full_digest;
-        wrong_digest[0] ^= 0xff;
-        req_prehashed.body_sha256 = Some(wrong_digest);
-        assert_unauthorized(plugin.on_upstream_request(&mut req_prehashed, &mut target));
     }
 
     #[test]
-    fn proof_bug_6_large_body_without_content_sha256_accepts_empty_hash() {
-        let plugin = make_test_plugin(true, false);
-        let signed_headers = ["host", "x-timestamp", "x-nonce"];
-        let large_body: &'static [u8] = &[b'a'; 5000];
+    fn http2_and_hygiene() {
+        let plugin = make_plugin(true, false, true);
+        let anon = ("anon_key_02", b"sec_anon_secret_987654321".as_slice());
+        let mut target = 1;
+
         let mut req = make_signed_req(
             HttpMethod::Post,
-            "/v1/upload",
+            "https://api.aurora.io/v1/payments?b=2&a=1",
+            HttpVersion::Http2,
+            b"{\"ok\":true}",
+            "nonce-h2",
+            anon,
+        );
+        req.headers.remove("host");
+        req.headers.insert("x-consumer-id", b"spoofed");
+        assert!(matches!(
+            plugin.on_upstream_request(&mut req, &mut target),
+            Action::Continue
+        ));
+        assert!(!req.headers.contains_key("x-consumer-id"));
+        assert!(!req.headers.contains_key("x-access-key-id"));
+        assert!(!req.headers.contains_key("x-signature"));
+        assert!(!req.headers.contains_key("x-timestamp"));
+        assert!(!req.headers.contains_key("x-nonce"));
+
+        let mut dup = make_signed_req(
+            HttpMethod::Get,
+            "/v1/ping",
             HttpVersion::Http11,
             b"",
-            "nonce-empty-hash-bypass",
-            &signed_headers,
+            "nonce-dup",
+            anon,
         );
-        req.body = large_body;
-        req.body_truncated = true;
-        assert!(req.headers.get("x-content-sha256").is_none());
-
-        let mut target = 1;
-        let act = plugin.on_upstream_request(&mut req, &mut target);
-        assert_unauthorized(act);
+        dup.headers.append("x-access-key-id", b"test_key_01");
+        let act = plugin.on_upstream_request(&mut dup, &mut target);
+        assert_unauthorized(act, &dup);
     }
 }

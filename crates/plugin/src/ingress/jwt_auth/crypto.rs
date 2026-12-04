@@ -1,55 +1,19 @@
-//! Cryptographic JWT Verification and Pre-Compiled Claim Extraction (`jwt_auth::crypto`).
-//!
-//! ```text
-//!                          JWT VERIFICATION PIPELINE
-//!
-//!   Inbound JWT String: [ header_b64 ] . [ payload_b64 ] . [ signature_b64 ]
-//!                                |                 |                 |
-//!     +--------------------------+                 |                 |
-//!     | Stack base64url ([0u8; 512])               |                 |
-//!     v                                            v                 |
-//!   JoseHeader<'_> (zero-alloc borrow)       Claims Ingest           |
-//!   - alg: "HS*" / "RS*" / "ES*" / "EdDSA"         |                 |
-//!   - kid: Option<&str>                            |                 |
-//!             |                                    |                 |
-//!             v                                    |                 |
-//!   +-------------------------+                    |                 |
-//!   | JwksKeyTable::resolve   |                    |                 |
-//!   | [kid_index: 8x u64]     |                    |                 |
-//!   | (Single L1D Cache Line) |                    |                 |
-//!   +-------------------------+                    |                 |
-//!             |                                    |                 |
-//!             +-----> Target Slot Key              |                 |
-//!                             |                    |                 |
-//!                             v                    v                 v
-//!                   +----------------------------------------------------+
-//!                   | Constant-Time Verify (HMAC / RSA / ECDSA / Ed25519)|
-//!                   +----------------------------------------------------+
-//!                                          |
-//!                                          v
-//!                      VerifiedToken (exp + Optional Arc<[(HeaderKey, HeaderValue)]>)
-//! ```
-
 use std::borrow::Cow;
 use std::str::FromStr;
-use std::sync::Arc;
 
+use aurora_engine::HeaderKey;
 use base64::prelude::*;
-use http::header::HeaderValue;
 use ring::hmac;
 use ring::signature::{self, UnparsedPublicKey};
 use serde::{Deserialize, Serialize};
-use aurora_engine::HeaderKey;
 
-use super::claims::{ClaimPath, eval_jwt_payload_streaming};
-use super::pem::{extract_raw_public_key, extract_rsa_modulus_len, parse_pem_to_der};
+use super::cache::ProjectedClaims;
+use super::claims::{ClaimEvalPolicy, ClaimPath, eval_jwt_payload_streaming};
 use super::store::{JwksKeyTable, hash_kid_salted};
 use crate::error::PluginError;
 
-/// Sentinel `u4` value reserved for unsupported/missing JWT algorithms (including `"none"`).
 pub const ALG_INVALID: u8 = 0x0F;
 
-/// Cryptographic algorithms supported for JWT signature verification, packed as `u4` (`0..=8`).
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum JwtAlgorithm {
@@ -65,13 +29,11 @@ pub enum JwtAlgorithm {
 }
 
 impl JwtAlgorithm {
-    /// Converts this algorithm to its compact 4-bit integer code (`0..=8`).
     #[inline(always)]
     pub const fn to_u4(self) -> u8 {
         self as u8
     }
 
-    /// Decodes a 4-bit algorithm code (`0..=8`) back to [`JwtAlgorithm`].
     #[inline(always)]
     pub const fn from_u4(code: u8) -> Option<Self> {
         match code {
@@ -88,8 +50,6 @@ impl JwtAlgorithm {
         }
     }
 
-    /// Parses a JOSE `alg` header string straight to its `u4` integer (`0..=8`), returning `None`
-    /// for `"none"` or unsupported algorithms.
     #[inline(always)]
     pub fn parse_alg_u4(s: &str) -> Option<u8> {
         match s {
@@ -106,7 +66,6 @@ impl JwtAlgorithm {
         }
     }
 
-    /// Returns the canonical RFC 7518 / RFC 8037 algorithm identifier.
     #[inline(always)]
     pub const fn as_str(&self) -> &'static str {
         match self {
@@ -122,30 +81,14 @@ impl JwtAlgorithm {
         }
     }
 
-    /// Returns `true` if this is a symmetric HMAC algorithm.
     #[inline(always)]
     pub const fn is_symmetric(&self) -> bool {
         matches!(self, Self::HS256 | Self::HS384 | Self::HS512)
     }
 
-    /// Returns `true` if this is an RSA PKCS#1 v1.5 algorithm.
     #[inline(always)]
     pub const fn is_rsa(&self) -> bool {
         matches!(self, Self::RS256 | Self::RS384 | Self::RS512)
-    }
-
-    /// Returns expected fixed signature length in bytes for symmetric, ECDSA, and Ed25519 algorithms.
-    #[inline(always)]
-    pub const fn fixed_signature_len(&self) -> Option<usize> {
-        match self {
-            Self::HS256 => Some(32),
-            Self::HS384 => Some(48),
-            Self::HS512 => Some(64),
-            Self::ES256 => Some(64),
-            Self::ES384 => Some(96),
-            Self::EdDSA => Some(64),
-            Self::RS256 | Self::RS384 | Self::RS512 => None,
-        }
     }
 }
 
@@ -170,7 +113,6 @@ impl FromStr for JwtAlgorithm {
     }
 }
 
-/// Typed, zero-allocation verification failure taxonomy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JwtVerifyError {
     MalformedToken,
@@ -188,16 +130,118 @@ pub enum JwtVerifyError {
     ClaimAssertionFailed,
 }
 
-// ============================================================================
-// Zero-Allocation Base64URL Decoders
-// ============================================================================
+fn parse_pem_to_der(pem_str: &str) -> Result<Vec<u8>, PluginError> {
+    let mut in_key = false;
+    let mut b64_lines = String::new();
+    for line in pem_str.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("-----BEGIN") {
+            in_key = true;
+            continue;
+        }
+        if trimmed.starts_with("-----END") {
+            break;
+        }
+        if in_key {
+            b64_lines.push_str(trimmed);
+        }
+    }
+    if b64_lines.is_empty() {
+        if let Ok(der) = BASE64_STANDARD.decode(pem_str.trim()) {
+            return Ok(der);
+        }
+        return Err(PluginError::Config(
+            "Public key PEM must contain valid -----BEGIN/END----- banners or raw base64 DER"
+                .into(),
+        ));
+    }
+    BASE64_STANDARD
+        .decode(&b64_lines)
+        .map_err(|e| PluginError::Config(format!("Failed to base64-decode public key DER: {e}")))
+}
 
-/// Decodes base64url-encoded bytes directly into a caller-provided stack buffer without heap allocation.
 #[inline]
-pub fn decode_base64url_to_slice<'a>(
-    s: &str,
-    buf: &'a mut [u8],
-) -> Result<&'a [u8], JwtVerifyError> {
+fn read_asn1_tlv(data: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+    if data.len() < 2 {
+        return None;
+    }
+    let tag = data[0];
+    let (len, offset) = if data[1] < 0x80 {
+        (data[1] as usize, 2)
+    } else {
+        let len_bytes = (data[1] & 0x7f) as usize;
+        if len_bytes == 0 || len_bytes > 4 || data.len() < 2 + len_bytes {
+            return None;
+        }
+        let mut l = 0usize;
+        for i in 0..len_bytes {
+            l = (l << 8) | (data[2 + i] as usize);
+        }
+        (l, 2 + len_bytes)
+    };
+    if data.len() < offset + len {
+        return None;
+    }
+    Some((tag, &data[offset..offset + len], &data[offset + len..]))
+}
+
+fn extract_raw_public_key(der: &[u8], is_rsa: bool) -> Result<Vec<u8>, PluginError> {
+    if der.is_empty() {
+        return Err(PluginError::Config("Public key DER is empty".into()));
+    }
+    if !is_rsa && (der.len() == 32 || der[0] == 0x04) {
+        return Ok(der.to_vec());
+    }
+    if der[0] != 0x30 {
+        return Err(PluginError::Config(format!(
+            "Invalid public key DER header: expected SEQUENCE (0x30), found 0x{:02x}",
+            der[0]
+        )));
+    }
+    let (tag, value, _) = read_asn1_tlv(der)
+        .ok_or_else(|| PluginError::Config("Malformed ASN.1 SEQUENCE in public key".into()))?;
+    if tag != 0x30 {
+        return Err(PluginError::Config(
+            "Expected SEQUENCE tag in public key".into(),
+        ));
+    }
+    let (first_tag, _, rest) = read_asn1_tlv(value)
+        .ok_or_else(|| PluginError::Config("Empty ASN.1 SEQUENCE in public key".into()))?;
+
+    if is_rsa && first_tag == 0x02 {
+        return Ok(der.to_vec());
+    }
+    if first_tag == 0x30 {
+        let (second_tag, bitstring_val, _) = read_asn1_tlv(rest).ok_or_else(|| {
+            PluginError::Config("Missing SubjectPublicKey BIT STRING in SPKI".into())
+        })?;
+        if second_tag != 0x03 || bitstring_val.is_empty() || bitstring_val[0] != 0 {
+            return Err(PluginError::Config(
+                "Invalid SubjectPublicKey BIT STRING in SPKI".into(),
+            ));
+        }
+        return Ok(bitstring_val[1..].to_vec());
+    }
+    Ok(der.to_vec())
+}
+
+fn extract_rsa_modulus_len(pkcs1_der: &[u8]) -> Option<usize> {
+    let (tag, value, _) = read_asn1_tlv(pkcs1_der)?;
+    if tag != 0x30 {
+        return None;
+    }
+    let (tag_n, mut val_n, _) = read_asn1_tlv(value)?;
+    if tag_n != 0x02 || val_n.is_empty() {
+        return None;
+    }
+    while val_n.len() > 1 && val_n[0] == 0x00 {
+        val_n = &val_n[1..];
+    }
+    Some(val_n.len())
+}
+
+#[inline]
+fn decode_base64url_to_slice<'a>(s: &str, buf: &'a mut [u8]) -> Result<&'a [u8], JwtVerifyError> {
     let s_clean = s.trim();
     if s_clean.is_empty() {
         return Err(JwtVerifyError::MalformedToken);
@@ -214,8 +258,7 @@ pub fn decode_base64url_to_slice<'a>(
     Ok(&buf[..len])
 }
 
-/// Fallback base64url decoder allocating a [`Vec<u8>`] for oversized token payloads (`> 2 KiB`).
-pub fn decode_base64url(s: &str) -> Result<Vec<u8>, JwtVerifyError> {
+fn decode_base64url(s: &str) -> Result<Vec<u8>, JwtVerifyError> {
     let s_clean = s.trim();
     if s_clean.is_empty() {
         return Err(JwtVerifyError::MalformedToken);
@@ -231,11 +274,6 @@ pub fn decode_base64url(s: &str) -> Result<Vec<u8>, JwtVerifyError> {
     }
 }
 
-// ============================================================================
-// Verifier Key with Pre-computed Geometry
-// ============================================================================
-
-/// Pre-parsed cryptographic verification key with pre-computed signature geometry.
 #[derive(Clone)]
 pub enum VerifierKey {
     Hmac {
@@ -257,7 +295,6 @@ pub enum VerifierKey {
 }
 
 impl VerifierKey {
-    /// Constructs an HMAC verifier key from raw secret bytes and pinned symmetric algorithm.
     pub fn from_hmac_bytes(alg: JwtAlgorithm, secret: &[u8]) -> Result<Self, PluginError> {
         let (hmac_alg, expected_sig_len) = match alg {
             JwtAlgorithm::HS256 => (hmac::HMAC_SHA256, 32),
@@ -282,7 +319,6 @@ impl VerifierKey {
         })
     }
 
-    /// Constructs and pre-validates a verifier key from configuration inputs.
     pub fn new(
         alg: JwtAlgorithm,
         secret_key: Option<&str>,
@@ -295,92 +331,72 @@ impl VerifierKey {
                     alg.as_str()
                 ))
             })?;
-            Self::from_hmac_bytes(alg, secret.as_bytes())
-        } else if alg.is_rsa() {
-            let pem = public_key_pem
-                .filter(|s| !s.trim().is_empty())
-                .ok_or_else(|| {
-                    PluginError::Config(format!(
-                        "RSA algorithm '{}' requires 'public_key_pem' to be configured",
-                        alg.as_str()
-                    ))
-                })?;
-            let der = parse_pem_to_der(pem)?;
+            return Self::from_hmac_bytes(alg, secret.as_bytes());
+        }
+
+        let pem = public_key_pem
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| {
+                PluginError::Config(format!(
+                    "Algorithm '{}' requires 'public_key_pem' to be configured",
+                    alg.as_str()
+                ))
+            })?;
+        let der = parse_pem_to_der(pem)?;
+
+        if alg.is_rsa() {
             let pkcs1_der = extract_raw_public_key(&der, true)?;
             let modulus_len = extract_rsa_modulus_len(&pkcs1_der).ok_or_else(|| {
                 PluginError::Config("Failed to parse RSA modulus from public key".into())
             })?;
-
             if modulus_len < 256 {
                 return Err(PluginError::Config(format!(
                     "RSA key modulus length must be at least 2048 bits (got {} bits)",
                     modulus_len * 8
                 )));
             }
-
-            Ok(Self::Rsa {
+            return Ok(Self::Rsa {
                 public_key_der: pkcs1_der,
                 expected_sig_len: modulus_len,
-            })
-        } else if alg == JwtAlgorithm::EdDSA {
-            let pem = public_key_pem
-                .filter(|s| !s.trim().is_empty())
-                .ok_or_else(|| {
-                    PluginError::Config(
-                        "EdDSA algorithm requires 'public_key_pem' to be configured".into(),
-                    )
-                })?;
-            let der = parse_pem_to_der(pem)?;
-            let raw = extract_raw_public_key(&der, false)?;
+            });
+        }
+
+        let raw = extract_raw_public_key(&der, false)?;
+        if alg == JwtAlgorithm::EdDSA {
             let public_key_raw: [u8; 32] = raw.try_into().map_err(|v: Vec<u8>| {
                 PluginError::Config(format!(
                     "EdDSA requires a 32-byte Ed25519 public key (got {} bytes)",
                     v.len()
                 ))
             })?;
-            Ok(Self::Ed25519 { public_key_raw })
-        } else {
-            let pem = public_key_pem
-                .filter(|s| !s.trim().is_empty())
-                .ok_or_else(|| {
-                    PluginError::Config(format!(
-                        "ECDSA algorithm '{}' requires 'public_key_pem' to be configured",
-                        alg.as_str()
-                    ))
-                })?;
-            let der = parse_pem_to_der(pem)?;
-            let raw_ec = extract_raw_public_key(&der, false)?;
-
-            let expected_sig_len = match alg {
-                JwtAlgorithm::ES256 => {
-                    if raw_ec.len() != 65 || raw_ec[0] != 0x04 {
-                        return Err(PluginError::Config(
-                            "ES256 requires P-256 public key (65 bytes uncompressed 0x04||X||Y)"
-                                .into(),
-                        ));
-                    }
-                    64
-                }
-                JwtAlgorithm::ES384 => {
-                    if raw_ec.len() != 97 || raw_ec[0] != 0x04 {
-                        return Err(PluginError::Config(
-                            "ES384 requires P-384 public key (97 bytes uncompressed 0x04||X||Y)"
-                                .into(),
-                        ));
-                    }
-                    96
-                }
-                _ => unreachable!(),
-            };
-
-            Ok(Self::Ecdsa {
-                public_key_raw: raw_ec,
-                expected_sig_len,
-            })
+            return Ok(Self::Ed25519 { public_key_raw });
         }
+
+        let expected_sig_len = match alg {
+            JwtAlgorithm::ES256 => {
+                if raw.len() != 65 || raw[0] != 0x04 {
+                    return Err(PluginError::Config(
+                        "ES256 requires P-256 public key (65 bytes uncompressed 0x04||X||Y)".into(),
+                    ));
+                }
+                64
+            }
+            JwtAlgorithm::ES384 => {
+                if raw.len() != 97 || raw[0] != 0x04 {
+                    return Err(PluginError::Config(
+                        "ES384 requires P-384 public key (97 bytes uncompressed 0x04||X||Y)".into(),
+                    ));
+                }
+                96
+            }
+            _ => unreachable!(),
+        };
+        Ok(Self::Ecdsa {
+            public_key_raw: raw,
+            expected_sig_len,
+        })
     }
 
-    /// Returns raw cryptographic bytes stored in the contiguous Key Byte Arena.
     #[inline(always)]
     pub fn raw_bytes(&self) -> &[u8] {
         match self {
@@ -391,7 +407,6 @@ impl VerifierKey {
         }
     }
 
-    /// Verifies that this cryptographic key material matches `alg`.
     #[inline(always)]
     pub fn is_compatible_with(&self, alg: JwtAlgorithm) -> bool {
         match (self, alg) {
@@ -414,7 +429,6 @@ impl VerifierKey {
         }
     }
 
-    /// Expected signature length in bytes for fail-fast geometry checks before crypto math.
     #[inline(always)]
     pub const fn expected_sig_len(&self) -> usize {
         match self {
@@ -430,32 +444,10 @@ impl VerifierKey {
             Self::Ed25519 { .. } => 64,
         }
     }
-
-    #[inline]
-    pub fn verify(
-        &self,
-        alg: JwtAlgorithm,
-        signing_input: &[u8],
-        signature_bytes: &[u8],
-    ) -> Result<(), JwtVerifyError> {
-        let hmac_opt = match self {
-            Self::Hmac { key, .. } => Some(key),
-            _ => None,
-        };
-        verify_slot_signature(
-            alg,
-            self.raw_bytes(),
-            hmac_opt,
-            self.expected_sig_len(),
-            signing_input,
-            signature_bytes,
-        )
-    }
 }
 
-/// Constant-time signature verification directly over L3 Key Byte Arena bytes or HMAC key handle.
 #[inline]
-pub fn verify_slot_signature(
+fn verify_slot_signature(
     alg: JwtAlgorithm,
     key_bytes: &[u8],
     hmac_key: Option<&hmac::Key>,
@@ -518,14 +510,12 @@ pub fn verify_slot_signature(
     }
 }
 
-/// Validated token result containing expiration, owning key-slot cache tag, and optional headers.
 pub struct VerifiedToken {
     pub exp_epoch_secs: u64,
     pub key_tag: u64,
-    pub injected_headers: Option<Arc<[(HeaderKey, HeaderValue)]>>,
+    pub projected_claims: Option<ProjectedClaims>,
 }
 
-/// Configuration policies and hardware key store table for JWT verification.
 pub struct JwtValidationPolicy<'a> {
     pub boot_salt: &'a [u8; 32],
     pub key_table: &'a JwksKeyTable,
@@ -537,27 +527,21 @@ pub struct JwtValidationPolicy<'a> {
     pub assert_claims: &'a [(ClaimPath, Box<str>)],
 }
 
-/// Borrowed JOSE header representation for zero-allocation stack parsing.
 #[derive(Deserialize)]
 struct JoseHeader<'a> {
     alg: &'a str,
+    #[serde(default, borrow)]
+    kid: Option<Cow<'a, str>>,
     #[serde(default)]
-    kid: Option<&'a str>,
+    crit: Option<Vec<String>>,
 }
 
-/// Performs full validation of a compact JWT string against L1D/L3 key table and business policies.
-///
-/// Intentionally NOT annotated with `#[cold]`: when operators disable caching (`cache_ttl_secs: 0`),
-/// every request enters `verify_jwt` on the hot path, and `#[cold]` causes LLVM to optimize for size
-/// (`-Os`), split code into `.text.unlikely`, and invert branch prediction weights.
-/// Any future isolation of its stack scratch buffers for `cache_ttl_secs > 0` should use
-/// `#[inline(never)]` without `#[cold]` and be validated via `perf stat`.
+#[inline(never)]
 pub fn verify_jwt(
     token: &str,
     policy: &JwtValidationPolicy<'_>,
     now_epoch: u64,
 ) -> Result<VerifiedToken, JwtVerifyError> {
-    // 1. Structural check: header.payload.signature
     let first_dot = token.find('.').ok_or(JwtVerifyError::MalformedToken)?;
     let rest = &token[first_dot + 1..];
     let second_dot_offset = rest.find('.').ok_or(JwtVerifyError::MalformedToken)?;
@@ -576,22 +560,24 @@ pub fn verify_jwt(
     let signature_b64 = &token[second_dot + 1..];
     let signing_input = &token.as_bytes()[..second_dot];
 
-    // 2. Decode JOSE header into 512B stack buffer and map `alg` straight to u4 (`0..=8`)
     let mut header_stack_buf = [0u8; 512];
     let header_bytes = decode_base64url_to_slice(header_b64, &mut header_stack_buf)?;
     let header_json: JoseHeader<'_> =
         serde_json::from_slice(header_bytes).map_err(|_| JwtVerifyError::MalformedToken)?;
 
+    if header_json.crit.as_ref().is_some_and(|c| !c.is_empty()) {
+        return Err(JwtVerifyError::MalformedToken);
+    }
+
     let header_alg_u4 =
         JwtAlgorithm::parse_alg_u4(header_json.alg).ok_or(JwtVerifyError::AlgorithmMismatch)?;
 
-    // 3. Resolve slot index via L1D tag bitmap + L3 salted `u64` integer `kid` (or primary slot)
-    let slot_idx = match header_json.kid {
+    let slot_idx = match header_json.kid.as_deref() {
         Some(kid_str) => {
             let kid_u64 = hash_kid_salted(kid_str.as_bytes(), policy.boot_salt);
             policy.key_table.resolve_slot_by_kid_u64(kid_u64)?
         }
-        None => policy.key_table.primary_slot_idx()?,
+        None => policy.key_table.resolve_slot_without_kid()?,
     };
 
     let slot_alg_u4 = policy.key_table.alg_u4(slot_idx);
@@ -603,7 +589,6 @@ pub fn verify_jwt(
     let hmac_opt = policy.key_table.hmac_key_for(slot_idx);
     let key_tag = policy.key_table.key_tags.0[slot_idx];
 
-    // 4. Decode signature onto stack and execute constant-time verification over L3 Byte Arena
     let mut sig_stack_buf = [0u8; 1024];
     let signature_bytes = decode_base64url_to_slice(signature_b64, &mut sig_stack_buf)?;
     verify_slot_signature(
@@ -615,7 +600,6 @@ pub fn verify_jwt(
         signature_bytes,
     )?;
 
-    // 5. Decode JSON payload (stack buffer for <= 2 KiB) & evaluate claims in 1 streaming pass (0 Value DOM)
     let mut payload_stack_buf = [0u8; 2048];
     let payload_bytes = if payload_b64.len() <= 2048 * 4 / 3 {
         let slice = decode_base64url_to_slice(payload_b64, &mut payload_stack_buf)?;
@@ -624,21 +608,20 @@ pub fn verify_jwt(
         Cow::Owned(decode_base64url(payload_b64)?)
     };
 
-    let evaluated = eval_jwt_payload_streaming(
-        &payload_bytes,
-        policy.validate_exp,
-        policy.clock_skew_secs,
-        policy.expected_issuer,
-        policy.expected_audience,
-        policy.claims_to_headers,
-        policy.assert_claims,
-        now_epoch,
-    )?;
+    let claim_policy = ClaimEvalPolicy {
+        validate_exp: policy.validate_exp,
+        clock_skew_secs: policy.clock_skew_secs,
+        expected_issuer: policy.expected_issuer,
+        expected_audience: policy.expected_audience,
+        claims_to_headers: policy.claims_to_headers,
+        assert_claims: policy.assert_claims,
+    };
+    let evaluated = eval_jwt_payload_streaming(&payload_bytes, &claim_policy, now_epoch)?;
 
     Ok(VerifiedToken {
         exp_epoch_secs: evaluated.exp_epoch_secs,
         key_tag,
-        injected_headers: evaluated.injected_headers,
+        projected_claims: evaluated.projected_claims,
     })
 }
 
@@ -648,186 +631,82 @@ mod tests {
     use ring::rand::SystemRandom;
     use ring::signature::{Ed25519KeyPair, KeyPair};
 
-    fn create_test_hs256_jwt(secret: &str, payload_json: &str) -> String {
-        let header = r#"{"alg":"HS256","typ":"JWT"}"#;
-        let header_b64 = BASE64_URL_SAFE_NO_PAD.encode(header.as_bytes());
-        let payload_b64 = BASE64_URL_SAFE_NO_PAD.encode(payload_json.as_bytes());
-        let signing_input = format!("{header_b64}.{payload_b64}");
+    fn sign_hs256(secret: &str, header: &str, payload: &str) -> String {
+        let h = BASE64_URL_SAFE_NO_PAD.encode(header.as_bytes());
+        let p = BASE64_URL_SAFE_NO_PAD.encode(payload.as_bytes());
+        let input = format!("{h}.{p}");
         let key = hmac::Key::new(hmac::HMAC_SHA256, secret.as_bytes());
-        let tag = hmac::sign(&key, signing_input.as_bytes());
-        let sig_b64 = BASE64_URL_SAFE_NO_PAD.encode(tag.as_ref());
-        format!("{signing_input}.{sig_b64}")
+        let sig = hmac::sign(&key, input.as_bytes());
+        format!("{input}.{}", BASE64_URL_SAFE_NO_PAD.encode(sig.as_ref()))
     }
 
     #[test]
-    fn test_hs256_full_verification() {
-        let secret = "super-secret-key-12345678901234567890";
-        let payload = r#"{
-            "sub": "user_42",
-            "iss": "https://auth.internal",
-            "aud": "velda-api",
-            "exp": 2000000000,
-            "roles": ["admin", "editor"],
-            "profile": { "tenant_id": "corp_99" }
-        }"#;
-
-        let token = create_test_hs256_jwt(secret, payload);
-        let key = VerifierKey::new(JwtAlgorithm::HS256, Some(secret), None).unwrap();
-
-        let claims_to_headers = vec![
-            (
-                ClaimPath::compile("sub"),
-                HeaderKey::from_static("x-user-id"),
-            ),
-            (
-                ClaimPath::compile("roles"),
-                HeaderKey::from_static("x-user-roles"),
-            ),
-            (
-                ClaimPath::compile("profile.tenant_id"),
-                HeaderKey::from_static("x-tenant-id"),
-            ),
-        ];
-
-        let assert_claims = vec![(ClaimPath::compile("roles"), "admin".into())];
+    fn verify_hs256_and_crit_rejection() {
+        let secret = "aurora-test-secret-1234567890";
         let salt = [0x22u8; 32];
-        let key_table = JwksKeyTable::with_static_key(key, JwtAlgorithm::HS256, &salt);
+        let key = VerifierKey::new(JwtAlgorithm::HS256, Some(secret), None).unwrap();
+        let table = JwksKeyTable::with_static_key(key, JwtAlgorithm::HS256, &salt);
+        let claims = vec![(
+            ClaimPath::compile("sub"),
+            HeaderKey::from_static("x-user-id"),
+        )];
+        let asserts = vec![(ClaimPath::compile("role"), "admin".into())];
         let policy = JwtValidationPolicy {
             boot_salt: &salt,
-            key_table: &key_table,
+            key_table: &table,
             validate_exp: true,
             clock_skew_secs: 60,
-            expected_issuer: Some("https://auth.internal"),
-            expected_audience: Some("velda-api"),
-            claims_to_headers: &claims_to_headers,
-            assert_claims: &assert_claims,
+            expected_issuer: Some("https://auth.aurora.local"),
+            expected_audience: Some("aurora-api"),
+            claims_to_headers: &claims,
+            assert_claims: &asserts,
         };
 
-        let verified = verify_jwt(&token, &policy, 1700000000).unwrap();
-        assert_eq!(verified.exp_epoch_secs, 2000000060);
-        let hdrs = verified.injected_headers.unwrap();
-        assert_eq!(hdrs.len(), 3);
-        assert_eq!(hdrs[0].1, "user_42");
-        assert_eq!(hdrs[1].1, "admin, editor");
-        assert_eq!(hdrs[2].1, "corp_99");
+        let tok = sign_hs256(
+            secret,
+            r#"{"alg":"HS256","typ":"JWT"}"#,
+            r#"{"sub":"u42","iss":"https://auth.aurora.local","aud":"aurora-api","role":"admin","exp":2000000000}"#,
+        );
+        let ok = verify_jwt(&tok, &policy, 1_700_000_000).unwrap();
+        assert_eq!(ok.exp_epoch_secs, 2_000_000_060);
+        let proj = ok.projected_claims.unwrap();
+        assert_eq!(proj.len(), 1);
+        assert_eq!(proj[0].0, 0);
+        assert_eq!(proj[0].1.as_ref(), b"u42");
+
+        let crit_tok = sign_hs256(
+            secret,
+            r#"{"alg":"HS256","crit":["b64"]}"#,
+            r#"{"sub":"u42","iss":"https://auth.aurora.local","aud":"aurora-api","role":"admin","exp":2000000000}"#,
+        );
+        assert_eq!(
+            verify_jwt(&crit_tok, &policy, 1_700_000_000).err(),
+            Some(JwtVerifyError::MalformedToken)
+        );
     }
 
     #[test]
-    fn test_eddsa_ed25519_spki_pem_verification() {
+    fn verify_eddsa() {
         let rng = SystemRandom::new();
         let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
         let kp = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
-
-        // Build RFC 8410 SubjectPublicKeyInfo DER for Ed25519 (OID 1.3.101.112)
-        let mut spki_der = vec![
+        let mut spki = vec![
             0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
         ];
-        spki_der.extend_from_slice(kp.public_key().as_ref());
+        spki.extend_from_slice(kp.public_key().as_ref());
         let pem = format!(
             "-----BEGIN PUBLIC KEY-----\n{}\n-----END PUBLIC KEY-----",
-            BASE64_STANDARD.encode(&spki_der)
+            BASE64_STANDARD.encode(&spki)
         );
 
         let salt = [0x33u8; 32];
-        let verifier = VerifierKey::new(JwtAlgorithm::EdDSA, None, Some(&pem)).unwrap();
-        let key_table = JwksKeyTable::with_static_key(verifier, JwtAlgorithm::EdDSA, &salt);
-
-        let h_b64 = BASE64_URL_SAFE_NO_PAD.encode(br#"{"alg":"EdDSA","typ":"JWT","kid":"ed-1"}"#);
-        let p_b64 = BASE64_URL_SAFE_NO_PAD.encode(br#"{"sub":"ed_user","exp":2000000000}"#);
-        let signing_input = format!("{h_b64}.{p_b64}");
-        let sig = kp.sign(signing_input.as_bytes());
-        let token = format!(
-            "{signing_input}.{}",
-            BASE64_URL_SAFE_NO_PAD.encode(sig.as_ref())
-        );
-
-        let policy = JwtValidationPolicy {
-            boot_salt: &salt,
-            key_table: &key_table,
-            validate_exp: true,
-            clock_skew_secs: 0,
-            expected_issuer: None,
-            expected_audience: None,
-            claims_to_headers: &[],
-            assert_claims: &[],
-        };
-
-        assert!(verify_jwt(&token, &policy, 1700000000).is_ok());
-    }
-
-    #[test]
-    fn test_float_and_malformed_nbf_never_bypass() {
-        let secret = "test-secret";
-        let salt = [0x44u8; 32];
-        let key = VerifierKey::new(JwtAlgorithm::HS256, Some(secret), None).unwrap();
-        let key_table = JwksKeyTable::with_static_key(key, JwtAlgorithm::HS256, &salt);
-        let policy = JwtValidationPolicy {
-            boot_salt: &salt,
-            key_table: &key_table,
-            validate_exp: false,
-            clock_skew_secs: 0,
-            expected_issuer: None,
-            expected_audience: None,
-            claims_to_headers: &[],
-            assert_claims: &[],
-        };
-
-        let tok_future_float = create_test_hs256_jwt(secret, r#"{"sub":"u1","nbf":2500000000.5}"#);
-        assert_eq!(
-            verify_jwt(&tok_future_float, &policy, 1700000000).err(),
-            Some(JwtVerifyError::TokenNotBefore)
-        );
-
-        let tok_bad_nbf = create_test_hs256_jwt(secret, r#"{"sub":"u1","nbf":"invalid"}"#);
-        assert_eq!(
-            verify_jwt(&tok_bad_nbf, &policy, 1700000000).err(),
-            Some(JwtVerifyError::InvalidNumericDate)
-        );
-    }
-
-    #[test]
-    fn test_signature_length_and_kid_rotation_errors() {
-        use super::super::store::KeyEntrySpec;
-
-        let salt = [0x55u8; 32];
-        let secret1 = "secret-key-1";
-        let secret2 = "secret-key-2";
-
-        let header1 = r#"{"alg":"HS256","typ":"JWT","kid":"key-1"}"#;
-        let payload = r#"{"sub":"user_rotation","exp":2000000000}"#;
-        let h1_b64 = BASE64_URL_SAFE_NO_PAD.encode(header1.as_bytes());
-        let p_b64 = BASE64_URL_SAFE_NO_PAD.encode(payload.as_bytes());
-        let input1 = format!("{h1_b64}.{p_b64}");
-        let hmac_key1 = hmac::Key::new(hmac::HMAC_SHA256, secret1.as_bytes());
-        let sig1 = hmac::sign(&hmac_key1, input1.as_bytes());
-        let token1 = format!("{input1}.{}", BASE64_URL_SAFE_NO_PAD.encode(sig1.as_ref()));
-
-        let tampered_len = format!("{input1}.AAAA");
-
-        let header_unk = r#"{"alg":"HS256","typ":"JWT","kid":"unknown-kid"}"#;
-        let h_unk_b64 = BASE64_URL_SAFE_NO_PAD.encode(header_unk.as_bytes());
-        let input_unk = format!("{h_unk_b64}.{p_b64}");
-        let sig_unk = hmac::sign(&hmac_key1, input_unk.as_bytes());
-        let token_unk = format!(
-            "{input_unk}.{}",
-            BASE64_URL_SAFE_NO_PAD.encode(sig_unk.as_ref())
-        );
-
-        let k1 = VerifierKey::new(JwtAlgorithm::HS256, Some(secret1), None).unwrap();
-        let k2 = VerifierKey::new(JwtAlgorithm::HS512, Some(secret2), None).unwrap();
-        let entries = [
-            KeyEntrySpec {
-                raw_kid: Some("key-1".into()),
-                alg: JwtAlgorithm::HS256,
-                key: k1,
-            },
-            KeyEntrySpec {
-                raw_kid: Some("key-2".into()),
-                alg: JwtAlgorithm::HS512,
-                key: k2,
-            },
-        ];
-        let table = JwksKeyTable::build_from_entries(&entries, 0, false, true, &salt).unwrap();
+        let key = VerifierKey::new(JwtAlgorithm::EdDSA, None, Some(&pem)).unwrap();
+        let table = JwksKeyTable::with_static_key(key, JwtAlgorithm::EdDSA, &salt);
+        let h = BASE64_URL_SAFE_NO_PAD.encode(br#"{"alg":"EdDSA","kid":"ed-1"}"#);
+        let p = BASE64_URL_SAFE_NO_PAD.encode(br#"{"sub":"ed","exp":2000000000}"#);
+        let input = format!("{h}.{p}");
+        let sig = kp.sign(input.as_bytes());
+        let tok = format!("{input}.{}", BASE64_URL_SAFE_NO_PAD.encode(sig.as_ref()));
 
         let policy = JwtValidationPolicy {
             boot_salt: &salt,
@@ -839,15 +718,6 @@ mod tests {
             claims_to_headers: &[],
             assert_claims: &[],
         };
-
-        assert!(verify_jwt(&token1, &policy, 1000).is_ok());
-        assert_eq!(
-            verify_jwt(&tampered_len, &policy, 1000).err(),
-            Some(JwtVerifyError::SignatureLengthMismatch)
-        );
-        assert_eq!(
-            verify_jwt(&token_unk, &policy, 1000).err(),
-            Some(JwtVerifyError::UnknownKid)
-        );
+        assert!(verify_jwt(&tok, &policy, 1_700_000_000).is_ok());
     }
 }

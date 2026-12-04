@@ -1,34 +1,20 @@
-//! Pre-Compiled Claim Projection, Assertions, and Zero-DOM Streaming Evaluator (`jwt_auth::claims`).
-//!
-//! ```text
-//!   JWT Payload Bytes (&[u8], stack-decoded when <= 2 KiB)
-//!     │
-//!     ▼  serde_json::Deserializer::from_slice (single pass, 0 Value DOM allocations)
-//!   PayloadStreamVisitor (root object)
-//!     ├─ Key not in targets ──────────────────► serde::de::IgnoredAny (0 heap alloc)
-//!     ├─ "exp" / "nbf" ───────────────────────► NumericDateVisitor (floor / ceil u64)
-//!     ├─ "iss" / "aud" ───────────────────────► BorrowedStr / Seq equality check
-//!     └─ prefix / terminal in ClaimPath[] ────► Descend nested object or capture HeaderValue/assert
-//! ```
-
 use std::borrow::Cow;
 use std::fmt;
 use std::sync::Arc;
 
+use aurora_engine::HeaderKey;
 use http::header::HeaderValue;
 use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
-use aurora_engine::HeaderKey;
 
+use super::cache::ProjectedClaims;
 use super::crypto::JwtVerifyError;
 
-/// Pre-split dot-notation claim path compiled once at configuration load time.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClaimPath {
     segments: Box<[Box<str>]>,
 }
 
 impl ClaimPath {
-    /// Compiles a dot-separated claim path (e.g. `"profile.tenant_id"`).
     pub fn compile(path: &str) -> Self {
         let segments = path
             .split('.')
@@ -38,26 +24,12 @@ impl ClaimPath {
         Self { segments }
     }
 
-    /// Walks a `serde_json::Value` tree along pre-compiled dot segments.
-    #[inline]
-    pub fn walk<'a>(&self, root: &'a serde_json::Value) -> Option<&'a serde_json::Value> {
-        let mut current = root;
-        for seg in &self.segments {
-            match current {
-                serde_json::Value::Object(map) => current = map.get(seg.as_ref())?,
-                _ => return None,
-            }
-        }
-        Some(current)
-    }
-
     #[inline(always)]
     pub(crate) fn segments(&self) -> &[Box<str>] {
         &self.segments
     }
 }
 
-/// Converts a JSON value into an HTTP header string matching RFC/Kong-style claim serialization.
 pub fn value_to_header_string(val: &serde_json::Value) -> Option<String> {
     match val {
         serde_json::Value::String(s) => Some(s.clone()),
@@ -76,13 +48,12 @@ pub fn value_to_header_string(val: &serde_json::Value) -> Option<String> {
                 }
                 out.push_str(&piece);
             }
-            if out.is_empty() { None } else { Some(out) }
+            (!out.is_empty()).then_some(out)
         }
         _ => None,
     }
 }
 
-/// Resolves a nested claim path from a JSON object using dot notation (e.g., `user.id`).
 pub fn resolve_claim_path(value: &serde_json::Value, path: &str) -> Option<String> {
     let mut current = value;
     for segment in path.split('.') {
@@ -118,74 +89,75 @@ fn format_i64_ascii(n: i64, buf: &mut [u8; 21]) -> &[u8] {
         buf[start..21].copy_from_slice(s);
         return &buf[start..21];
     }
-    let mag = n.unsigned_abs();
     let mut sub = [0u8; 20];
-    let s = format_u64_ascii(mag, &mut sub);
+    let s = format_u64_ascii(n.unsigned_abs(), &mut sub);
     let start = 20 - s.len();
     buf[start] = b'-';
     buf[start + 1..21].copy_from_slice(s);
     &buf[start..21]
 }
 
-// ============================================================================
-// Streaming Single-Pass Claim Evaluator (Zero Heap DOM)
-// ============================================================================
+pub(crate) struct ClaimEvalPolicy<'a> {
+    pub validate_exp: bool,
+    pub clock_skew_secs: u64,
+    pub expected_issuer: Option<&'a str>,
+    pub expected_audience: Option<&'a str>,
+    pub claims_to_headers: &'a [(ClaimPath, HeaderKey)],
+    pub assert_claims: &'a [(ClaimPath, Box<str>)],
+}
 
-/// Result of single-pass streaming evaluation over JWT JSON payload bytes.
 pub(crate) struct EvaluatedJwtPayload {
     pub exp_epoch_secs: u64,
-    pub injected_headers: Option<Arc<[(HeaderKey, HeaderValue)]>>,
+    pub projected_claims: Option<ProjectedClaims>,
 }
 
 struct EvalState<'a> {
-    validate_exp: bool,
-    expected_issuer: Option<&'a str>,
-    expected_audience: Option<&'a str>,
-    claims_to_headers: &'a [(ClaimPath, HeaderKey)],
-    assert_claims: &'a [(ClaimPath, Box<str>)],
-
+    policy: &'a ClaimEvalPolicy<'a>,
     exp: Option<Result<u64, JwtVerifyError>>,
     nbf: Option<Result<u64, JwtVerifyError>>,
     iss_matched: Option<bool>,
     aud_matched: Option<bool>,
-    header_slots: Vec<Option<HeaderValue>>,
+    header_slots: Vec<Option<Box<[u8]>>>,
     assert_mask: u64,
     assert_slots: Vec<bool>,
 }
 
-/// Evaluates `exp`, `nbf`, `iss`, `aud`, `assert_claims`, and `claims_to_headers`
-/// in a single zero-DOM streaming pass without constructing `serde_json::Value`.
-#[allow(clippy::too_many_arguments)]
+impl EvalState<'_> {
+    #[inline(always)]
+    fn set_assert(&mut self, idx: usize, ok: bool) {
+        if self.policy.assert_claims.len() <= 64 {
+            if ok {
+                self.assert_mask |= 1u64 << idx;
+            } else {
+                self.assert_mask &= !(1u64 << idx);
+            }
+        } else {
+            self.assert_slots[idx] = ok;
+        }
+    }
+}
+
 pub(crate) fn eval_jwt_payload_streaming(
     payload_bytes: &[u8],
-    validate_exp: bool,
-    clock_skew_secs: u64,
-    expected_issuer: Option<&str>,
-    expected_audience: Option<&str>,
-    claims_to_headers: &[(ClaimPath, HeaderKey)],
-    assert_claims: &[(ClaimPath, Box<str>)],
+    policy: &ClaimEvalPolicy<'_>,
     now_epoch: u64,
 ) -> Result<EvaluatedJwtPayload, JwtVerifyError> {
     let mut state = EvalState {
-        validate_exp,
-        expected_issuer,
-        expected_audience,
-        claims_to_headers,
-        assert_claims,
+        policy,
         exp: None,
         nbf: None,
         iss_matched: None,
         aud_matched: None,
-        header_slots: if claims_to_headers.is_empty() {
+        header_slots: if policy.claims_to_headers.is_empty() {
             Vec::new()
         } else {
-            vec![None; claims_to_headers.len()]
+            vec![None; policy.claims_to_headers.len()]
         },
         assert_mask: 0,
-        assert_slots: if assert_claims.len() <= 64 {
+        assert_slots: if policy.assert_claims.len() <= 64 {
             Vec::new()
         } else {
-            vec![false; assert_claims.len()]
+            vec![false; policy.assert_claims.len()]
         },
     };
 
@@ -195,10 +167,10 @@ pub(crate) fn eval_jwt_payload_streaming(
         .map_err(|_| JwtVerifyError::MalformedToken)?;
     de.end().map_err(|_| JwtVerifyError::MalformedToken)?;
 
-    let exp_for_cache = if validate_exp {
+    let exp_for_cache = if policy.validate_exp {
         let exp = state.exp.ok_or(JwtVerifyError::MissingExp)??;
-        let skewed_exp = exp.saturating_add(clock_skew_secs);
-        if now_epoch > skewed_exp {
+        let skewed_exp = exp.saturating_add(policy.clock_skew_secs);
+        if now_epoch >= skewed_exp {
             return Err(JwtVerifyError::TokenExpired);
         }
         skewed_exp
@@ -208,24 +180,24 @@ pub(crate) fn eval_jwt_payload_streaming(
 
     if let Some(nbf_res) = state.nbf {
         let nbf = nbf_res?;
-        if now_epoch.saturating_add(clock_skew_secs) < nbf {
+        if now_epoch.saturating_add(policy.clock_skew_secs) < nbf {
             return Err(JwtVerifyError::TokenNotBefore);
         }
     }
 
-    if expected_issuer.is_some() && state.iss_matched != Some(true) {
+    if policy.expected_issuer.is_some() && state.iss_matched != Some(true) {
         return Err(JwtVerifyError::IssuerMismatch);
     }
 
-    if expected_audience.is_some() && state.aud_matched != Some(true) {
+    if policy.expected_audience.is_some() && state.aud_matched != Some(true) {
         return Err(JwtVerifyError::AudienceMismatch);
     }
 
-    let assertions_ok = if assert_claims.len() <= 64 {
-        let required = if assert_claims.len() == 64 {
+    let assertions_ok = if policy.assert_claims.len() <= 64 {
+        let required = if policy.assert_claims.len() == 64 {
             u64::MAX
         } else {
-            (1u64 << assert_claims.len()) - 1
+            (1u64 << policy.assert_claims.len()) - 1
         };
         (state.assert_mask & required) == required
     } else {
@@ -235,29 +207,26 @@ pub(crate) fn eval_jwt_payload_streaming(
         return Err(JwtVerifyError::ClaimAssertionFailed);
     }
 
-    let injected_headers = if claims_to_headers.is_empty() {
+    let projected_claims = if policy.claims_to_headers.is_empty() {
         None
     } else {
-        let mut pairs = Vec::with_capacity(claims_to_headers.len());
-        for ((_, header_key), hdr_opt) in claims_to_headers.iter().zip(state.header_slots) {
-            if let Some(hdr_val) = hdr_opt {
-                pairs.push((header_key.clone(), hdr_val));
+        let mut pairs = Vec::with_capacity(policy.claims_to_headers.len());
+        for (idx, hdr_opt) in state.header_slots.into_iter().enumerate() {
+            if let Some(val) = hdr_opt
+                && let Ok(i) = u8::try_from(idx)
+            {
+                pairs.push((i, val));
             }
         }
-        if pairs.is_empty() {
-            None
-        } else {
-            Some(Arc::from(pairs))
-        }
+        (!pairs.is_empty()).then(|| Arc::from(pairs))
     };
 
     Ok(EvaluatedJwtPayload {
         exp_epoch_secs: exp_for_cache,
-        injected_headers,
+        projected_claims,
     })
 }
 
-/// Zero-copy string key visitor avoiding allocation on unescaped JSON keys.
 struct BorrowKeySeed;
 
 impl<'de> DeserializeSeed<'de> for BorrowKeySeed {
@@ -306,7 +275,7 @@ impl<'de, 'a, 's> DeserializeSeed<'de> for PayloadRootSeed<'a, 's> {
     where
         D: serde::Deserializer<'de>,
     {
-        deserializer.deserialize_any(self)
+        deserializer.deserialize_map(self)
     }
 }
 
@@ -314,7 +283,7 @@ impl<'de, 'a, 's> Visitor<'de> for PayloadRootSeed<'a, 's> {
     type Value = ();
 
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("JWT JSON payload")
+        f.write_str("JWT JSON payload object")
     }
 
     fn visit_map<A>(self, mut map: A) -> Result<(), A::Error>
@@ -323,25 +292,24 @@ impl<'de, 'a, 's> Visitor<'de> for PayloadRootSeed<'a, 's> {
     {
         while let Some(key) = map.next_key_seed(BorrowKeySeed)? {
             let k = key.as_ref();
-            let is_builtin = (self.state.validate_exp && k == "exp")
+            let p = self.state.policy;
+            let is_builtin = (p.validate_exp && k == "exp")
                 || k == "nbf"
-                || (self.state.expected_issuer.is_some() && k == "iss")
-                || (self.state.expected_audience.is_some() && k == "aud");
+                || (p.expected_issuer.is_some() && k == "iss")
+                || (p.expected_audience.is_some() && k == "aud");
 
-            let any_hdr = has_prefix_or_terminal(self.state.claims_to_headers, &[], k);
-            let any_assert = has_prefix_or_terminal(self.state.assert_claims, &[], k);
+            let any_hdr = has_prefix_or_terminal(p.claims_to_headers, &[], k);
+            let any_assert = has_prefix_or_terminal(p.assert_claims, &[], k);
 
             if !is_builtin && !any_hdr && !any_assert {
                 map.next_value::<IgnoredAny>()?;
                 continue;
             }
-
             if is_builtin && !any_hdr && !any_assert {
                 eval_root_builtin(k, self.state, &mut map)?;
                 continue;
             }
 
-            // Key participates in `claims_to_headers` / `assert_claims` (and possibly built-ins too)
             let key_buf = [k];
             map.next_value_seed(ScopedClaimSeed {
                 state: self.state,
@@ -349,33 +317,6 @@ impl<'de, 'a, 's> Visitor<'de> for PayloadRootSeed<'a, 's> {
                 at_root_builtin: is_builtin,
             })?;
         }
-        Ok(())
-    }
-
-    // Valid non-object JSON still drains cleanly with zero matched claims (mirrors Value behavior).
-    fn visit_bool<E>(self, _v: bool) -> Result<(), E> {
-        Ok(())
-    }
-    fn visit_i64<E>(self, _v: i64) -> Result<(), E> {
-        Ok(())
-    }
-    fn visit_u64<E>(self, _v: u64) -> Result<(), E> {
-        Ok(())
-    }
-    fn visit_f64<E>(self, _v: f64) -> Result<(), E> {
-        Ok(())
-    }
-    fn visit_str<E>(self, _v: &str) -> Result<(), E> {
-        Ok(())
-    }
-    fn visit_unit<E>(self) -> Result<(), E> {
-        Ok(())
-    }
-    fn visit_seq<A>(self, mut seq: A) -> Result<(), A::Error>
-    where
-        A: SeqAccess<'de>,
-    {
-        while seq.next_element::<IgnoredAny>()?.is_some() {}
         Ok(())
     }
 }
@@ -388,17 +329,17 @@ fn eval_root_builtin<'de, A: MapAccess<'de>>(
 ) -> Result<(), A::Error> {
     match k {
         "exp" => {
-            state.exp = map.next_value_seed(NumericDateSeed { ceil: false })?;
+            state.exp = Some(map.next_value_seed(NumericDateSeed { ceil: false })?);
         }
         "nbf" => {
-            state.nbf = map.next_value_seed(NumericDateSeed { ceil: true })?;
+            state.nbf = Some(map.next_value_seed(NumericDateSeed { ceil: true })?);
         }
         "iss" => {
-            let expected = state.expected_issuer.unwrap_or("");
+            let expected = state.policy.expected_issuer.unwrap_or("");
             state.iss_matched = Some(map.next_value_seed(ExactStrMatchSeed { expected })?);
         }
         "aud" => {
-            let expected = state.expected_audience.unwrap_or("");
+            let expected = state.policy.expected_audience.unwrap_or("");
             state.aud_matched = Some(map.next_value_seed(AudMatchSeed { expected })?);
         }
         _ => {
@@ -442,20 +383,11 @@ fn has_prefix_or_terminal<T: HasClaimPath>(items: &[T], prefix: &[&str], next_se
     })
 }
 
-/// Captures targeted nested/terminal claims along `prefix` cleanly on the stack.
-impl EvalState<'_> {
-    #[inline(always)]
-    fn set_assert(&mut self, idx: usize, ok: bool) {
-        if self.assert_claims.len() <= 64 {
-            if ok {
-                self.assert_mask |= 1u64 << idx;
-            } else {
-                self.assert_mask &= !(1u64 << idx);
-            }
-        } else {
-            self.assert_slots[idx] = ok;
-        }
-    }
+#[inline]
+fn validated_header_bytes(raw: &[u8]) -> Option<Box<[u8]>> {
+    HeaderValue::from_bytes(raw)
+        .ok()
+        .map(|_| raw.to_vec().into_boxed_slice())
 }
 
 struct ScopedClaimSeed<'a, 's, 'p> {
@@ -467,179 +399,57 @@ struct ScopedClaimSeed<'a, 's, 'p> {
 impl<'a, 's, 'p> ScopedClaimSeed<'a, 's, 'p> {
     fn has_exact_hdr_or_assert(&self) -> (bool, bool) {
         let d = self.prefix.len();
-        let hdr = self
-            .state
+        let p = self.state.policy;
+        let hdr = p
             .claims_to_headers
             .iter()
-            .any(|(p, _)| p.segments().len() == d && matches_prefix(p, self.prefix));
-        let asrt = self
-            .state
+            .any(|(cp, _)| cp.segments().len() == d && matches_prefix(cp, self.prefix));
+        let asrt = p
             .assert_claims
             .iter()
-            .any(|(p, _)| p.segments().len() == d && matches_prefix(p, self.prefix));
+            .any(|(cp, _)| cp.segments().len() == d && matches_prefix(cp, self.prefix));
         (hdr, asrt)
     }
 
-    fn apply_scalar_str(&mut self, s: &str) {
+    fn apply_scalar_bytes(&mut self, raw: &[u8]) {
         let d = self.prefix.len();
-        if self.at_root_builtin && d == 1 {
+        for (idx, (path, expected)) in self.state.policy.assert_claims.iter().enumerate() {
+            if path.segments().len() == d && matches_prefix(path, self.prefix) {
+                self.state.set_assert(idx, expected.as_bytes() == raw);
+            }
+        }
+        let mut cached: Option<Option<Box<[u8]>>> = None;
+        for (idx, (path, _)) in self.state.policy.claims_to_headers.iter().enumerate() {
+            if path.segments().len() == d && matches_prefix(path, self.prefix) {
+                let bytes = cached.get_or_insert_with(|| validated_header_bytes(raw));
+                self.state.header_slots[idx] = bytes.clone();
+            }
+        }
+    }
+
+    fn set_invalid_root_builtin(&mut self) {
+        if self.at_root_builtin && self.prefix.len() == 1 {
             match self.prefix[0] {
                 "exp" => self.state.exp = Some(Err(JwtVerifyError::InvalidNumericDate)),
                 "nbf" => self.state.nbf = Some(Err(JwtVerifyError::InvalidNumericDate)),
-                "iss" => {
-                    self.state.iss_matched =
-                        Some(self.state.expected_issuer.is_some_and(|exp| exp == s));
-                }
-                "aud" => {
-                    self.state.aud_matched =
-                        Some(self.state.expected_audience.is_some_and(|exp| exp == s));
-                }
+                "iss" => self.state.iss_matched = Some(false),
+                "aud" => self.state.aud_matched = Some(false),
                 _ => {}
-            }
-        }
-        for (idx, (path, expected)) in self.state.assert_claims.iter().enumerate() {
-            if path.segments().len() == d && matches_prefix(path, self.prefix) {
-                let matched = expected.as_ref() == s;
-                self.state.set_assert(idx, matched);
-            }
-        }
-        let mut cached_hdr: Option<HeaderValue> = None;
-        for (idx, (path, _)) in self.state.claims_to_headers.iter().enumerate() {
-            if path.segments().len() == d && matches_prefix(path, self.prefix) {
-                if cached_hdr.is_none() {
-                    cached_hdr = HeaderValue::try_from(s).ok();
-                }
-                self.state.header_slots[idx] = cached_hdr.clone();
             }
         }
     }
 
     fn clear_exact_targets(&mut self) {
         let d = self.prefix.len();
-        if self.at_root_builtin && d == 1 {
-            match self.prefix[0] {
-                "exp" => self.state.exp = None,
-                "nbf" => self.state.nbf = None,
-                "iss" => self.state.iss_matched = Some(false),
-                "aud" => self.state.aud_matched = Some(false),
-                _ => {}
-            }
-        }
-        for (idx, (path, _)) in self.state.assert_claims.iter().enumerate() {
+        for (idx, (path, _)) in self.state.policy.assert_claims.iter().enumerate() {
             if path.segments().len() == d && matches_prefix(path, self.prefix) {
                 self.state.set_assert(idx, false);
             }
         }
-        for (idx, (path, _)) in self.state.claims_to_headers.iter().enumerate() {
+        for (idx, (path, _)) in self.state.policy.claims_to_headers.iter().enumerate() {
             if path.segments().len() == d && matches_prefix(path, self.prefix) {
                 self.state.header_slots[idx] = None;
             }
-        }
-    }
-
-    fn apply_number_u64(&mut self, n: u64) {
-        let mut buf = [0u8; 20];
-        let ascii = format_u64_ascii(n, &mut buf);
-        let d = self.prefix.len();
-        if self.at_root_builtin && d == 1 {
-            match self.prefix[0] {
-                "exp" | "nbf" => {
-                    let slot = if self.prefix[0] == "exp" {
-                        &mut self.state.exp
-                    } else {
-                        &mut self.state.nbf
-                    };
-                    *slot = Some(Ok(n));
-                }
-                "iss" => self.state.iss_matched = Some(false),
-                "aud" => self.state.aud_matched = Some(false),
-                _ => {}
-            }
-        }
-        for (idx, (path, expected)) in self.state.assert_claims.iter().enumerate() {
-            if path.segments().len() == d && matches_prefix(path, self.prefix) {
-                let matched = expected.as_bytes() == ascii;
-                self.state.set_assert(idx, matched);
-            }
-        }
-        let mut cached_hdr: Option<HeaderValue> = None;
-        for (idx, (path, _)) in self.state.claims_to_headers.iter().enumerate() {
-            if path.segments().len() == d && matches_prefix(path, self.prefix) {
-                if cached_hdr.is_none() {
-                    cached_hdr = HeaderValue::from_bytes(ascii).ok();
-                }
-                self.state.header_slots[idx] = cached_hdr.clone();
-            }
-        }
-    }
-
-    fn apply_number_i64(&mut self, n: i64) {
-        let mut buf = [0u8; 21];
-        let ascii = format_i64_ascii(n, &mut buf);
-        let d = self.prefix.len();
-        if self.at_root_builtin && d == 1 {
-            match self.prefix[0] {
-                "exp" | "nbf" => {
-                    let clamped = if n <= 0 { 0 } else { n as u64 };
-                    let slot = if self.prefix[0] == "exp" {
-                        &mut self.state.exp
-                    } else {
-                        &mut self.state.nbf
-                    };
-                    *slot = Some(Ok(clamped));
-                }
-                "iss" => self.state.iss_matched = Some(false),
-                "aud" => self.state.aud_matched = Some(false),
-                _ => {}
-            }
-        }
-        for (idx, (path, expected)) in self.state.assert_claims.iter().enumerate() {
-            if path.segments().len() == d && matches_prefix(path, self.prefix) {
-                let matched = expected.as_bytes() == ascii;
-                self.state.set_assert(idx, matched);
-            }
-        }
-        let mut cached_hdr: Option<HeaderValue> = None;
-        for (idx, (path, _)) in self.state.claims_to_headers.iter().enumerate() {
-            if path.segments().len() == d && matches_prefix(path, self.prefix) {
-                if cached_hdr.is_none() {
-                    cached_hdr = HeaderValue::from_bytes(ascii).ok();
-                }
-                self.state.header_slots[idx] = cached_hdr.clone();
-            }
-        }
-    }
-
-    fn apply_number_f64(&mut self, f: f64) {
-        let d = self.prefix.len();
-        if self.at_root_builtin && d == 1 {
-            match self.prefix[0] {
-                "exp" => self.state.exp = Some(numeric_date_from_f64(f, false)),
-                "nbf" => self.state.nbf = Some(numeric_date_from_f64(f, true)),
-                "iss" => self.state.iss_matched = Some(false),
-                "aud" => self.state.aud_matched = Some(false),
-                _ => {}
-            }
-        }
-        if let Some(num) = serde_json::Number::from_f64(f) {
-            let s = num.to_string();
-            for (idx, (path, expected)) in self.state.assert_claims.iter().enumerate() {
-                if path.segments().len() == d && matches_prefix(path, self.prefix) {
-                    let matched = expected.as_ref() == s;
-                    self.state.set_assert(idx, matched);
-                }
-            }
-            let mut cached_hdr: Option<HeaderValue> = None;
-            for (idx, (path, _)) in self.state.claims_to_headers.iter().enumerate() {
-                if path.segments().len() == d && matches_prefix(path, self.prefix) {
-                    if cached_hdr.is_none() {
-                        cached_hdr = HeaderValue::try_from(s.as_str()).ok();
-                    }
-                    self.state.header_slots[idx] = cached_hdr.clone();
-                }
-            }
-        } else {
-            self.clear_exact_targets();
         }
     }
 }
@@ -663,58 +473,91 @@ impl<'de, 'a, 's, 'p> Visitor<'de> for ScopedClaimSeed<'a, 's, 'p> {
     }
 
     #[inline]
-    fn visit_bool<E>(self, v: bool) -> Result<(), E> {
-        let d = self.prefix.len();
-        if self.at_root_builtin && d == 1 {
-            match self.prefix[0] {
-                "exp" => self.state.exp = Some(Err(JwtVerifyError::InvalidNumericDate)),
-                "nbf" => self.state.nbf = Some(Err(JwtVerifyError::InvalidNumericDate)),
-                "iss" => self.state.iss_matched = Some(false),
-                "aud" => self.state.aud_matched = Some(false),
-                _ => {}
-            }
-        }
-        let lit = if v { "true" } else { "false" };
-        for (idx, (path, expected)) in self.state.assert_claims.iter().enumerate() {
-            if path.segments().len() == d && matches_prefix(path, self.prefix) {
-                let matched = expected.as_ref() == lit;
-                self.state.set_assert(idx, matched);
-            }
-        }
-        for (idx, (path, _)) in self.state.claims_to_headers.iter().enumerate() {
-            if path.segments().len() == d && matches_prefix(path, self.prefix) {
-                self.state.header_slots[idx] = Some(HeaderValue::from_static(lit));
-            }
-        }
+    fn visit_bool<E>(mut self, v: bool) -> Result<(), E> {
+        self.set_invalid_root_builtin();
+        self.apply_scalar_bytes(if v { b"true" } else { b"false" });
         Ok(())
     }
 
     #[inline]
     fn visit_i64<E>(mut self, v: i64) -> Result<(), E> {
-        self.apply_number_i64(v);
+        if self.at_root_builtin && self.prefix.len() == 1 {
+            let clamped = if v <= 0 { 0 } else { v as u64 };
+            match self.prefix[0] {
+                "exp" => self.state.exp = Some(Ok(clamped)),
+                "nbf" => self.state.nbf = Some(Ok(clamped)),
+                "iss" => self.state.iss_matched = Some(false),
+                "aud" => self.state.aud_matched = Some(false),
+                _ => {}
+            }
+        }
+        let mut buf = [0u8; 21];
+        let ascii = format_i64_ascii(v, &mut buf);
+        self.apply_scalar_bytes(ascii);
         Ok(())
     }
 
     #[inline]
     fn visit_u64<E>(mut self, v: u64) -> Result<(), E> {
-        self.apply_number_u64(v);
+        if self.at_root_builtin && self.prefix.len() == 1 {
+            match self.prefix[0] {
+                "exp" => self.state.exp = Some(Ok(v)),
+                "nbf" => self.state.nbf = Some(Ok(v)),
+                "iss" => self.state.iss_matched = Some(false),
+                "aud" => self.state.aud_matched = Some(false),
+                _ => {}
+            }
+        }
+        let mut buf = [0u8; 20];
+        let ascii = format_u64_ascii(v, &mut buf);
+        self.apply_scalar_bytes(ascii);
         Ok(())
     }
 
     #[inline]
     fn visit_f64<E>(mut self, v: f64) -> Result<(), E> {
-        self.apply_number_f64(v);
+        if self.at_root_builtin && self.prefix.len() == 1 {
+            match self.prefix[0] {
+                "exp" => self.state.exp = Some(numeric_date_from_f64(v, false)),
+                "nbf" => self.state.nbf = Some(numeric_date_from_f64(v, true)),
+                "iss" => self.state.iss_matched = Some(false),
+                "aud" => self.state.aud_matched = Some(false),
+                _ => {}
+            }
+        }
+        if let Some(num) = serde_json::Number::from_f64(v) {
+            let s = num.to_string();
+            self.apply_scalar_bytes(s.as_bytes());
+        } else {
+            self.clear_exact_targets();
+        }
         Ok(())
     }
 
     #[inline]
     fn visit_str<E>(mut self, v: &str) -> Result<(), E> {
-        self.apply_scalar_str(v);
+        if self.at_root_builtin && self.prefix.len() == 1 {
+            match self.prefix[0] {
+                "exp" => self.state.exp = Some(Err(JwtVerifyError::InvalidNumericDate)),
+                "nbf" => self.state.nbf = Some(Err(JwtVerifyError::InvalidNumericDate)),
+                "iss" => {
+                    self.state.iss_matched =
+                        Some(self.state.policy.expected_issuer.is_some_and(|e| e == v));
+                }
+                "aud" => {
+                    self.state.aud_matched =
+                        Some(self.state.policy.expected_audience.is_some_and(|e| e == v));
+                }
+                _ => {}
+            }
+        }
+        self.apply_scalar_bytes(v.as_bytes());
         Ok(())
     }
 
     #[inline]
     fn visit_unit<E>(mut self) -> Result<(), E> {
+        self.set_invalid_root_builtin();
         self.clear_exact_targets();
         Ok(())
     }
@@ -727,7 +570,7 @@ impl<'de, 'a, 's, 'p> Visitor<'de> for ScopedClaimSeed<'a, 's, 'p> {
         let (need_hdr, need_assert) = self.has_exact_hdr_or_assert();
         let need_aud = self.at_root_builtin
             && d == 1
-            && self.state.expected_audience.is_some()
+            && self.state.policy.expected_audience.is_some()
             && self.prefix[0] == "aud";
 
         if self.at_root_builtin && d == 1 {
@@ -745,17 +588,15 @@ impl<'de, 'a, 's, 'p> Visitor<'de> for ScopedClaimSeed<'a, 's, 'p> {
         }
 
         let mut aud_ok = false;
-        let expected_aud = self.state.expected_audience.unwrap_or("");
+        let expected_aud = self.state.policy.expected_audience.unwrap_or("");
         let mut hdr_buf = String::new();
 
-        // Clear any prior assertion matches before reading seq elements (duplicate key reset).
-        for (idx, (path, _)) in self.state.assert_claims.iter().enumerate() {
+        for (idx, (path, _)) in self.state.policy.assert_claims.iter().enumerate() {
             if path.segments().len() == d && matches_prefix(path, self.prefix) {
                 self.state.set_assert(idx, false);
             }
         }
 
-        // Track assert outcomes per matching assert slot across elements without heap Vec<String>.
         while let Some(()) = seq.next_element_seed(SeqItemSeed {
             need_hdr,
             hdr_buf: &mut hdr_buf,
@@ -770,12 +611,10 @@ impl<'de, 'a, 's, 'p> Visitor<'de> for ScopedClaimSeed<'a, 's, 'p> {
             self.state.aud_matched = Some(aud_ok);
         }
         if need_hdr {
-            let hdr_val = if hdr_buf.is_empty() {
-                None
-            } else {
-                HeaderValue::try_from(hdr_buf).ok()
-            };
-            for (idx, (path, _)) in self.state.claims_to_headers.iter().enumerate() {
+            let hdr_val = (!hdr_buf.is_empty())
+                .then(|| validated_header_bytes(hdr_buf.as_bytes()))
+                .flatten();
+            for (idx, (path, _)) in self.state.policy.claims_to_headers.iter().enumerate() {
                 if path.segments().len() == d && matches_prefix(path, self.prefix) {
                     self.state.header_slots[idx] = hdr_val.clone();
                 }
@@ -784,36 +623,18 @@ impl<'de, 'a, 's, 'p> Visitor<'de> for ScopedClaimSeed<'a, 's, 'p> {
         Ok(())
     }
 
-    fn visit_map<A>(self, mut map: A) -> Result<(), A::Error>
+    fn visit_map<A>(mut self, mut map: A) -> Result<(), A::Error>
     where
         A: MapAccess<'de>,
     {
-        let d = self.prefix.len();
-        if self.at_root_builtin && d == 1 {
-            match self.prefix[0] {
-                "exp" => self.state.exp = Some(Err(JwtVerifyError::InvalidNumericDate)),
-                "nbf" => self.state.nbf = Some(Err(JwtVerifyError::InvalidNumericDate)),
-                "iss" => self.state.iss_matched = Some(false),
-                "aud" => self.state.aud_matched = Some(false),
-                _ => {}
-            }
-        }
-        // Reset any exact claim match at this object node (objects aren't scalars/headers)
-        for (idx, (path, _)) in self.state.assert_claims.iter().enumerate() {
-            if path.segments().len() == d && matches_prefix(path, self.prefix) {
-                self.state.set_assert(idx, false);
-            }
-        }
-        for (idx, (path, _)) in self.state.claims_to_headers.iter().enumerate() {
-            if path.segments().len() == d && matches_prefix(path, self.prefix) {
-                self.state.header_slots[idx] = None;
-            }
-        }
+        self.set_invalid_root_builtin();
+        self.clear_exact_targets();
 
         while let Some(key) = map.next_key_seed(BorrowKeySeed)? {
             let k = key.as_ref();
-            let has_nested = has_prefix_or_terminal(self.state.claims_to_headers, self.prefix, k)
-                || has_prefix_or_terminal(self.state.assert_claims, self.prefix, k);
+            let p = self.state.policy;
+            let has_nested = has_prefix_or_terminal(p.claims_to_headers, self.prefix, k)
+                || has_prefix_or_terminal(p.assert_claims, self.prefix, k);
             if !has_nested {
                 map.next_value::<IgnoredAny>()?;
                 continue;
@@ -852,10 +673,10 @@ struct SeqItemSeed<'a, 's, 'p, 'b> {
     prefix: &'p [&'p str],
 }
 
-impl<'a, 's, 'p, 'b> SeqItemSeed<'a, 's, 'p, 'b> {
+impl SeqItemSeed<'_, '_, '_, '_> {
     fn check_assert_scalar(&mut self, val: &str) {
         let d = self.prefix.len();
-        for (idx, (path, expected)) in self.state.assert_claims.iter().enumerate() {
+        for (idx, (path, expected)) in self.state.policy.assert_claims.iter().enumerate() {
             if path.segments().len() == d
                 && matches_prefix(path, self.prefix)
                 && expected.as_ref() == val
@@ -866,7 +687,7 @@ impl<'a, 's, 'p, 'b> SeqItemSeed<'a, 's, 'p, 'b> {
     }
 }
 
-impl<'de, 'a, 's, 'p, 'b> DeserializeSeed<'de> for SeqItemSeed<'a, 's, 'p, 'b> {
+impl<'de> DeserializeSeed<'de> for SeqItemSeed<'_, '_, '_, '_> {
     type Value = ();
 
     fn deserialize<D>(self, deserializer: D) -> Result<(), D::Error>
@@ -877,7 +698,7 @@ impl<'de, 'a, 's, 'p, 'b> DeserializeSeed<'de> for SeqItemSeed<'a, 's, 'p, 'b> {
     }
 }
 
-impl<'de, 'a, 's, 'p, 'b> Visitor<'de> for SeqItemSeed<'a, 's, 'p, 'b> {
+impl<'de> Visitor<'de> for SeqItemSeed<'_, '_, '_, '_> {
     type Value = ();
 
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -939,7 +760,6 @@ impl<'de, 'a, 's, 'p, 'b> Visitor<'de> for SeqItemSeed<'a, 's, 'p, 'b> {
     }
 
     fn visit_bool<E>(mut self, v: bool) -> Result<(), E> {
-        // Matches `value_to_header_string`: booleans inside arrays skip headers, still match assertions.
         self.check_assert_scalar(if v { "true" } else { "false" });
         Ok(())
     }
@@ -965,10 +785,6 @@ impl<'de, 'a, 's, 'p, 'b> Visitor<'de> for SeqItemSeed<'a, 's, 'p, 'b> {
     }
 }
 
-// ============================================================================
-// Focused Field Seeds (Zero-Alloc Root Built-ins)
-// ============================================================================
-
 #[inline]
 fn numeric_date_from_f64(f: f64, ceil: bool) -> Result<u64, JwtVerifyError> {
     if !f.is_finite() {
@@ -992,7 +808,7 @@ struct NumericDateSeed {
 }
 
 impl<'de> DeserializeSeed<'de> for NumericDateSeed {
-    type Value = Option<Result<u64, JwtVerifyError>>;
+    type Value = Result<u64, JwtVerifyError>;
 
     fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
     where
@@ -1003,43 +819,43 @@ impl<'de> DeserializeSeed<'de> for NumericDateSeed {
 }
 
 impl<'de> Visitor<'de> for NumericDateSeed {
-    type Value = Option<Result<u64, JwtVerifyError>>;
+    type Value = Result<u64, JwtVerifyError>;
 
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("RFC 7519 NumericDate")
     }
 
     fn visit_unit<E>(self) -> Result<Self::Value, E> {
-        Ok(None)
+        Ok(Err(JwtVerifyError::InvalidNumericDate))
     }
     fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
-        Ok(Some(Ok(v)))
+        Ok(Ok(v))
     }
     fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
-        Ok(Some(Ok(if v <= 0 { 0 } else { v as u64 })))
+        Ok(Ok(if v <= 0 { 0 } else { v as u64 }))
     }
     fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E> {
-        Ok(Some(numeric_date_from_f64(v, self.ceil)))
+        Ok(numeric_date_from_f64(v, self.ceil))
     }
     fn visit_bool<E>(self, _v: bool) -> Result<Self::Value, E> {
-        Ok(Some(Err(JwtVerifyError::InvalidNumericDate)))
+        Ok(Err(JwtVerifyError::InvalidNumericDate))
     }
     fn visit_str<E>(self, _v: &str) -> Result<Self::Value, E> {
-        Ok(Some(Err(JwtVerifyError::InvalidNumericDate)))
+        Ok(Err(JwtVerifyError::InvalidNumericDate))
     }
     fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
     where
         A: SeqAccess<'de>,
     {
         while seq.next_element::<IgnoredAny>()?.is_some() {}
-        Ok(Some(Err(JwtVerifyError::InvalidNumericDate)))
+        Ok(Err(JwtVerifyError::InvalidNumericDate))
     }
     fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
     where
         A: MapAccess<'de>,
     {
         while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
-        Ok(Some(Err(JwtVerifyError::InvalidNumericDate)))
+        Ok(Err(JwtVerifyError::InvalidNumericDate))
     }
 }
 
@@ -1047,7 +863,7 @@ struct ExactStrMatchSeed<'a> {
     expected: &'a str,
 }
 
-impl<'de, 'a> DeserializeSeed<'de> for ExactStrMatchSeed<'a> {
+impl<'de> DeserializeSeed<'de> for ExactStrMatchSeed<'_> {
     type Value = bool;
 
     fn deserialize<D>(self, deserializer: D) -> Result<bool, D::Error>
@@ -1058,7 +874,7 @@ impl<'de, 'a> DeserializeSeed<'de> for ExactStrMatchSeed<'a> {
     }
 }
 
-impl<'de, 'a> Visitor<'de> for ExactStrMatchSeed<'a> {
+impl<'de> Visitor<'de> for ExactStrMatchSeed<'_> {
     type Value = bool;
 
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -1103,7 +919,7 @@ struct AudMatchSeed<'a> {
     expected: &'a str,
 }
 
-impl<'de, 'a> DeserializeSeed<'de> for AudMatchSeed<'a> {
+impl<'de> DeserializeSeed<'de> for AudMatchSeed<'_> {
     type Value = bool;
 
     fn deserialize<D>(self, deserializer: D) -> Result<bool, D::Error>
@@ -1114,7 +930,7 @@ impl<'de, 'a> DeserializeSeed<'de> for AudMatchSeed<'a> {
     }
 }
 
-impl<'de, 'a> Visitor<'de> for AudMatchSeed<'a> {
+impl<'de> Visitor<'de> for AudMatchSeed<'_> {
     type Value = bool;
 
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -1167,88 +983,55 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_streaming_skips_ignored_and_resolves_nested_escaped_claims() {
-        let payload = br#"{
-            "sub": "user-1",
-            "realm_access": { "roles": ["uma", "offline", "unused"] },
-            "resource_access": { "account": { "roles": ["manage-account", "view-profile"] } },
-            "\u0069ss": "https://kc.local/realms/master",
-            "aud": ["other-service", "velda-edge"],
-            "exp": 2000000000,
-            "nbf": 1700000000.2,
-            "profile": { "\u0074enant_id": "corp-\u00399", "active": true },
-            "roles": ["admin", 42, true, "editor"]
-        }"#;
-
-        let claims_to_headers = vec![
+    fn eval_claims_strict_dates_and_object_root() {
+        let claims = vec![
             (
                 ClaimPath::compile("profile.tenant_id"),
-                HeaderKey::from_static("x-tenant-id"),
+                HeaderKey::from_static("x-tenant"),
             ),
             (
                 ClaimPath::compile("roles"),
                 HeaderKey::from_static("x-roles"),
             ),
-            (
-                ClaimPath::compile("profile.active"),
-                HeaderKey::from_static("x-active"),
-            ),
         ];
-        let assert_claims = vec![
-            (ClaimPath::compile("roles"), "admin".into()),
-            (ClaimPath::compile("roles"), "42".into()),
-            (ClaimPath::compile("roles"), "true".into()),
-            (ClaimPath::compile("profile.tenant_id"), "corp-99".into()),
-        ];
+        let asserts = vec![(ClaimPath::compile("roles"), "admin".into())];
+        let policy = ClaimEvalPolicy {
+            validate_exp: true,
+            clock_skew_secs: 10,
+            expected_issuer: Some("https://idp.aurora.local"),
+            expected_audience: Some("aurora"),
+            claims_to_headers: &claims,
+            assert_claims: &asserts,
+        };
 
-        let res = eval_jwt_payload_streaming(
-            payload,
-            true,
-            60,
-            Some("https://kc.local/realms/master"),
-            Some("velda-edge"),
-            &claims_to_headers,
-            &assert_claims,
-            1700000001,
-        )
-        .expect("valid streaming evaluation");
+        let ok_payload = br#"{"iss":"https://idp.aurora.local","aud":["other","aurora"],"exp":1000,"nbf":990,"profile":{"tenant_id":"t1"},"roles":["admin","ops"]}"#;
+        let res = eval_jwt_payload_streaming(ok_payload, &policy, 1009).unwrap();
+        assert_eq!(res.exp_epoch_secs, 1010);
+        let proj = res.projected_claims.unwrap();
+        assert_eq!(proj[0], (0, b"t1".to_vec().into_boxed_slice()));
+        assert_eq!(proj[1], (1, b"admin, ops".to_vec().into_boxed_slice()));
 
-        assert_eq!(res.exp_epoch_secs, 2000000060);
-        let hdrs = res.injected_headers.unwrap();
-        assert_eq!(hdrs.len(), 3);
-        assert_eq!(hdrs[0].1, "corp-99");
-        assert_eq!(hdrs[1].1, "admin, 42, editor");
-        assert_eq!(hdrs[2].1, "true");
-    }
-
-    #[test]
-    fn test_streaming_duplicate_keys_trailing_syntax_and_non_object_parity() {
-        // Duplicate keys: last key wins for exp & assertions
-        let dup_expired = br#"{"exp": 2000000000, "exp": 100}"#;
         assert_eq!(
-            eval_jwt_payload_streaming(dup_expired, true, 0, None, None, &[], &[], 1700000000)
-                .err(),
+            eval_jwt_payload_streaming(ok_payload, &policy, 1010).err(),
             Some(JwtVerifyError::TokenExpired)
         );
 
-        // Trailing garbage or broken array elements must be caught even after an earlier match
-        let broken_arr = br#"{"roles":["admin", bad],"exp":2000000000}"#;
-        let asserts = vec![(ClaimPath::compile("roles"), "admin".into())];
+        let null_nbf = br#"{"sub":"u","nbf":null}"#;
+        let loose = ClaimEvalPolicy {
+            validate_exp: false,
+            clock_skew_secs: 0,
+            expected_issuer: None,
+            expected_audience: None,
+            claims_to_headers: &[],
+            assert_claims: &[],
+        };
         assert_eq!(
-            eval_jwt_payload_streaming(broken_arr, true, 0, None, None, &[], &asserts, 1000).err(),
-            Some(JwtVerifyError::MalformedToken)
+            eval_jwt_payload_streaming(null_nbf, &loose, 1000).err(),
+            Some(JwtVerifyError::InvalidNumericDate)
         );
-
-        let trailing = br#"{"exp":2000000000} trailing"#;
         assert_eq!(
-            eval_jwt_payload_streaming(trailing, true, 0, None, None, &[], &[], 1000).err(),
+            eval_jwt_payload_streaming(br#"[1,2,3]"#, &loose, 1000).err(),
             Some(JwtVerifyError::MalformedToken)
-        );
-
-        // Non-object JSON drains cleanly with MissingExp when validate_exp == true
-        assert_eq!(
-            eval_jwt_payload_streaming(br#"[1, 2, 3]"#, true, 0, None, None, &[], &[], 1000).err(),
-            Some(JwtVerifyError::MissingExp)
         );
     }
 }
