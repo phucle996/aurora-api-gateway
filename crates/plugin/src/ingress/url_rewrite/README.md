@@ -36,3 +36,4 @@ All fields are optional (`#[serde(default)]`); at least one path or query transf
 
 - [mod.rs](mod.rs) — Config types, fail-fast validation, `UrlRewritePlugin`, `PreUpstreamPlugin`.
 - [engine.rs](engine.rs) — Compiled path/query DFA + template engine and post-rewrite safety validator.
+- [COMPARE.md](COMPARE.md) — Dual-KVM Linux-native benchmark & capability comparison against APISIX, Kong, and HAProxy.

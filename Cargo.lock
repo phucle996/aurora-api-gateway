@@ -246,6 +246,7 @@ dependencies = [
  "httparse",
  "itoa",
  "libc",
+ "memchr",
  "opentelemetry-proto",
  "prost 0.13.5",
  "prost 0.14.6",
