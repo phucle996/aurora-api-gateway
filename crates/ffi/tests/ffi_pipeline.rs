@@ -113,6 +113,11 @@ fn ffi_pipeline_lifecycle() {
     assert_eq!(unsafe { aurora_phase_ingress(&block_in, &raw mut out) }, 0);
     assert_eq!(out.action, AURORA_INGRESS_RESPOND);
     assert_eq!(out.respond_status, 418);
+    assert!(out.headers_count >= 1);
+    let first_hdr_name = unsafe {
+        std::slice::from_raw_parts(out.headers[0].name, out.headers[0].name_len as usize)
+    };
+    assert_eq!(first_hdr_name, b"x-request-id");
 
     let mut redir_in = base_ingress_input(&mut arena, b"/redir");
     redir_in.in_flags = 0;

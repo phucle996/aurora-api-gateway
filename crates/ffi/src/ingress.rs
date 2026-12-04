@@ -12,8 +12,8 @@ use crate::marshal::{
 };
 use aurora_engine::request_id::format_hex32_bytes;
 use aurora_engine::{
-    Action, HttpMethod, HttpVersion, L7Request, L7RequestInit, LocalResponse, RequestState,
-    X_REQUEST_ID_NAME,
+    Action, HEADER_FLAG_BYPASS, HEADER_OP_SET, HeaderDirectiveItem, HttpMethod, HttpVersion,
+    L7Request, L7RequestInit, LocalResponse, RequestState, X_REQUEST_ID_NAME,
 };
 use aurora_observability::global_metrics_ref;
 use aurora_plugin::CompiledGatewaySpace;
@@ -272,6 +272,7 @@ unsafe fn handle_respond_action(
     input: &AuroraIngressInput,
     req: &L7Request<'_>,
     resp: LocalResponse,
+    req_id_hdr: &[u8],
     out: &mut AuroraIngressOutcome,
 ) -> u32 {
     out.action = AURORA_INGRESS_RESPOND;
@@ -331,13 +332,20 @@ unsafe fn handle_respond_action(
         !item.name.eq_ignore_ascii_case(b"content-length")
             && !item.name.eq_ignore_ascii_case(b"content-type")
             && !item.name.eq_ignore_ascii_case(b"transfer-encoding")
+            && !item.name.eq_ignore_ascii_case(X_REQUEST_ID_NAME)
             && !(has_extracted_loc && item.name.eq_ignore_ascii_case(b"location"))
     });
+    let req_id_item = HeaderDirectiveItem {
+        name: X_REQUEST_ID_NAME,
+        value: req_id_hdr,
+        op: HEADER_OP_SET,
+        flags: HEADER_FLAG_BYPASS,
+    };
     if unsafe {
         emit_directives(
             input.alloc_ctx,
             input.alloc_fn,
-            filtered,
+            std::iter::once(req_id_item).chain(filtered),
             &mut out.headers,
             &mut out.headers_count,
         )
@@ -468,7 +476,7 @@ unsafe fn run_ingress_plugins(ctx: &IngressExecCtx<'_>, out: &mut AuroraIngressO
             }
             0
         }
-        Action::Respond(resp) => unsafe { handle_respond_action(input, req, resp, out) },
+        Action::Respond(resp) => unsafe { handle_respond_action(input, req, resp, req_id_hdr, out) },
         Action::Delay { .. } => 0,
     }
 }

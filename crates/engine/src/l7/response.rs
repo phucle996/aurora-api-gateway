@@ -1,36 +1,75 @@
 use std::borrow::Cow;
+use std::sync::Arc;
 
 use super::request::HttpVersion;
 use crate::header::{HeaderView, RawHeader};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LocalBody {
+    Static(&'static [u8]),
+    Shared(Arc<[u8]>),
+    Owned(Vec<u8>),
+}
+
+impl LocalBody {
+    #[inline(always)]
+    pub fn is_empty(&self) -> bool {
+        self.as_ref().is_empty()
+    }
+
+    #[inline(always)]
+    pub fn len(&self) -> usize {
+        self.as_ref().len()
+    }
+}
+
+impl AsRef<[u8]> for LocalBody {
+    #[inline(always)]
+    fn as_ref(&self) -> &[u8] {
+        match self {
+            Self::Static(s) => s,
+            Self::Shared(a) => a,
+            Self::Owned(v) => v,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalResponse {
     pub status: u16,
-    pub body: Cow<'static, [u8]>,
+    pub body: LocalBody,
 }
 
 impl LocalResponse {
-    #[inline]
+    #[inline(always)]
     pub const fn empty(status: u16) -> Self {
         Self {
             status,
-            body: Cow::Borrowed(&[]),
+            body: LocalBody::Static(&[]),
         }
     }
 
-    #[inline]
+    #[inline(always)]
     pub const fn from_static(status: u16, body: &'static [u8]) -> Self {
         Self {
             status,
-            body: Cow::Borrowed(body),
+            body: LocalBody::Static(body),
         }
     }
 
-    #[inline]
+    #[inline(always)]
+    pub fn from_shared(status: u16, body: Arc<[u8]>) -> Self {
+        Self {
+            status,
+            body: LocalBody::Shared(body),
+        }
+    }
+
+    #[inline(always)]
     pub fn from_vec(status: u16, body: Vec<u8>) -> Self {
         Self {
             status,
-            body: Cow::Owned(body),
+            body: LocalBody::Owned(body),
         }
     }
 }
