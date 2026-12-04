@@ -1,0 +1,14 @@
+package listener
+
+import "github.com/gin-gonic/gin"
+
+func RegisterRoutes(rg *gin.RouterGroup, svc *Service) {
+	h := newHandler(svc)
+	g := rg.Group("/listeners")
+	g.GET("", h.list)
+	g.POST("", h.create)
+	g.GET("/:id", h.getByID)
+	g.PUT("/:id", h.upsert)
+	g.PATCH("/:id/enabled", h.setEnabled)
+	g.DELETE("/:id", h.delete)
+}
