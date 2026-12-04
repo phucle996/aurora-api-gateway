@@ -1,1038 +1,687 @@
-//! Two-Tier L1D Control + Share-Nothing Per-Core L3 SIMD Integer Key Cache (`api_key_auth::cache`).
-//!
-//! ```text
-//!                     TWO-TIER HARDWARE RESIDENCY KEY CACHE
-//!
-//!   Inbound Key ──► SHA-256(boot_salt || key) ──► fp: u128 + tag7: u8
-//!        │
-//!        ▼
-//!   [L1D Control Header: 64B `ApiKeyCache` (`#[repr(C, align(64))]`)]
-//!   +-----------------------------------------------------------------------+
-//!   | 0x00..0x20  boot_salt: [u8; 32]   (CSPRNG salt preventing hash flood) |
-//!   | 0x20..0x30  lanes: Option<Box<[CoreCacheLane]>> (`&lanes[lane & mask]`)
-//!   | 0x30..0x38  cache_ttl_secs (u32) | negative_ttl_secs (u32)            |
-//!   | 0x38..0x40  lane_mask | hot_group_mask | cold_group_mask | stale | en |
-//!   +-----------------------------------------------------------------------+
-//!        │
-//!        ├──► [Tier 1: Hot L3 Cap (NUMA-Local, <= 4 MiB total across cores)]
-//!        │      ├── `match_tag7_mask64` (AVX2/SSE2/NEON/SWAR) -> `keys[i] == fp`
-//!        │      ├── Hit    ──► Apply `SharedInjectedHeaders` (<10 ns, 0 allocs)
-//!        │      ├── Stale  ──► Apply + 1-shot `try_dispatch_shadow` revalidation
-//!        │      ├── Reject ──► 401 (negative TTL; never demoted to Cold DRAM)
-//!        │      └── Evict  ──► Demote valid (`Allow`) victim to Cold DRAM
-//!        │
-//!        └──► [Tier 2: Cold DRAM Spillover (Lazy, <= 2% RAM, max 256 MiB total)]
-//!               └── Unexpired Hit ──► Promote/swap victim back into Hot L3
-//! ```
+use std::mem::MaybeUninit;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering, fence};
 
-use std::sync::atomic::{AtomicPtr, Ordering};
-use std::sync::{Mutex, MutexGuard};
-
-use http::header::HeaderValue;
+use aurora_engine::header::HeaderLookupKey;
 use ring::rand::{SecureRandom, SystemRandom};
-use aurora_engine::HeaderKey;
+use rustc_hash::FxHashMap;
 
-use super::arena::{SharedInjectedHeaders, hash_key_salted};
-use crate::hook::current_worker_lane;
-use crate::ingress::jwt_auth::simd::{
-    GROUP_WIDTH, TagLine, empty_slot_mask64, match_tag7_mask64, prefetch_bucket_l3,
-};
+use super::arena::{InjectedHeaderPair, SharedInjectedHeaders};
 
-/// Maximum aggregate Hot L3 cache budget across all worker cores (`4 MiB`).
-pub const MAX_HOT_L3_TOTAL_BYTES: usize = 4 * 1024 * 1024;
+const WAYS: usize = 4;
+const MAX_INLINE_HEADERS_BYTES: usize = 232;
+const OVERFLOW_HEADERS_LEN: u16 = u16::MAX;
+const OVERFLOW_MAX_ENTRIES: usize = 1024;
 
-/// Maximum aggregate Cold DRAM spillover budget across all cores (`256 MiB`, capped at 2% RAM).
-pub const MAX_COLD_DRAM_TOTAL_BYTES: usize = 256 * 1024 * 1024;
+const VERDICT_ALLOW: u8 = 1;
+const VERDICT_UNAUTHORIZED: u8 = 2;
 
-/// Percentage ceiling (`2%`) of host memory allowed for Cold DRAM spillover.
-pub const COLD_DRAM_MEMORY_PERCENT: usize = 2;
-
-const TAG_HASH_MASK: u8 = 0x7F;
-const TAG_REJECT_BIT: u8 = 0x80;
-
-const FLAG_VALID_PASS: u8 = 0x01;
-const FLAG_UNAUTHORIZED: u8 = 0x04;
-const FLAG_REVALIDATING: u8 = 0x80;
-
-/// Computes Stale-While-Revalidate pre-expiry window:
-/// `10%` of `cache_ttl_secs` clamped into `[3s ..= 10s]` (`0` when `ttl <= 3s`).
-#[inline]
-pub const fn compute_stale_refresh_secs(cache_ttl_secs: u64) -> u64 {
-    if cache_ttl_secs <= 3 {
-        0
-    } else {
-        let ten_pct = cache_ttl_secs / 10;
-        if ten_pct < 3 {
-            3
-        } else if ten_pct > 10 {
-            10
-        } else {
-            ten_pct
-        }
-    }
-}
-
-/// Computes maximum Cold DRAM spillover bytes (`min(2% RAM, 256 MiB)`).
-#[inline]
-pub const fn max_cold_dram_bytes_for(total_memory_bytes: usize) -> usize {
-    let pct = (total_memory_bytes / 100).saturating_mul(COLD_DRAM_MEMORY_PERCENT);
-    if pct > MAX_COLD_DRAM_TOTAL_BYTES {
-        MAX_COLD_DRAM_TOTAL_BYTES
-    } else {
-        pct
-    }
-}
-
-/// Outcome returned by fast sync cache lookup.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CacheLookupKind {
-    Miss,
-    Hit,
-    Stale,
-    Unauthorized,
-}
-
-/// Cold/remote resolution result across `local` and `external` paths.
-#[derive(Clone, Debug)]
+#[derive(Debug, Clone)]
 pub enum ColdOutcome {
     Allow(Option<SharedInjectedHeaders>),
     Unauthorized,
     Unavailable,
 }
 
-/// Cache-line-aligned 64-entry SIMD integer associative set (3,264 bytes).
-#[repr(C, align(64))]
-struct BucketGroup {
-    tags: TagLine,
-    flags: [u8; GROUP_WIDTH],
-    keys: [u128; GROUP_WIDTH],
-    expiries: [u64; GROUP_WIDTH],
-    reval_at: [u64; GROUP_WIDTH],
-    headers: [Option<SharedInjectedHeaders>; GROUP_WIDTH],
-    ref_mask: u64,
-    clock_hand: u8,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LookupStatus {
+    Hit { written_mask: u64 },
+    Stale { written_mask: u64, way: u8 },
+    Unauthorized,
+    Miss,
 }
 
-impl BucketGroup {
-    fn new() -> Self {
-        Self {
-            tags: TagLine([0u8; GROUP_WIDTH]),
-            flags: [0u8; GROUP_WIDTH],
-            keys: [0u128; GROUP_WIDTH],
-            expiries: [0u64; GROUP_WIDTH],
-            reval_at: [0u64; GROUP_WIDTH],
-            headers: std::array::from_fn(|_| None),
-            ref_mask: 0,
-            clock_hand: 0,
+pub(crate) struct PrehashedKey<'a> {
+    pub name: &'a [u8],
+    pub hash64: u64,
+}
+
+impl HeaderLookupKey for PrehashedKey<'_> {
+    #[inline(always)]
+    fn key_bytes(&self) -> &[u8] {
+        self.name
+    }
+
+    #[inline(always)]
+    fn is_pre_lowercased(&self) -> bool {
+        true
+    }
+
+    #[inline(always)]
+    fn prehashed(&self) -> Option<u64> {
+        Some(self.hash64)
+    }
+}
+
+#[repr(C, align(64))]
+struct CacheSetMeta {
+    tags: [AtomicU64; WAYS],
+    expires: [AtomicU32; WAYS],
+    seq: AtomicU32,
+    reval_mask: AtomicU32,
+    clock_hand: AtomicU8,
+    _pad: [u8; 7],
+}
+
+const _: () = assert!(std::mem::size_of::<CacheSetMeta>() == 64);
+
+#[repr(C, align(64))]
+struct WayPayload {
+    words: [AtomicU64; 32],
+}
+
+const _: () = assert!(std::mem::size_of::<WayPayload>() == 256);
+
+fn alloc_zeroed_box_slice<T>(len: usize) -> Box<[T]> {
+    let layout = std::alloc::Layout::array::<T>(len).expect("cache layout overflow");
+    // SAFETY: `CacheSetMeta` and `WayPayload` consist solely of atomic integers and padding where all-zero is valid.
+    let ptr = unsafe { std::alloc::alloc_zeroed(layout) }.cast::<T>();
+    if ptr.is_null() {
+        std::alloc::handle_alloc_error(layout);
+    }
+    let slice_ptr = std::ptr::slice_from_raw_parts_mut(ptr, len);
+    // SAFETY: `slice_ptr` points to `len` zero-initialized elements allocated with `layout`.
+    unsafe { Box::from_raw(slice_ptr) }
+}
+
+pub struct ApiKeyCache {
+    boot_k0: u64,
+    boot_k1: u64,
+    boot_epoch: u64,
+    positive_ttl: u64,
+    negative_ttl: u64,
+    set_mask: usize,
+    metas: Box<[CacheSetMeta]>,
+    payloads: Box<[WayPayload]>,
+    write_lock: Mutex<()>,
+    overflow: Mutex<FxHashMap<u128, (u64, SharedInjectedHeaders)>>,
+}
+
+impl ApiKeyCache {
+    pub fn new(slots_target: usize, positive_ttl: u64, negative_ttl: u64) -> Self {
+        let mut seed = [0u8; 16];
+        let rng = SystemRandom::new();
+        if rng.fill(&mut seed).is_err() {
+            let now = aurora_engine::clock::coarse_sec();
+            let pid = std::process::id() as u64;
+            let addr = (&seed as *const [u8; 16]) as u64;
+            let k0 = now ^ pid.rotate_left(17) ^ addr.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            let k1 = addr ^ now.rotate_right(23) ^ 0xbf58_476d_1ce4_e5b9;
+            seed[..8].copy_from_slice(&k0.to_le_bytes());
+            seed[8..].copy_from_slice(&k1.to_le_bytes());
         }
+        let boot_k0 = u64::from_le_bytes(seed[..8].try_into().unwrap());
+        let boot_k1 = u64::from_le_bytes(seed[8..].try_into().unwrap());
+        let boot_epoch = aurora_engine::clock::coarse_sec().saturating_sub(1);
+
+        let sets = (slots_target / WAYS).clamp(64, 16_384).next_power_of_two();
+        let metas = alloc_zeroed_box_slice::<CacheSetMeta>(sets);
+        let payloads = alloc_zeroed_box_slice::<WayPayload>(sets * WAYS);
+
+        Self {
+            boot_k0,
+            boot_k1,
+            boot_epoch,
+            positive_ttl,
+            negative_ttl,
+            set_mask: sets - 1,
+            metas,
+            payloads,
+            write_lock: Mutex::new(()),
+            overflow: Mutex::new(FxHashMap::default()),
+        }
+    }
+
+    #[inline(always)]
+    pub fn key_to_u128(&self, key: &[u8]) -> u128 {
+        siphash24_128(self.boot_k0, self.boot_k1, key)
+    }
+
+    #[inline(always)]
+    fn rel_sec(&self, now_sec: u64) -> u32 {
+        now_sec.saturating_sub(self.boot_epoch).max(1) as u32
     }
 
     #[inline]
-    fn select_slot(&mut self, fp: u128, tag7: u8, now_epoch: u64) -> usize {
-        let mut hit_mask = match_tag7_mask64(&self.tags, tag7);
-        while hit_mask != 0 {
-            let idx = hit_mask.trailing_zeros() as usize;
-            if self.keys[idx] == fp {
-                return idx;
-            }
-            hit_mask &= hit_mask - 1;
-        }
-
-        let empty_mask = empty_slot_mask64(&self.tags);
-        if empty_mask != 0 {
-            return empty_mask.trailing_zeros() as usize;
-        }
-
-        let start = self.clock_hand as usize;
-        for offset in 0..GROUP_WIDTH {
-            let idx = (start + offset) & (GROUP_WIDTH - 1);
-            if self.expiries[idx] <= now_epoch {
-                self.clock_hand = ((idx + 1) & (GROUP_WIDTH - 1)) as u8;
-                return idx;
-            }
-        }
-
-        for offset in 0..GROUP_WIDTH {
-            let idx = (start + offset) & (GROUP_WIDTH - 1);
-            let bit = 1u64 << idx;
-            if (self.ref_mask & bit) == 0 {
-                self.clock_hand = ((idx + 1) & (GROUP_WIDTH - 1)) as u8;
-                return idx;
-            }
-            self.ref_mask &= !bit;
-        }
-
-        let victim = start & (GROUP_WIDTH - 1);
-        self.clock_hand = ((victim + 1) & (GROUP_WIDTH - 1)) as u8;
-        victim
-    }
-}
-
-struct LaneBuckets {
-    hot: Option<Box<[BucketGroup]>>,
-    cold: Option<Box<[BucketGroup]>>,
-}
-
-#[cold]
-#[inline(never)]
-fn alloc_bucket_groups(count: usize) -> Box<[BucketGroup]> {
-    let mut vec = Vec::with_capacity(count);
-    for _ in 0..count {
-        vec.push(BucketGroup::new());
-    }
-    vec.into_boxed_slice()
-}
-
-#[repr(C, align(64))]
-struct CoreCacheLane {
-    hot_base: AtomicPtr<BucketGroup>,
-    hot_groups_per_core: u16,
-    cold_groups_per_core: u16,
-    buckets: Mutex<LaneBuckets>,
-}
-
-impl CoreCacheLane {
-    fn new(hot_groups_per_core: u16, cold_groups_per_core: u16) -> Self {
-        Self {
-            hot_base: AtomicPtr::new(std::ptr::null_mut()),
-            hot_groups_per_core,
-            cold_groups_per_core,
-            buckets: Mutex::new(LaneBuckets {
-                hot: None,
-                cold: None,
-            }),
-        }
-    }
-
-    #[inline(always)]
-    fn acquire_or_init(&self) -> MutexGuard<'_, LaneBuckets> {
-        let mut prealloc = if self.hot_base.load(Ordering::Acquire).is_null() {
-            Some(alloc_bucket_groups(self.hot_groups_per_core as usize))
-        } else {
-            None
-        };
-        let mut guard = self.buckets.lock().unwrap_or_else(|p| p.into_inner());
-        if guard.hot.is_none() {
-            let boxed = prealloc
-                .take()
-                .unwrap_or_else(|| alloc_bucket_groups(self.hot_groups_per_core as usize));
-            self.hot_base
-                .store(boxed.as_ptr() as *mut BucketGroup, Ordering::Release);
-            guard.hot = Some(boxed);
-        }
-        guard
-    }
-
-    #[inline(always)]
-    fn acquire_if_init(&self) -> Option<MutexGuard<'_, LaneBuckets>> {
-        if self.hot_base.load(Ordering::Relaxed).is_null() {
-            return None;
-        }
-        let guard = self.buckets.lock().unwrap_or_else(|p| p.into_inner());
-        if guard.hot.is_some() {
-            Some(guard)
-        } else {
-            None
-        }
-    }
-}
-
-struct DisplacedSlot {
-    tag: u8,
-    flag: u8,
-    fp: u128,
-    exp: u64,
-    reval_at: u64,
-    headers: Option<SharedInjectedHeaders>,
-}
-
-enum DemoteOutcome {
-    Done(Option<SharedInjectedHeaders>),
-    NeedColdAlloc(DisplacedSlot),
-}
-
-#[inline]
-fn write_cold_slot(
-    cold_groups: &mut [BucketGroup],
-    cold_group_mask: u16,
-    victim: DisplacedSlot,
-    now_epoch: u64,
-) -> Option<SharedInjectedHeaders> {
-    let cidx = ((victim.fp >> 20) as usize) & (cold_group_mask as usize);
-    let Some(cgroup) = cold_groups.get_mut(cidx) else {
-        return victim.headers;
-    };
-    let cslot = cgroup.select_slot(victim.fp, victim.tag & TAG_HASH_MASK, now_epoch);
-    cgroup.tags.0[cslot] = victim.tag;
-    cgroup.flags[cslot] = victim.flag & !FLAG_REVALIDATING;
-    cgroup.keys[cslot] = victim.fp;
-    cgroup.expiries[cslot] = victim.exp;
-    cgroup.reval_at[cslot] = victim.reval_at;
-    cgroup.ref_mask &= !(1u64 << cslot);
-    std::mem::replace(&mut cgroup.headers[cslot], victim.headers)
-}
-
-#[inline]
-fn try_demote_victim_if_valid(
-    cold_opt: &mut Option<Box<[BucketGroup]>>,
-    cold_groups_per_core: u16,
-    cold_group_mask: u16,
-    victim: DisplacedSlot,
-    now_epoch: u64,
-) -> DemoteOutcome {
-    // Unauthorized 401 entries never demote to Cold DRAM so key-spray attacks cannot flush valid sessions.
-    let eligible = victim.tag != 0
-        && victim.exp > now_epoch
-        && (victim.flag & FLAG_UNAUTHORIZED) == 0
-        && (victim.flag & FLAG_VALID_PASS) != 0;
-    if !eligible || cold_groups_per_core == 0 {
-        return DemoteOutcome::Done(victim.headers);
-    }
-    let Some(cold_groups) = cold_opt.as_mut() else {
-        return DemoteOutcome::NeedColdAlloc(victim);
-    };
-    DemoteOutcome::Done(write_cold_slot(
-        cold_groups,
-        cold_group_mask,
-        victim,
-        now_epoch,
-    ))
-}
-
-#[cold]
-#[inline(never)]
-fn finish_deferred_cold_demote(
-    lane: &CoreCacheLane,
-    cold_group_mask: u16,
-    victim: DisplacedSlot,
-    now_epoch: u64,
-) {
-    let cold_alloc = alloc_bucket_groups(lane.cold_groups_per_core as usize);
-    let dropped = {
-        let mut guard = lane.buckets.lock().unwrap_or_else(|p| p.into_inner());
-        let cold_groups = guard.cold.get_or_insert(cold_alloc);
-        write_cold_slot(cold_groups, cold_group_mask, victim, now_epoch)
-    };
-    drop(dropped);
-}
-
-struct ColdPromoteResult {
-    flag: u8,
-    reval_at: u64,
-    headers: Option<SharedInjectedHeaders>,
-}
-
-#[inline]
-fn lookup_and_promote_cold(
-    hot_group: &mut BucketGroup,
-    cold_groups: &mut [BucketGroup],
-    cold_group_mask: u16,
-    fp: u128,
-    tag7: u8,
-    now_epoch: u64,
-) -> Option<ColdPromoteResult> {
-    let cidx = ((fp >> 20) as usize) & (cold_group_mask as usize);
-    let cgroup = cold_groups.get_mut(cidx)?;
-    let mut hit_mask = match_tag7_mask64(&cgroup.tags, tag7);
-
-    while hit_mask != 0 {
-        let cslot = hit_mask.trailing_zeros() as usize;
-        if cgroup.keys[cslot] == fp {
-            let exp = cgroup.expiries[cslot];
-            let ctag = cgroup.tags.0[cslot];
-            let flag = cgroup.flags[cslot];
-            let reval = cgroup.reval_at[cslot];
-            let hdrs = cgroup.headers[cslot].take();
-
-            if exp <= now_epoch {
-                cgroup.tags.0[cslot] = 0;
-                cgroup.flags[cslot] = 0;
-                cgroup.keys[cslot] = 0;
-                cgroup.expiries[cslot] = 0;
-                cgroup.reval_at[cslot] = 0;
-                cgroup.ref_mask &= !(1u64 << cslot);
-                return None;
-            }
-
-            let hslot = hot_group.select_slot(fp, tag7, now_epoch);
-            let old_tag = hot_group.tags.0[hslot];
-            let old_flag = hot_group.flags[hslot];
-            let old_fp = hot_group.keys[hslot];
-            let old_exp = hot_group.expiries[hslot];
-            let old_reval = hot_group.reval_at[hslot];
-            let old_hdrs = hot_group.headers[hslot].take();
-
-            hot_group.tags.0[hslot] = ctag;
-            hot_group.flags[hslot] = flag;
-            hot_group.keys[hslot] = fp;
-            hot_group.expiries[hslot] = exp;
-            hot_group.reval_at[hslot] = reval;
-            hot_group.headers[hslot] = hdrs.clone();
-            hot_group.ref_mask |= 1u64 << hslot;
-
-            // True 1:1 exchange: demote displaced valid Hot L3 entry into vacated Cold slot.
-            let old_eligible = old_tag != 0
-                && old_exp > now_epoch
-                && (old_flag & FLAG_UNAUTHORIZED) == 0
-                && (old_flag & FLAG_VALID_PASS) != 0;
-            if old_eligible {
-                cgroup.tags.0[cslot] = old_tag;
-                cgroup.flags[cslot] = old_flag & !FLAG_REVALIDATING;
-                cgroup.keys[cslot] = old_fp;
-                cgroup.expiries[cslot] = old_exp;
-                cgroup.reval_at[cslot] = old_reval;
-                cgroup.headers[cslot] = old_hdrs;
-            } else {
-                cgroup.tags.0[cslot] = 0;
-                cgroup.flags[cslot] = 0;
-                cgroup.keys[cslot] = 0;
-                cgroup.expiries[cslot] = 0;
-                cgroup.reval_at[cslot] = 0;
-            }
-            cgroup.ref_mask &= !(1u64 << cslot);
-
-            return Some(ColdPromoteResult {
-                flag,
-                reval_at: reval,
-                headers: hdrs,
-            });
-        }
-        hit_mask &= hit_mask - 1;
-    }
-
-    None
-}
-
-#[inline]
-fn probe_per_core_l3_bytes() -> usize {
-    #[cfg(target_os = "linux")]
+    pub fn lookup_and_apply<F>(&self, fp: u128, now_sec: u64, mut apply: F) -> LookupStatus
+    where
+        F: FnMut(PrehashedKey<'_>, &[u8]),
     {
-        for idx in (0..=4).rev() {
-            let level_p = format!("/sys/devices/system/cpu/cpu0/cache/index{idx}/level");
-            if let Ok(level) = std::fs::read_to_string(&level_p)
-                && level.trim() == "3"
-            {
-                let size_p = format!("/sys/devices/system/cpu/cpu0/cache/index{idx}/size");
-                let shared_p =
-                    format!("/sys/devices/system/cpu/cpu0/cache/index{idx}/shared_cpu_list");
-                if let (Ok(sz), Ok(cpus)) = (
-                    std::fs::read_to_string(&size_p),
-                    std::fs::read_to_string(&shared_p),
-                ) {
-                    let total = parse_sysfs_size(&sz);
-                    let share_cnt = count_cpulist(&cpus).max(1);
-                    if total >= 256 * 1024 {
-                        return (total / share_cnt).max(256 * 1024);
-                    }
+        let fp_lo = fp as u64;
+        let fp_hi = (fp >> 64) as u64;
+        let set_idx = (fp_lo as usize) & self.set_mask;
+        let now_rel = self.rel_sec(now_sec);
+
+        // SAFETY: `self.set_mask == self.metas.len() - 1` (power of two >= 64).
+        let meta = unsafe { self.metas.get_unchecked(set_idx) };
+        let seq1 = meta.seq.load(Ordering::Acquire);
+        if (seq1 & 1) != 0 {
+            return self.lookup_retry(fp, now_rel, apply);
+        }
+
+        let mask = u32::from(meta.tags[0].load(Ordering::Relaxed) == fp_lo)
+            | (u32::from(meta.tags[1].load(Ordering::Relaxed) == fp_lo) << 1)
+            | (u32::from(meta.tags[2].load(Ordering::Relaxed) == fp_lo) << 2)
+            | (u32::from(meta.tags[3].load(Ordering::Relaxed) == fp_lo) << 3);
+        if mask == 0 {
+            return LookupStatus::Miss;
+        }
+        let matched_way = (mask.trailing_zeros() as usize) & (WAYS - 1);
+
+        let exp_rel = meta.expires[matched_way].load(Ordering::Relaxed);
+        if exp_rel <= now_rel {
+            return LookupStatus::Miss;
+        }
+
+        // SAFETY: `(set_idx << 2) | matched_way < self.metas.len() * 4 == self.payloads.len()`.
+        let payload = unsafe { self.payloads.get_unchecked((set_idx << 2) | matched_way) };
+        let stored_hi = payload.words[0].load(Ordering::Relaxed);
+        let packed = payload.words[1].load(Ordering::Relaxed);
+        if stored_hi != fp_hi {
+            return LookupStatus::Miss;
+        }
+
+        let written_mask = payload.words[2].load(Ordering::Relaxed);
+        let stale_rel = packed as u32;
+        let headers_len = (packed >> 32) as u16;
+        let verdict = (packed >> 48) as u8;
+
+        let mut hdr_words = MaybeUninit::<[u64; 29]>::uninit();
+        let word_cnt = if headers_len > 0 && (headers_len as usize) <= MAX_INLINE_HEADERS_BYTES {
+            let n = (headers_len as usize + 7) >> 3;
+            let dst = hdr_words.as_mut_ptr().cast::<u64>();
+            let mut w = 0usize;
+            while w < n {
+                // SAFETY: `w < n <= 29`, so `dst.add(w)` is within `hdr_words` and `3 + w < 32`.
+                unsafe {
+                    dst.add(w)
+                        .write(payload.words.get_unchecked(3 + w).load(Ordering::Relaxed));
                 }
+                w += 1;
             }
-        }
-    }
-    2 * 1024 * 1024
-}
-
-#[cfg(target_os = "linux")]
-fn parse_sysfs_size(raw: &str) -> usize {
-    let s = raw.trim();
-    if let Some(kb) = s.strip_suffix('K') {
-        kb.trim().parse::<usize>().unwrap_or(0) * 1024
-    } else if let Some(mb) = s.strip_suffix('M') {
-        mb.trim().parse::<usize>().unwrap_or(0) * 1024 * 1024
-    } else {
-        s.parse::<usize>().unwrap_or(0)
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn count_cpulist(raw: &str) -> usize {
-    let mut cnt = 0usize;
-    for part in raw.trim().split(',') {
-        let p = part.trim();
-        if let Some((a, b)) = p.split_once('-') {
-            if let (Ok(s), Ok(e)) = (a.parse::<usize>(), b.parse::<usize>()) {
-                cnt += e.saturating_sub(s) + 1;
-            }
-        } else if !p.is_empty() && p.parse::<usize>().is_ok() {
-            cnt += 1;
-        }
-    }
-    cnt
-}
-
-/// Share-Nothing Per-Core Two-Tier Integer Key Cache (`Hot L3 + Cold DRAM`, 64B L1D control).
-#[repr(C, align(64))]
-pub struct ApiKeyCache {
-    boot_salt: [u8; 32],
-    lanes: Option<Box<[CoreCacheLane]>>,
-    cache_ttl_secs: u32,
-    negative_ttl_secs: u32,
-    lane_mask: u16,
-    hot_group_mask: u16,
-    cold_group_mask: u16,
-    stale_refresh_secs: u8,
-    enabled: u8,
-}
-
-const _: () = assert!(std::mem::size_of::<ApiKeyCache>() == 64);
-const _: () = assert!(std::mem::align_of::<ApiKeyCache>() == 64);
-const _: () = assert!(std::mem::size_of::<BucketGroup>() == 3264);
-const _: () = assert!(std::mem::align_of::<BucketGroup>() == 64);
-const _: () = assert!(std::mem::offset_of!(BucketGroup, tags) == 0);
-const _: () = assert!(std::mem::align_of::<CoreCacheLane>() == 64);
-const _: () = assert!(std::mem::size_of::<CoreCacheLane>().is_multiple_of(64));
-
-impl ApiKeyCache {
-    /// Constructs a hardware-sized Per-Core Two-Tier cache respecting `slots_per_core`,
-    /// L3 LLC cap (`<= 4 MiB`), Cold DRAM cap (`<= 2% RAM`, max `256 MiB`), and stale refresh policy.
-    pub fn new(
-        cache_ttl_secs: u64,
-        negative_ttl_secs: u64,
-        slots_per_core: usize,
-        enable_stale_revalidation: bool,
-    ) -> Self {
-        let cores = aurora_engine::sys::allowed_core_count();
-        let mem = aurora_engine::sys::memory_limit_bytes();
-        Self::hardware_sized(
-            cores,
-            mem,
-            cache_ttl_secs,
-            negative_ttl_secs,
-            slots_per_core,
-            enable_stale_revalidation,
-        )
-    }
-
-    pub fn hardware_sized(
-        lane_count: usize,
-        total_memory_bytes: usize,
-        cache_ttl_secs: u64,
-        negative_ttl_secs: u64,
-        slots_per_core: usize,
-        enable_stale_revalidation: bool,
-    ) -> Self {
-        let num_lanes = lane_count.clamp(1, 512).next_power_of_two();
-        let per_core_l3 = probe_per_core_l3_bytes();
-        let group_bytes = std::mem::size_of::<BucketGroup>().max(1);
-
-        let requested_groups = slots_per_core
-            .div_ceil(GROUP_WIDTH)
-            .clamp(1, 256)
-            .next_power_of_two();
-        let global_hot_cap = (MAX_HOT_L3_TOTAL_BYTES / num_lanes).max(group_bytes);
-        let hot_budget_bytes = (per_core_l3 / 16)
-            .clamp(16 * 1024, 256 * 1024)
-            .min(global_hot_cap);
-        let max_hot_groups = 1usize << (hot_budget_bytes / group_bytes).clamp(1, 64).ilog2();
-        let hot_groups = requested_groups.min(max_hot_groups).max(1);
-
-        let dram_ceiling = max_cold_dram_bytes_for(total_memory_bytes).max(group_bytes);
-        let per_core_cold_bytes = (dram_ceiling / num_lanes).max(group_bytes);
-        let raw_cold = (per_core_cold_bytes / group_bytes).clamp(1, 1024);
-        let cold_groups = 1usize << raw_cold.ilog2();
-
-        Self::with_tier_sizes(
-            num_lanes,
-            hot_groups,
-            cold_groups,
-            cache_ttl_secs,
-            negative_ttl_secs,
-            enable_stale_revalidation,
-        )
-    }
-
-    pub fn with_tier_sizes(
-        lane_count: usize,
-        hot_groups_per_core: usize,
-        cold_groups_per_core: usize,
-        cache_ttl_secs: u64,
-        negative_ttl_secs: u64,
-        enable_stale_revalidation: bool,
-    ) -> Self {
-        let mut boot_salt = [0u8; 32];
-        if SystemRandom::new().fill(&mut boot_salt).is_err() {
-            let seed = aurora_engine::clock::now_unix_nanos();
-            for (i, b) in boot_salt.iter_mut().enumerate() {
-                *b = ((seed >> ((i & 7) * 8)) as u8) ^ ((i as u8).wrapping_mul(0x9E));
-            }
-        }
-
-        let pos_ttl = cache_ttl_secs.min(u32::MAX as u64) as u32;
-        let neg_ttl = negative_ttl_secs.min(u32::MAX as u64) as u32;
-        let stale_secs = if enable_stale_revalidation {
-            compute_stale_refresh_secs(pos_ttl as u64) as u8
+            n
         } else {
             0
         };
 
-        if pos_ttl == 0 && neg_ttl == 0 {
-            return Self {
-                boot_salt,
-                lanes: None,
-                cache_ttl_secs: 0,
-                negative_ttl_secs: 0,
-                lane_mask: 0,
-                hot_group_mask: 0,
-                cold_group_mask: 0,
-                stale_refresh_secs: 0,
-                enabled: 0,
-            };
+        fence(Ordering::Acquire);
+        if meta.seq.load(Ordering::Relaxed) != seq1 {
+            return self.lookup_retry(fp, now_rel, apply);
         }
 
-        let num_lanes = lane_count.clamp(1, 512).next_power_of_two();
-        let hot_groups = hot_groups_per_core.clamp(1, 256).next_power_of_two();
-        let cold_groups = if cold_groups_per_core == 0 {
-            0usize
-        } else {
-            cold_groups_per_core.clamp(1, 1024).next_power_of_two()
-        };
-
-        let mut lanes = Vec::with_capacity(num_lanes);
-        for _ in 0..num_lanes {
-            lanes.push(CoreCacheLane::new(hot_groups as u16, cold_groups as u16));
-        }
-
-        Self {
-            boot_salt,
-            lanes: Some(lanes.into_boxed_slice()),
-            cache_ttl_secs: pos_ttl,
-            negative_ttl_secs: neg_ttl,
-            lane_mask: (num_lanes - 1) as u16,
-            hot_group_mask: (hot_groups - 1) as u16,
-            cold_group_mask: cold_groups.saturating_sub(1) as u16,
-            stale_refresh_secs: stale_secs,
-            enabled: 1,
-        }
-    }
-
-    #[inline(always)]
-    pub const fn is_enabled(&self) -> bool {
-        self.enabled != 0
-    }
-
-    #[inline(always)]
-    pub const fn positive_ttl_secs(&self) -> u64 {
-        self.cache_ttl_secs as u64
-    }
-
-    #[inline(always)]
-    pub fn current_lane_idx(&self) -> usize {
-        current_worker_lane() & (self.lane_mask as usize)
-    }
-
-    /// Prefetches the 64B `ApiKeyCache` control header into L1D (`_MM_HINT_T0` / `prfm`).
-    #[inline(always)]
-    pub fn prefetch_control_header(&self) {
-        prefetch_bucket_l3(self as *const Self as *const u8);
-    }
-
-    /// Computes process-salted 128-bit integer cache key and 7-bit SIMD tag (`1..=127`).
-    #[inline]
-    pub fn hash_key(&self, raw: &[u8]) -> (u128, u8) {
-        hash_key_salted(&self.boot_salt, raw)
-    }
-
-    /// Prefetches the target core's Hot L3 `BucketGroup` tag cache line prior to lookup.
-    #[inline(always)]
-    pub fn prefetch_bucket_on_lane(&self, lane_idx: usize, fp: u128) {
-        let Some(lanes) = self.lanes.as_deref() else {
-            return;
-        };
-        let lane = &lanes[lane_idx & (self.lane_mask as usize)];
-        let base = lane.hot_base.load(Ordering::Relaxed);
-        if !base.is_null() {
-            let gidx = (fp as usize) & (self.hot_group_mask as usize);
-            // SAFETY: `gidx < lane.hot_groups_per_core`, verified during lane initialization.
-            let target = unsafe { base.add(gidx) };
-            prefetch_bucket_l3(target as *const u8);
+        match verdict {
+            VERDICT_ALLOW => {
+                let effective_mask = if headers_len == 0 {
+                    written_mask
+                } else if headers_len == OVERFLOW_HEADERS_LEN {
+                    self.apply_overflow(fp, &mut apply)
+                } else {
+                    // SAFETY: First `word_cnt` words (`>= headers_len` bytes) were initialized above.
+                    unsafe {
+                        decode_inline_headers_ptr(
+                            hdr_words.as_ptr().cast::<u64>(),
+                            word_cnt,
+                            headers_len as usize,
+                            &mut apply,
+                        );
+                    }
+                    written_mask
+                };
+                if stale_rel > 0 && now_rel >= stale_rel {
+                    LookupStatus::Stale {
+                        written_mask: effective_mask,
+                        way: matched_way as u8,
+                    }
+                } else {
+                    LookupStatus::Hit {
+                        written_mask: effective_mask,
+                    }
+                }
+            }
+            VERDICT_UNAUTHORIZED => LookupStatus::Unauthorized,
+            _ => LookupStatus::Miss,
         }
     }
 
-    /// Looks up `(fp, tag7)` on the current worker core's L3 + Cold DRAM tiers using purely
-    /// integer comparisons (`tag7` SIMD scan + `u128` equality) and executes `apply` on hit.
-    #[inline]
-    pub fn lookup_and_apply<F>(
-        &self,
-        fp: u128,
-        tag7: u8,
-        now_epoch: u64,
-        apply: F,
-    ) -> CacheLookupKind
+    #[cold]
+    #[inline(never)]
+    fn lookup_retry<F>(&self, fp: u128, now_rel: u32, mut apply: F) -> LookupStatus
     where
-        F: FnOnce(&[(HeaderKey, HeaderValue)]),
+        F: FnMut(PrehashedKey<'_>, &[u8]),
     {
-        self.lookup_and_apply_on_lane(self.current_lane_idx(), fp, tag7, now_epoch, apply)
-    }
+        let fp_lo = fp as u64;
+        let fp_hi = (fp >> 64) as u64;
+        let set_idx = (fp_lo as usize) & self.set_mask;
+        // SAFETY: `self.set_mask == self.metas.len() - 1`.
+        let meta = unsafe { self.metas.get_unchecked(set_idx) };
 
-    /// Looks up `(fp, tag7)` on an already-resolved `lane_idx` to avoid duplicate TLS resolution.
-    #[inline]
-    pub fn lookup_and_apply_on_lane<F>(
-        &self,
-        lane_idx: usize,
-        fp: u128,
-        tag7: u8,
-        now_epoch: u64,
-        apply: F,
-    ) -> CacheLookupKind
-    where
-        F: FnOnce(&[(HeaderKey, HeaderValue)]),
-    {
-        if self.enabled == 0 {
-            return CacheLookupKind::Miss;
-        }
-        let Some(lanes) = self.lanes.as_deref() else {
-            return CacheLookupKind::Miss;
-        };
-        let lane = &lanes[lane_idx & (self.lane_mask as usize)];
-        let Some(mut guard) = lane.acquire_if_init() else {
-            return CacheLookupKind::Miss;
-        };
+        for _ in 0..4 {
+            let seq1 = meta.seq.load(Ordering::Acquire);
+            if (seq1 & 1) != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let mask = u32::from(meta.tags[0].load(Ordering::Relaxed) == fp_lo)
+                | (u32::from(meta.tags[1].load(Ordering::Relaxed) == fp_lo) << 1)
+                | (u32::from(meta.tags[2].load(Ordering::Relaxed) == fp_lo) << 2)
+                | (u32::from(meta.tags[3].load(Ordering::Relaxed) == fp_lo) << 3);
+            if mask == 0 {
+                return LookupStatus::Miss;
+            }
+            let way = (mask.trailing_zeros() as usize) & (WAYS - 1);
+            let exp_rel = meta.expires[way].load(Ordering::Relaxed);
+            if exp_rel <= now_rel {
+                return LookupStatus::Miss;
+            }
+            // SAFETY: `(set_idx << 2) | way < self.payloads.len()`.
+            let payload = unsafe { self.payloads.get_unchecked((set_idx << 2) | way) };
+            let stored_hi = payload.words[0].load(Ordering::Relaxed);
+            let packed = payload.words[1].load(Ordering::Relaxed);
+            if stored_hi != fp_hi {
+                return LookupStatus::Miss;
+            }
+            let written_mask = payload.words[2].load(Ordering::Relaxed);
+            let stale_rel = packed as u32;
+            let headers_len = (packed >> 32) as u16;
+            let verdict = (packed >> 48) as u8;
 
-        let gidx = (fp as usize) & (self.hot_group_mask as usize);
-        let mut stale_evict = false;
-
-        let hot_hit = {
-            let Some(hot_groups) = guard.hot.as_deref_mut() else {
-                return CacheLookupKind::Miss;
+            let mut hdr_words = MaybeUninit::<[u64; 29]>::uninit();
+            let word_cnt = if headers_len > 0 && (headers_len as usize) <= MAX_INLINE_HEADERS_BYTES {
+                let n = (headers_len as usize + 7) >> 3;
+                let dst = hdr_words.as_mut_ptr().cast::<u64>();
+                for w in 0..n {
+                    // SAFETY: `w < n <= 29`.
+                    unsafe {
+                        dst.add(w)
+                            .write(payload.words.get_unchecked(3 + w).load(Ordering::Relaxed));
+                    }
+                }
+                n
+            } else {
+                0
             };
-            let group = &mut hot_groups[gidx];
-            let mut hit_mask = match_tag7_mask64(&group.tags, tag7);
-            let mut res: Option<(CacheLookupKind, Option<SharedInjectedHeaders>)> = None;
 
-            while hit_mask != 0 {
-                let idx = hit_mask.trailing_zeros() as usize;
-                if group.keys[idx] == fp {
-                    let exp = group.expiries[idx];
-                    if exp > now_epoch {
-                        let flag = group.flags[idx];
-                        group.ref_mask |= 1u64 << idx;
-                        if (flag & FLAG_VALID_PASS) != 0 {
-                            let kind = if self.stale_refresh_secs > 0
-                                && now_epoch >= group.reval_at[idx]
-                            {
-                                CacheLookupKind::Stale
-                            } else {
-                                CacheLookupKind::Hit
-                            };
-                            res = Some((kind, group.headers[idx].clone()));
-                        } else if (flag & FLAG_UNAUTHORIZED) != 0 {
-                            res = Some((CacheLookupKind::Unauthorized, None));
+            fence(Ordering::Acquire);
+            if meta.seq.load(Ordering::Relaxed) != seq1 {
+                continue;
+            }
+
+            return match verdict {
+                VERDICT_ALLOW => {
+                    let effective_mask = if headers_len == 0 {
+                        written_mask
+                    } else if headers_len == OVERFLOW_HEADERS_LEN {
+                        self.apply_overflow(fp, &mut apply)
+                    } else {
+                        // SAFETY: First `word_cnt` words were initialized above.
+                        unsafe {
+                            decode_inline_headers_ptr(
+                                hdr_words.as_ptr().cast::<u64>(),
+                                word_cnt,
+                                headers_len as usize,
+                                &mut apply,
+                            );
+                        }
+                        written_mask
+                    };
+                    if stale_rel > 0 && now_rel >= stale_rel {
+                        LookupStatus::Stale {
+                            written_mask: effective_mask,
+                            way: way as u8,
                         }
                     } else {
-                        // Purge expired slot greedily.
-                        group.tags.0[idx] = 0;
-                        group.flags[idx] = 0;
-                        group.keys[idx] = 0;
-                        group.expiries[idx] = 0;
-                        group.reval_at[idx] = 0;
-                        group.headers[idx] = None;
-                        group.ref_mask &= !(1u64 << idx);
-                        stale_evict = true;
+                        LookupStatus::Hit {
+                            written_mask: effective_mask,
+                        }
                     }
-                    break;
                 }
-                hit_mask &= hit_mask - 1;
-            }
-            res
-        };
-
-        if let Some((kind, hdr_opt)) = hot_hit {
-            drop(guard);
-            if let Some(hdrs) = hdr_opt {
-                apply(&hdrs);
-            }
-            return kind;
-        }
-
-        if stale_evict {
-            drop(guard);
-            return CacheLookupKind::Miss;
-        }
-
-        let cold_promoted = {
-            let LaneBuckets { hot, cold } = &mut *guard;
-            match (hot.as_deref_mut(), cold.as_deref_mut()) {
-                (Some(hot_groups), Some(cold_groups)) => lookup_and_promote_cold(
-                    &mut hot_groups[gidx],
-                    cold_groups,
-                    self.cold_group_mask,
-                    fp,
-                    tag7,
-                    now_epoch,
-                ),
-                _ => None,
-            }
-        };
-
-        drop(guard);
-
-        if let Some(promoted) = cold_promoted
-            && (promoted.flag & FLAG_VALID_PASS) != 0
-        {
-            if let Some(hdrs) = promoted.headers {
-                apply(&hdrs);
-            }
-            if self.stale_refresh_secs > 0 && now_epoch >= promoted.reval_at {
-                return CacheLookupKind::Stale;
-            }
-            return CacheLookupKind::Hit;
-        }
-
-        CacheLookupKind::Miss
-    }
-
-    /// Atomically claims stale revalidation ownership (`FLAG_REVALIDATING`) so only 1 Shadow task runs.
-    #[inline]
-    pub fn mark_revalidating(&self, fp: u128, tag7: u8, now_epoch: u64) -> bool {
-        self.mark_revalidating_on_lane(self.current_lane_idx(), fp, tag7, now_epoch)
-    }
-
-    /// Atomically claims stale revalidation ownership on an explicit `lane_idx`.
-    #[inline]
-    pub fn mark_revalidating_on_lane(
-        &self,
-        lane_idx: usize,
-        fp: u128,
-        tag7: u8,
-        now_epoch: u64,
-    ) -> bool {
-        if self.enabled == 0 || self.stale_refresh_secs == 0 {
-            return false;
-        }
-        let Some(lanes) = self.lanes.as_deref() else {
-            return false;
-        };
-        let lane = &lanes[lane_idx & (self.lane_mask as usize)];
-        let Some(mut guard) = lane.acquire_if_init() else {
-            return false;
-        };
-        let Some(hot_groups) = guard.hot.as_deref_mut() else {
-            return false;
-        };
-        let group = &mut hot_groups[(fp as usize) & (self.hot_group_mask as usize)];
-        let mut hit_mask = match_tag7_mask64(&group.tags, tag7);
-        while hit_mask != 0 {
-            let idx = hit_mask.trailing_zeros() as usize;
-            if group.keys[idx] == fp && group.expiries[idx] > now_epoch {
-                if (group.flags[idx] & FLAG_REVALIDATING) != 0 {
-                    return false;
-                }
-                group.flags[idx] |= FLAG_REVALIDATING;
-                return true;
-            }
-            hit_mask &= hit_mask - 1;
-        }
-        false
-    }
-
-    /// Clears `FLAG_REVALIDATING` when shadow revalidation fails or is aborted.
-    #[inline]
-    pub fn finish_revalidation_on_lane(&self, lane_idx: usize, fp: u128, tag7: u8) {
-        let Some(lanes) = self.lanes.as_deref() else {
-            return;
-        };
-        let lane = &lanes[lane_idx & (self.lane_mask as usize)];
-        let Some(mut guard) = lane.acquire_if_init() else {
-            return;
-        };
-        let Some(hot_groups) = guard.hot.as_deref_mut() else {
-            return;
-        };
-        let group = &mut hot_groups[(fp as usize) & (self.hot_group_mask as usize)];
-        let mut hit_mask = match_tag7_mask64(&group.tags, tag7);
-        while hit_mask != 0 {
-            let idx = hit_mask.trailing_zeros() as usize;
-            if group.keys[idx] == fp {
-                group.flags[idx] &= !FLAG_REVALIDATING;
-                break;
-            }
-            hit_mask &= hit_mask - 1;
-        }
-    }
-
-    /// Commits a [`ColdOutcome`] onto the calling worker's cache lane.
-    #[inline]
-    pub fn commit_outcome(
-        &self,
-        fp: u128,
-        tag7: u8,
-        record_exp: Option<u64>,
-        outcome: &ColdOutcome,
-        now_epoch: u64,
-    ) {
-        self.commit_outcome_on_lane(
-            self.current_lane_idx(),
-            fp,
-            tag7,
-            record_exp,
-            outcome,
-            now_epoch,
-        );
-    }
-
-    /// Commits a [`ColdOutcome`] onto an explicit `lane_idx` (e.g. origin core from Shadow task).
-    pub fn commit_outcome_on_lane(
-        &self,
-        lane_idx: usize,
-        fp: u128,
-        tag7: u8,
-        record_exp: Option<u64>,
-        outcome: &ColdOutcome,
-        now_epoch: u64,
-    ) {
-        if self.enabled == 0 {
-            return;
-        }
-        let Some(lanes) = self.lanes.as_deref() else {
-            return;
-        };
-
-        let (tag_byte, flag_byte, ttl_secs, headers) = match outcome {
-            ColdOutcome::Allow(hdrs) => {
-                if self.cache_ttl_secs == 0 {
-                    return;
-                }
-                let max_exp = now_epoch.saturating_add(self.cache_ttl_secs as u64);
-                let eff_exp = match record_exp.filter(|&e| e > 0) {
-                    Some(e) if e <= now_epoch => return,
-                    Some(e) => max_exp.min(e),
-                    None => max_exp,
-                };
-                let eff_ttl = eff_exp - now_epoch;
-                (tag7 & TAG_HASH_MASK, FLAG_VALID_PASS, eff_ttl, hdrs.clone())
-            }
-            ColdOutcome::Unauthorized => {
-                if self.negative_ttl_secs == 0 {
-                    return;
-                }
-                (
-                    (tag7 & TAG_HASH_MASK) | TAG_REJECT_BIT,
-                    FLAG_UNAUTHORIZED,
-                    self.negative_ttl_secs as u64,
-                    None,
-                )
-            }
-            ColdOutcome::Unavailable => {
-                self.finish_revalidation_on_lane(lane_idx, fp, tag7);
-                return;
-            }
-        };
-
-        let exp = now_epoch.saturating_add(ttl_secs);
-        let reval_at = if flag_byte == FLAG_VALID_PASS && self.stale_refresh_secs > 0 {
-            exp.saturating_sub(self.stale_refresh_secs as u64)
-        } else {
-            u64::MAX
-        };
-
-        let lane = &lanes[lane_idx & (self.lane_mask as usize)];
-        let mut guard = lane.acquire_or_init();
-        let gidx = (fp as usize) & (self.hot_group_mask as usize);
-
-        let (dropped_opt, demote_out) = {
-            let LaneBuckets { hot, cold } = &mut *guard;
-            let Some(hot_groups) = hot.as_deref_mut() else {
-                return;
+                VERDICT_UNAUTHORIZED => LookupStatus::Unauthorized,
+                _ => LookupStatus::Miss,
             };
-            let group = &mut hot_groups[gidx];
-            let slot = group.select_slot(fp, tag7, now_epoch);
+        }
+        LookupStatus::Miss
+    }
 
-            let old_tag = group.tags.0[slot];
-            let old_flag = group.flags[slot];
-            let old_fp = group.keys[slot];
-            let old_exp = group.expiries[slot];
-            let old_reval = group.reval_at[slot];
-            let old_hdrs = group.headers[slot].take();
+    #[cold]
+    #[inline(never)]
+    fn apply_overflow<F>(&self, fp: u128, apply: &mut F) -> u64
+    where
+        F: FnMut(PrehashedKey<'_>, &[u8]),
+    {
+        let guard = self.overflow.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((written_mask, hdrs)) = guard.get(&fp) else {
+            return 0;
+        };
+        for (hk, val) in hdrs.iter() {
+            apply(
+                PrehashedKey {
+                    name: hk.as_bytes(),
+                    hash64: hk.hash64,
+                },
+                val,
+            );
+        }
+        *written_mask
+    }
 
-            group.tags.0[slot] = tag_byte;
-            group.flags[slot] = flag_byte;
-            group.keys[slot] = fp;
-            group.expiries[slot] = exp;
-            group.reval_at[slot] = reval_at;
-            group.headers[slot] = headers;
-            group.ref_mask |= 1u64 << slot;
+    #[inline]
+    pub fn try_claim_revalidation(&self, fp: u128, way: u8) -> bool {
+        let set_idx = (fp as usize) & self.set_mask;
+        let bit = 1u32 << (way & 3);
+        // SAFETY: `self.set_mask == self.metas.len() - 1`.
+        let prev = unsafe { self.metas.get_unchecked(set_idx) }
+            .reval_mask
+            .fetch_or(bit, Ordering::AcqRel);
+        (prev & bit) == 0
+    }
 
-            if old_fp == fp {
-                (old_hdrs, None)
-            } else {
-                let victim = DisplacedSlot {
-                    tag: old_tag,
-                    flag: old_flag,
-                    fp: old_fp,
-                    exp: old_exp,
-                    reval_at: old_reval,
-                    headers: old_hdrs,
-                };
-                match try_demote_victim_if_valid(
-                    cold,
-                    lane.cold_groups_per_core,
-                    self.cold_group_mask,
-                    victim,
-                    now_epoch,
-                ) {
-                    DemoteOutcome::Done(d) => (d, None),
-                    DemoteOutcome::NeedColdAlloc(v) => (None, Some(v)),
-                }
+    #[inline]
+    pub fn finish_revalidation(&self, fp: u128, way: u8) {
+        let set_idx = (fp as usize) & self.set_mask;
+        let bit = 1u32 << (way & 3);
+        // SAFETY: `self.set_mask == self.metas.len() - 1`.
+        unsafe { self.metas.get_unchecked(set_idx) }
+            .reval_mask
+            .fetch_and(!bit, Ordering::Release);
+    }
+
+    pub fn insert_allow(
+        &self,
+        fp: u128,
+        now_sec: u64,
+        key_exp: Option<u64>,
+        written_mask: u64,
+        headers: Option<&[InjectedHeaderPair]>,
+        enable_swr: bool,
+    ) {
+        let mut ttl = self.positive_ttl;
+        if let Some(exp) = key_exp {
+            if exp <= now_sec {
+                return;
             }
+            ttl = ttl.min(exp - now_sec);
+        }
+        if ttl == 0 {
+            return;
+        }
+        let now_rel = self.rel_sec(now_sec);
+        let exp_rel = now_rel.saturating_add(ttl.min(u32::MAX as u64) as u32);
+        let stale_rel = if enable_swr {
+            let swr_delta = ((ttl * 4) / 5).max(1);
+            now_rel.saturating_add(swr_delta.min(u32::MAX as u64) as u32)
+        } else {
+            0
         };
 
-        drop(guard);
-        drop(dropped_opt);
+        let mut inline_buf = [0u8; MAX_INLINE_HEADERS_BYTES];
+        let headers_len = match headers {
+            None | Some([]) => 0u16,
+            Some(slice) => match encode_inline_headers(slice, &mut inline_buf) {
+                Some(len) => len as u16,
+                None => {
+                    let shared: SharedInjectedHeaders = slice.to_vec().into();
+                    let mut guard = self.overflow.lock().unwrap_or_else(|e| e.into_inner());
+                    if guard.len() >= OVERFLOW_MAX_ENTRIES && !guard.contains_key(&fp) {
+                        guard.clear();
+                    }
+                    guard.insert(fp, (written_mask, shared));
+                    OVERFLOW_HEADERS_LEN
+                }
+            },
+        };
 
-        if let Some(victim) = demote_out {
-            finish_deferred_cold_demote(lane, self.cold_group_mask, victim, now_epoch);
+        self.write_entry_spec(EntryWrite {
+            fp,
+            now_rel,
+            exp_rel,
+            stale_rel,
+            verdict: VERDICT_ALLOW,
+            written_mask,
+            headers_len,
+            inline_buf: &inline_buf,
+        });
+    }
+
+    pub fn insert_negative(&self, fp: u128, now_sec: u64) {
+        if self.negative_ttl == 0 {
+            return;
         }
+        let now_rel = self.rel_sec(now_sec);
+        let exp_rel = now_rel.saturating_add(self.negative_ttl.min(u32::MAX as u64) as u32);
+        self.write_entry_spec(EntryWrite {
+            fp,
+            now_rel,
+            exp_rel,
+            stale_rel: 0,
+            verdict: VERDICT_UNAUTHORIZED,
+            written_mask: 0,
+            headers_len: 0,
+            inline_buf: &[0u8; MAX_INLINE_HEADERS_BYTES],
+        });
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::Arc;
+struct EntryWrite<'a> {
+    fp: u128,
+    now_rel: u32,
+    exp_rel: u32,
+    stale_rel: u32,
+    verdict: u8,
+    written_mask: u64,
+    headers_len: u16,
+    inline_buf: &'a [u8; MAX_INLINE_HEADERS_BYTES],
+}
 
-    #[test]
-    fn test_cache_hit_negative_anti_spray_and_stale() {
-        let cache = ApiKeyCache::with_tier_sizes(2, 1, 1, 10, 5, true);
-        let (fp, tag7) = cache.hash_key(b"secret-key-1");
-        let now = 1_000_000;
+impl ApiKeyCache {
+    fn write_entry_spec(&self, spec: EntryWrite<'_>) {
+        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let fp_lo = spec.fp as u64;
+        let fp_hi = (spec.fp >> 64) as u64;
+        let set_idx = (fp_lo as usize) & self.set_mask;
+        // SAFETY: `self.set_mask == self.metas.len() - 1`.
+        let meta = unsafe { self.metas.get_unchecked(set_idx) };
 
-        let hdr_key = HeaderKey::from_static("x-tenant-id");
-        let hdrs: SharedInjectedHeaders =
-            Arc::from(vec![(hdr_key.clone(), HeaderValue::from_static("acme"))]);
+        let mut target_way = None;
+        for w in 0..WAYS {
+            if meta.tags[w].load(Ordering::Relaxed) == fp_lo {
+                target_way = Some(w);
+                break;
+            }
+        }
+        let way = match target_way {
+            Some(w) => w,
+            None => {
+                let mut empty_or_exp = None;
+                for w in 0..WAYS {
+                    let exp = meta.expires[w].load(Ordering::Relaxed);
+                    if exp == 0 || exp <= spec.now_rel {
+                        empty_or_exp = Some(w);
+                        break;
+                    }
+                }
+                match empty_or_exp {
+                    Some(w) => w,
+                    None => {
+                        let hand = (meta.clock_hand.load(Ordering::Relaxed) as usize) & (WAYS - 1);
+                        meta.clock_hand
+                            .store(((hand + 1) & (WAYS - 1)) as u8, Ordering::Relaxed);
+                        hand
+                    }
+                }
+            }
+        };
 
-        assert_eq!(
-            cache.lookup_and_apply(fp, tag7, now, |_| {}),
-            CacheLookupKind::Miss
-        );
+        let prev_seq = meta.seq.load(Ordering::Relaxed);
+        meta.seq.store(prev_seq.wrapping_add(1), Ordering::Release);
+        fence(Ordering::Release);
 
-        cache.commit_outcome(fp, tag7, None, &ColdOutcome::Allow(Some(hdrs)), now);
+        meta.tags[way].store(fp_lo, Ordering::Relaxed);
+        meta.expires[way].store(spec.exp_rel, Ordering::Relaxed);
 
-        let mut seen = None;
-        let k = cache.lookup_and_apply(fp, tag7, now + 5, |pairs| {
-            seen = Some(pairs[0].1.to_str().unwrap().to_string());
-        });
-        assert_eq!(k, CacheLookupKind::Hit);
-        assert_eq!(seen.as_deref(), Some("acme"));
+        // SAFETY: `(set_idx << 2) | way < self.payloads.len()`.
+        let payload = unsafe { self.payloads.get_unchecked((set_idx << 2) | way) };
+        let packed = (spec.stale_rel as u64)
+            | ((spec.headers_len as u64) << 32)
+            | ((spec.verdict as u64) << 48);
+        payload.words[0].store(fp_hi, Ordering::Relaxed);
+        payload.words[1].store(packed, Ordering::Relaxed);
+        payload.words[2].store(spec.written_mask, Ordering::Relaxed);
 
-        // Stale window (`10%` of 10s = 3s min -> reval_at = now + 7).
-        assert_eq!(
-            cache.lookup_and_apply(fp, tag7, now + 8, |_| {}),
-            CacheLookupKind::Stale
-        );
-        assert!(cache.mark_revalidating(fp, tag7, now + 8));
-        assert!(!cache.mark_revalidating(fp, tag7, now + 8));
+        if spec.headers_len > 0 && (spec.headers_len as usize) <= MAX_INLINE_HEADERS_BYTES {
+            let word_cnt = (spec.headers_len as usize + 7) >> 3;
+            for w in 0..word_cnt {
+                let off = w * 8;
+                let mut tmp = [0u8; 8];
+                let copy_len = (spec.headers_len as usize).saturating_sub(off).min(8);
+                tmp[..copy_len].copy_from_slice(&spec.inline_buf[off..off + copy_len]);
+                payload.words[3 + w].store(u64::from_le_bytes(tmp), Ordering::Relaxed);
+            }
+        }
 
-        // Expired past TTL.
-        assert_eq!(
-            cache.lookup_and_apply(fp, tag7, now + 11, |_| {}),
-            CacheLookupKind::Miss
-        );
-
-        // Negative cache hit.
-        let (bad_fp, bad_tag) = cache.hash_key(b"bad-key");
-        cache.commit_outcome(bad_fp, bad_tag, None, &ColdOutcome::Unauthorized, now);
-        assert_eq!(
-            cache.lookup_and_apply(bad_fp, bad_tag, now + 2, |_| {}),
-            CacheLookupKind::Unauthorized
-        );
+        meta.reval_mask
+            .fetch_and(!(1u32 << (way & 3)), Ordering::Relaxed);
+        meta.seq.store(prev_seq.wrapping_add(2), Ordering::Release);
     }
+}
+
+fn encode_inline_headers(
+    headers: &[InjectedHeaderPair],
+    out: &mut [u8; MAX_INLINE_HEADERS_BYTES],
+) -> Option<usize> {
+    let mut pos = 0usize;
+    for (hk, val) in headers {
+        let name = hk.as_bytes();
+        if name.is_empty() || name.len() > u8::MAX as usize || val.len() > u16::MAX as usize {
+            return None;
+        }
+        let need = 11 + name.len() + val.len();
+        if pos + need > out.len() {
+            return None;
+        }
+        out[pos] = name.len() as u8;
+        let vl = (val.len() as u16).to_le_bytes();
+        out[pos + 1] = vl[0];
+        out[pos + 2] = vl[1];
+        out[pos + 3..pos + 11].copy_from_slice(&hk.hash64.to_le_bytes());
+        out[pos + 11..pos + 11 + name.len()].copy_from_slice(name);
+        out[pos + 11 + name.len()..pos + need].copy_from_slice(val);
+        pos += need;
+    }
+    Some(pos)
+}
+
+#[inline]
+unsafe fn decode_inline_headers_ptr<F>(
+    words_ptr: *const u64,
+    word_cnt: usize,
+    total_len: usize,
+    apply: &mut F,
+) where
+    F: FnMut(PrehashedKey<'_>, &[u8]),
+{
+    let byte_cap = word_cnt * 8;
+    let len = total_len.min(byte_cap);
+    // SAFETY: Caller initialized at least `word_cnt` `u64` words (`>= len` bytes).
+    let buf = unsafe { std::slice::from_raw_parts(words_ptr.cast::<u8>(), len) };
+    let mut pos = 0usize;
+    while pos + 11 <= len {
+        // SAFETY: `pos + 11 <= len == buf.len()`.
+        let (nlen, vlen, hash64) = unsafe {
+            let p = buf.as_ptr().add(pos);
+            let nlen = *p as usize;
+            let vlen = u16::from_le_bytes([*p.add(1), *p.add(2)]) as usize;
+            let hash64 = std::ptr::read_unaligned(p.add(3).cast::<u64>()).to_le();
+            (nlen, vlen, hash64)
+        };
+        let name_start = pos + 11;
+        let val_start = name_start + nlen;
+        let end = val_start + vlen;
+        if end > len {
+            break;
+        }
+        // SAFETY: `name_start <= val_start <= end <= len == buf.len()`.
+        let (name, val) = unsafe {
+            (
+                buf.get_unchecked(name_start..val_start),
+                buf.get_unchecked(val_start..end),
+            )
+        };
+        apply(PrehashedKey { name, hash64 }, val);
+        pos = end;
+    }
+}
+
+#[inline(always)]
+fn sipround(v0: &mut u64, v1: &mut u64, v2: &mut u64, v3: &mut u64) {
+    *v0 = v0.wrapping_add(*v1);
+    *v1 = v1.rotate_left(13);
+    *v1 ^= *v0;
+    *v0 = v0.rotate_left(32);
+    *v2 = v2.wrapping_add(*v3);
+    *v3 = v3.rotate_left(16);
+    *v3 ^= *v2;
+    *v0 = v0.wrapping_add(*v3);
+    *v3 = v3.rotate_left(21);
+    *v3 ^= *v0;
+    *v2 = v2.wrapping_add(*v1);
+    *v1 = v1.rotate_left(17);
+    *v1 ^= *v2;
+    *v2 = v2.rotate_left(32);
+}
+
+#[inline]
+pub(crate) fn siphash24_128(k0: u64, k1: u64, data: &[u8]) -> u128 {
+    let mut v0 = 0x736f_6d65_7073_6575u64 ^ k0;
+    let mut v1 = (0x646f_7261_6e64_6f6du64 ^ k1) ^ 0xee;
+    let mut v2 = 0x6c79_6765_6e65_7261u64 ^ k0;
+    let mut v3 = 0x7465_6462_7974_6573u64 ^ k1;
+
+    let (chunks, rem) = data.as_chunks::<8>();
+    for chunk in chunks {
+        let m = u64::from_le_bytes(*chunk);
+        v3 ^= m;
+        sipround(&mut v0, &mut v1, &mut v2, &mut v3);
+        sipround(&mut v0, &mut v1, &mut v2, &mut v3);
+        v0 ^= m;
+    }
+
+    let mut b = ((data.len() as u64) & 0xff) << 56;
+    let rlen = rem.len();
+    if rlen >= 4 {
+        b |= u32::from_le_bytes([rem[0], rem[1], rem[2], rem[3]]) as u64;
+        if rlen >= 6 {
+            b |= (u16::from_le_bytes([rem[4], rem[5]]) as u64) << 32;
+            if rlen == 7 {
+                b |= (rem[6] as u64) << 48;
+            }
+        } else if rlen == 5 {
+            b |= (rem[4] as u64) << 32;
+        }
+    } else if rlen >= 2 {
+        b |= u16::from_le_bytes([rem[0], rem[1]]) as u64;
+        if rlen == 3 {
+            b |= (rem[2] as u64) << 16;
+        }
+    } else if rlen == 1 {
+        b |= rem[0] as u64;
+    }
+
+    v3 ^= b;
+    sipround(&mut v0, &mut v1, &mut v2, &mut v3);
+    sipround(&mut v0, &mut v1, &mut v2, &mut v3);
+    v0 ^= b;
+
+    v2 ^= 0xee;
+    for _ in 0..4 {
+        sipround(&mut v0, &mut v1, &mut v2, &mut v3);
+    }
+    let lo = v0 ^ v1 ^ v2 ^ v3;
+
+    v1 ^= 0xdd;
+    for _ in 0..4 {
+        sipround(&mut v0, &mut v1, &mut v2, &mut v3);
+    }
+    let hi = v0 ^ v1 ^ v2 ^ v3;
+
+    (lo as u128) | ((hi as u128) << 64)
 }

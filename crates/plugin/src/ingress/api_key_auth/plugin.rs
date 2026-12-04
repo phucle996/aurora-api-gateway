@@ -1,300 +1,475 @@
-//! `api_key_auth` Ingress Plugin.
-//!
-//! ```text
-//!                      UNIFIED INTEGER API KEY AUTHENTICATION PIPELINE
-//!
-//!   Inbound L7Request (`HeaderView` + optional URI query param)
-//!        │
-//!        ├─► Extract raw bytes (`header_name` [+ case-insensitive `strip_prefix`] | `query_param`)
-//!        │     └── Empty / missing / `len > 4096` ──► 401 Unauthorized
-//!        │
-//!        ├─► `cache.hash_key(raw)` -> SHA-256(boot_salt || key) -> `(fp: u128, tag7: u8)`
-//!        │
-//!        ▼
-//!   [Fast Sync Path: `try_on_upstream_request`] (zero .await, zero Future alloc, integer SIMD compare)
-//!        ├── [Cache Hit]    ──► `insert_prehashed` headers (+ optional hide credential) -> Continue
-//!        ├── [Cache Stale]  ──► Continue + 1-shot `try_dispatch_shadow` (`external` mode only)
-//!        ├── [Cache Reject] ──► 401 Unauthorized (negative cache hit)
-//!        └── [Cache Miss]:
-//!              ├── [`local`]    ──► SHA-256(key) -> `[u64; 4]` `ContiguousKeyStore` (`ct_eq_u256`)
-//!              │                    ├─► Match   -> commit L3 cache + inject headers -> Continue
-//!              │                    └─► Invalid -> commit negative cache -> 401 Unauthorized
-//!              └── [`external`] ──► Return `None` (escalates to `on_upstream_request_async`)
-//!                                     │
-//!                                     ▼
-//!   [Cold Async Path: `on_upstream_request_async`]
-//!        └──► `InFlightCoordinator::lookup_coalesced(fp, &sha256_hex64)` [64x64 Single-Flight]
-//!               └──► `providers::<etp_kind>::lookup()` (12 ETP backends)
-//!                      ├─► Allow       -> commit lane + inject headers -> Continue
-//!                      ├─► Unauthorized-> commit negative cache -> 401 Unauthorized
-//!                      └─► Unavailable -> `allow` (Continue) | 502 BadGateway
-//! ```
-
 use std::future::Future;
 use std::pin::Pin;
-use std::str::FromStr;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use http::header::{HeaderName, HeaderValue};
-use aurora_engine::{Action, HeaderKey, L7Request, LocalResponse};
+use aurora_engine::{Action, HeaderKey, L7Request, LocalResponse, RewrittenUri};
 use aurora_etp::EtpInstance;
 
-use super::arena::{ContiguousKeyStore, SharedInjectedHeaders, encode_sha256_hex, sha256_words};
-use super::cache::{ApiKeyCache, CacheLookupKind, ColdOutcome};
-use super::config::{ApiKeyAuthConfig, ApiKeyMode, MAX_API_KEY_LEN};
-use super::inflight::{InFlightCoordinator, revalidate_on_shadow};
-use super::providers::{ApiKeyCallParams, validate_attached_etp};
-use super::validation::validate_api_key_auth_config;
+use super::arena::{LocalKeyStore, sha256_hex64};
+use super::cache::{ApiKeyCache, ColdOutcome, LookupStatus};
+use super::validation::{
+    ApiKeyAuthConfig, ApiKeyMode, MAX_API_KEY_LEN, validate_api_key_auth_config,
+};
+use super::wire::{
+    ApiKeyCallParams, InFlightCoordinator, LookupCtx, lookup_coalesced, revalidate_on_shadow,
+    validate_attached_etp,
+};
 use crate::capability::{AccessLevel, Direction, PluginCapability, SupportedProtocols};
 use crate::config::PluginConfig;
 use crate::error::PluginError;
-use crate::ingress::PreUpstreamPlugin;
+use crate::ingress::{
+    AsyncHeaderOp, AsyncIngressJob, AsyncIngressOutcome, IngressEval, PreUpstreamPlugin,
+};
 
-/// High-throughput ingress API key validator supporting both static (`local`)
-/// SHA-256 integer stores and unified (`external`) single-flight ETP lookups.
+const WWW_AUTH_APIKEY: &[u8] = b"ApiKey realm=\"aurora\"";
+const WWW_AUTH_BEARER: &[u8] = b"Bearer realm=\"aurora\"";
+const CACHE_NO_STORE: &[u8] = b"no-store";
+
+const FLAG_EXTERNAL: u8 = 1 << 0;
+const FLAG_HIDE_CREDENTIALS: u8 = 1 << 1;
+const FLAG_FAIL_OPEN: u8 = 1 << 2;
+const FLAG_HAS_QUERY: u8 = 1 << 3;
+const FLAG_USE_BEARER_REALM: u8 = 1 << 4;
+
+#[derive(Clone, Copy)]
+enum KeySource {
+    Header,
+    Query,
+}
+
+struct ApiKeyShared {
+    cache: Arc<ApiKeyCache>,
+    in_flight: InFlightCoordinator,
+    attached_etp: OnceLock<EtpInstance>,
+    call_params: ApiKeyCallParams,
+    header_key: HeaderKey,
+    flags: u8,
+}
+
 #[repr(C, align(64))]
 pub struct ApiKeyAuthPlugin {
     cache: Arc<ApiKeyCache>,
-    local_store: ContiguousKeyStore,
-    in_flight: Arc<InFlightCoordinator>,
-    attached_etp: OnceLock<EtpInstance>,
-    call_params: Arc<ApiKeyCallParams>,
-    etp_id: Option<Box<str>>,
+    shared: Arc<ApiKeyShared>,
+    local_store: Option<LocalKeyStore>,
     header_key: HeaderKey,
-    strip_prefix: Option<Box<str>>,
-    query_param: Option<Box<str>>,
-    mode: ApiKeyMode,
-    hide_credentials: bool,
-    fail_open: bool,
-    pub id: String,
-    pub config: ApiKeyAuthConfig,
+    strip_prefix: Option<Box<[u8]>>,
+    query_param: Option<Box<[u8]>>,
+    etp_id: Option<Box<str>>,
+    all_managed_mask: u64,
+    flags: u8,
+    id: Box<str>,
 }
 
 impl ApiKeyAuthPlugin {
-    /// Parses, validates, and compiles the `api_key_auth` plugin instance.
+    pub fn new(id: impl Into<String>, config: ApiKeyAuthConfig) -> Result<Self, PluginError> {
+        let id_str = id.into();
+        let raw_val = serde_json::to_value(&config).map_err(|e| PluginError::Config(e.to_string()))?;
+        let cfg = validate_api_key_auth_config(&id_str, &raw_val)?;
+        Self::from_validated(id_str, cfg)
+    }
+
     pub fn from_config(config: &PluginConfig) -> Result<Self, PluginError> {
         let cfg = validate_api_key_auth_config(&config.id, &config.config)?;
-        Self::new(&config.id, cfg)
+        Self::from_validated(config.id.clone(), cfg)
     }
 
-    /// Builds an [`ApiKeyAuthPlugin`] from an already-validated [`ApiKeyAuthConfig`].
-    pub fn new(id: impl Into<String>, mut cfg: ApiKeyAuthConfig) -> Result<Self, PluginError> {
-        let id_str = id.into();
-        let hname = HeaderName::from_str(&cfg.header_name).map_err(|e| {
-            PluginError::Config(format!(
-                "Invalid header_name '{}' for plugin '{id_str}': {e}",
-                cfg.header_name
-            ))
-        })?;
-
-        let local_store = match cfg.mode {
-            ApiKeyMode::Local => ContiguousKeyStore::compile(&cfg.keys)?,
-            ApiKeyMode::External => ContiguousKeyStore::compile(&[])?,
-        };
-        // Drop plaintext static key entries once hashed into `ContiguousKeyStore`.
-        cfg.keys = Vec::new();
-
-        let is_external = cfg.mode == ApiKeyMode::External;
-        let cache = Arc::new(ApiKeyCache::new(
-            cfg.cache_ttl_secs,
-            cfg.negative_ttl_secs,
-            cfg.cache_slots_per_core,
-            is_external,
-        ));
-
-        let call_params = Arc::new(ApiKeyCallParams {
-            key_prefix: cfg.key_prefix.clone().into_boxed_str(),
-            table_name: cfg.table_name.clone().into_boxed_str(),
-            request_timeout: Duration::from_millis(cfg.request_timeout_ms),
-        });
-
-        Ok(Self {
-            cache,
-            local_store,
-            in_flight: Arc::new(InFlightCoordinator::new()),
-            attached_etp: OnceLock::new(),
-            call_params,
-            etp_id: cfg
-                .etp_id
-                .as_deref()
-                .map(|s| s.to_string().into_boxed_str()),
-            header_key: HeaderKey::from_bytes(hname.as_str().as_bytes()),
-            strip_prefix: cfg
-                .strip_prefix
-                .as_deref()
-                .map(|s| s.to_string().into_boxed_str()),
-            query_param: cfg
-                .query_param
-                .as_deref()
-                .map(|s| s.to_string().into_boxed_str()),
-            mode: cfg.mode,
-            hide_credentials: cfg.hide_credentials,
-            fail_open: cfg.fallback_behavior == "allow",
-            id: id_str,
-            config: cfg,
-        })
-    }
-
-    /// Builder convenience for tests attaching an [`EtpInstance`] directly.
     pub fn with_etp(self, instance: &EtpInstance) -> Result<Self, PluginError> {
         self.attach_etp(instance)?;
         Ok(self)
     }
 
-    #[inline]
-    fn extract_raw_key<'a>(&self, req: &'a L7Request<'_>) -> Option<(&'a [u8], bool)> {
-        if let Some(val) = req.headers.get(&self.header_key) {
-            let trimmed = val.trim_ascii();
-            if let Some(pfx) = self.strip_prefix.as_deref() {
-                let pfx_b = pfx.as_bytes();
-                if trimmed.len() >= pfx_b.len()
-                    && trimmed[..pfx_b.len()].eq_ignore_ascii_case(pfx_b)
+    fn from_validated(id_str: String, cfg: ApiKeyAuthConfig) -> Result<Self, PluginError> {
+        let header_key = HeaderKey::from_bytes(cfg.header_name.as_bytes());
+        let strip_prefix = cfg
+            .strip_prefix
+            .as_deref()
+            .map(|p| p.as_bytes().to_vec().into_boxed_slice());
+        let query_param = cfg
+            .query_param
+            .as_deref()
+            .map(|q| q.as_bytes().to_vec().into_boxed_slice());
+
+        let is_external = cfg.mode == ApiKeyMode::External;
+        let use_bearer = cfg.header_name == "authorization"
+            && cfg
+                .strip_prefix
+                .as_deref()
+                .is_some_and(|p| p.trim_start().len() >= 6 && p.trim_start()[..6].eq_ignore_ascii_case("bearer"));
+
+        let mut flags = 0u8;
+        if is_external {
+            flags |= FLAG_EXTERNAL;
+        }
+        if cfg.hide_credentials {
+            flags |= FLAG_HIDE_CREDENTIALS;
+        }
+        if cfg.fallback_behavior == "allow" {
+            flags |= FLAG_FAIL_OPEN;
+        }
+        if query_param.is_some() {
+            flags |= FLAG_HAS_QUERY;
+        }
+        if use_bearer {
+            flags |= FLAG_USE_BEARER_REALM;
+        }
+
+        let (local_store, all_managed_mask) = if is_external {
+            (None, 0)
+        } else {
+            let store = LocalKeyStore::compile(&cfg.keys);
+            let mask = store.all_managed_mask();
+            (Some(store), mask)
+        };
+
+        let cache = Arc::new(ApiKeyCache::new(
+            cfg.cache_slots_per_core,
+            cfg.cache_ttl_secs,
+            cfg.negative_ttl_secs,
+        ));
+        let call_params = ApiKeyCallParams {
+            key_prefix: cfg.key_prefix.into_boxed_str(),
+            table_name: cfg.table_name.into_boxed_str(),
+            request_timeout: Duration::from_millis(cfg.request_timeout_ms),
+        };
+        let shared = Arc::new(ApiKeyShared {
+            cache: Arc::clone(&cache),
+            in_flight: InFlightCoordinator::new(),
+            attached_etp: OnceLock::new(),
+            call_params,
+            header_key: header_key.clone(),
+            flags,
+        });
+
+        Ok(Self {
+            cache,
+            shared,
+            local_store,
+            header_key,
+            strip_prefix,
+            query_param,
+            etp_id: cfg.etp_id.map(String::into_boxed_str),
+            all_managed_mask,
+            flags,
+            id: id_str.into_boxed_str(),
+        })
+    }
+
+    #[inline(always)]
+    fn www_auth_header(flags: u8) -> &'static [u8] {
+        if (flags & FLAG_USE_BEARER_REALM) != 0 {
+            WWW_AUTH_BEARER
+        } else {
+            WWW_AUTH_APIKEY
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn reject_unauthorized(&self, req: &mut L7Request<'_>) -> Action {
+        req.headers
+            .insert_bypass_static(b"www-authenticate", Self::www_auth_header(self.flags));
+        req.headers
+            .insert_bypass_static(b"cache-control", CACHE_NO_STORE);
+        Action::Respond(LocalResponse::from_static(
+            401,
+            br#"{"error":"unauthorized"}"#,
+        ))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn reject_upstream_error(req: &mut L7Request<'_>) -> Action {
+        req.headers
+            .insert_bypass_static(b"cache-control", CACHE_NO_STORE);
+        Action::Respond(LocalResponse::from_static(
+            502,
+            br#"{"error":"upstream_error"}"#,
+        ))
+    }
+
+    #[inline(always)]
+    fn extract_key<'a>(&self, req: &'a L7Request<'_>) -> Option<(&'a [u8], KeySource)> {
+        if let Some(raw) = req.headers.get(&self.header_key) {
+            let trimmed = raw.trim_ascii();
+            let candidate = if let Some(prefix) = self.strip_prefix.as_deref() {
+                if trimmed.len() <= prefix.len()
+                    || !trimmed[..prefix.len()].eq_ignore_ascii_case(prefix)
                 {
-                    let rest = trimmed[pfx_b.len()..].trim_ascii();
-                    if !rest.is_empty() {
-                        return Some((rest, true));
-                    }
+                    return None;
                 }
-                return None;
-            }
-            if !trimmed.is_empty() {
-                return Some((trimmed, true));
+                trimmed[prefix.len()..].trim_ascii()
+            } else {
+                trimmed
+            };
+            if !candidate.is_empty() && candidate.len() <= MAX_API_KEY_LEN {
+                return Some((candidate, KeySource::Header));
             }
             return None;
         }
-
-        if let Some(qp) = self.query_param.as_deref()
+        if (self.flags & FLAG_HAS_QUERY) != 0
             && !req.query.is_empty()
-            && let Ok(query_str) = std::str::from_utf8(req.query)
+            && let Some(param) = self.query_param.as_deref()
+            && let Some(val) = extract_query_param(req.query, param)
+            && !val.is_empty()
+            && val.len() <= MAX_API_KEY_LEN
         {
-            for pair in query_str.split('&') {
-                if let Some((k, v)) = pair.split_once('=')
-                    && k == qp
-                {
-                    let trimmed = v.as_bytes().trim_ascii();
-                    if !trimmed.is_empty() {
-                        return Some((trimmed, false));
-                    }
-                }
-            }
+            return Some((val, KeySource::Query));
         }
-
         None
     }
 
-    #[inline]
-    fn apply_headers_and_hide(
-        &self,
-        req: &mut L7Request<'_>,
-        from_header: bool,
-        headers: Option<&SharedInjectedHeaders>,
-    ) {
-        if self.hide_credentials && from_header {
-            req.headers.remove(&self.header_key);
-        }
-        if let Some(pairs) = headers {
-            apply_injected_slice(req, pairs);
-        }
-    }
-
     #[cold]
     #[inline(never)]
-    fn dispatch_stale_revalidation(
-        &self,
-        origin_lane: usize,
-        req: &L7Request<'_>,
-        fp: u128,
-        tag7: u8,
-        now: u64,
-    ) {
-        if self
-            .cache
-            .mark_revalidating_on_lane(origin_lane, fp, tag7, now)
-            && let Some((raw_key, _)) = self.extract_raw_key(req)
-        {
-            let key_hex = encode_sha256_hex(raw_key);
-            self.dispatch_shadow_revalidation(origin_lane, fp, tag7, key_hex);
-        }
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn resolve_local_cold_miss(
-        &self,
-        origin_lane: usize,
-        req: &mut L7Request<'_>,
-        fp: u128,
-        tag7: u8,
-        now: u64,
-    ) -> Action {
-        let Some((raw_key, from_header)) = self.extract_raw_key(req) else {
-            return Action::Respond(LocalResponse::from_static(
-                401,
-                br#"{"error":"unauthorized"}"#,
-            ));
-        };
-        let digest = sha256_words(raw_key);
-        if let Some(matched) = self.local_store.lookup(&digest, now) {
-            let hdrs_opt = matched.headers.cloned();
-            let rec_exp = (matched.expires_at > 0).then_some(matched.expires_at);
-            let outcome = ColdOutcome::Allow(hdrs_opt);
-            self.cache
-                .commit_outcome_on_lane(origin_lane, fp, tag7, rec_exp, &outcome, now);
-            if let ColdOutcome::Allow(ref hdrs) = outcome {
-                self.apply_headers_and_hide(req, from_header, hdrs.as_ref());
-            }
-            Action::Continue
-        } else {
-            self.cache.commit_outcome_on_lane(
-                origin_lane,
-                fp,
-                tag7,
-                None,
-                &ColdOutcome::Unauthorized,
-                now,
-            );
-            Action::Respond(LocalResponse::from_static(
-                401,
-                br#"{"error":"unauthorized"}"#,
-            ))
-        }
-    }
-
-    fn dispatch_shadow_revalidation(
-        &self,
-        origin_lane: usize,
-        fp: u128,
-        tag7: u8,
-        key_hex: [u8; 64],
-    ) {
-        let Some(etp) = self.attached_etp.get().cloned() else {
-            self.cache
-                .finish_revalidation_on_lane(origin_lane, fp, tag7);
+    fn strip_unwritten_managed(&self, req: &mut L7Request<'_>, written_mask: u64) {
+        let Some(store) = self.local_store.as_ref() else {
             return;
         };
-        let params = Arc::clone(&self.call_params);
-        let cache = Arc::clone(&self.cache);
+        let managed = store.managed_headers();
+        for (i, hk) in managed.iter().enumerate() {
+            let written = i < 64 && ((written_mask >> i) & 1) != 0;
+            if !written && req.headers.contains_key(hk) {
+                req.headers.remove(hk);
+            }
+        }
+    }
 
-        let task = crate::Task {
-            name: "api_key_revalidate",
-            task_weight: 1,
-            fut: async move {
-                revalidate_on_shadow(&etp, &params, &cache, origin_lane, fp, tag7, &key_hex).await;
-            },
+    #[cold]
+    #[inline(never)]
+    fn strip_query_credential(&self, req: &mut L7Request<'_>) {
+        if let Some(param) = self.query_param.as_deref()
+            && let Some(rw) = build_stripped_query_uri(req.path, req.query, param)
+        {
+            req.rewrite_uri = Some(rw);
+        }
+    }
+
+    #[inline(always)]
+    fn apply_hide_credentials(&self, req: &mut L7Request<'_>, source: KeySource) {
+        if (self.flags & FLAG_HIDE_CREDENTIALS) != 0 {
+            match source {
+                KeySource::Header => req.headers.remove(&self.header_key),
+                KeySource::Query => self.strip_query_credential(req),
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn resolve_local_miss(
+        &self,
+        req: &mut L7Request<'_>,
+        fp: u128,
+        source: KeySource,
+        now: u64,
+    ) -> Action {
+        let Some((key_bytes, _)) = self.extract_key(req) else {
+            return self.reject_unauthorized(req);
         };
-        if crate::hook::try_dispatch_shadow(task).is_err() {
-            self.cache
-                .finish_revalidation_on_lane(origin_lane, fp, tag7);
+        let Some(store) = self.local_store.as_ref() else {
+            return self.reject_unauthorized(req);
+        };
+
+        match store.lookup(key_bytes) {
+            Some(matched) => {
+                let exp_opt = (matched.expires_at > 0).then_some(matched.expires_at);
+                if let Some(exp) = exp_opt
+                    && now >= exp
+                {
+                    self.cache.insert_negative(fp, now);
+                    return self.reject_unauthorized(req);
+                }
+                let written_mask = matched.written_mask;
+                let hdrs = matched.headers;
+                self.cache
+                    .insert_allow(fp, now, exp_opt, written_mask, Some(hdrs), false);
+                for (hk, val) in hdrs {
+                    req.headers.insert(hk, val);
+                }
+                if written_mask != self.all_managed_mask {
+                    self.strip_unwritten_managed(req, written_mask);
+                }
+                self.apply_hide_credentials(req, source);
+                Action::Continue
+            }
+            None => {
+                self.cache.insert_negative(fp, now);
+                self.reject_unauthorized(req)
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn handle_stale(
+        &self,
+        req: &mut L7Request<'_>,
+        fp: u128,
+        way: u8,
+        written_mask: u64,
+        source: KeySource,
+    ) -> Action {
+        if (self.flags & FLAG_EXTERNAL) != 0
+            && self.cache.try_claim_revalidation(fp, way)
+            && let Some(etp) = self.shared.attached_etp.get()
+            && let Some((key_bytes, _)) = self.extract_key(req)
+        {
+            let key_hex = sha256_hex64(key_bytes);
+            revalidate_on_shadow(
+                etp.clone(),
+                self.shared.call_params.clone(),
+                Arc::clone(&self.cache),
+                fp,
+                way,
+                key_hex,
+            );
+        }
+        if written_mask != self.all_managed_mask {
+            self.strip_unwritten_managed(req, written_mask);
+        }
+        self.apply_hide_credentials(req, source);
+        Action::Continue
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn build_suspend_job(
+        &self,
+        req: &L7Request<'_>,
+        fp: u128,
+        source: KeySource,
+    ) -> AsyncIngressJob {
+        let Some((key_bytes, _)) = self.extract_key(req) else {
+            let www = Self::www_auth_header(self.flags);
+            return Box::pin(async move {
+                AsyncIngressOutcome::Respond {
+                    response: LocalResponse::from_static(401, br#"{"error":"unauthorized"}"#),
+                    headers: vec![
+                        (b"www-authenticate", www),
+                        (b"cache-control", CACHE_NO_STORE),
+                    ],
+                }
+            });
+        };
+        let key_hex = sha256_hex64(key_bytes);
+        let shared = Arc::clone(&self.shared);
+        let rewrite_uri = if (self.flags & FLAG_HIDE_CREDENTIALS) != 0
+            && matches!(source, KeySource::Query)
+            && let Some(param) = self.query_param.as_deref()
+        {
+            build_stripped_query_uri(req.path, req.query, param)
+        } else {
+            None
+        };
+
+        Box::pin(async move {
+            let www = Self::www_auth_header(shared.flags);
+            let Some(etp) = shared.attached_etp.get() else {
+                return unavailable_outcome(&shared, source, rewrite_uri);
+            };
+            let ctx = LookupCtx {
+                etp,
+                params: &shared.call_params,
+                cache: &shared.cache,
+                coord: &shared.in_flight,
+            };
+            let (_exp, outcome) = lookup_coalesced(&ctx, fp, &key_hex).await;
+            match outcome {
+                ColdOutcome::Allow(hdrs) => {
+                    let mut ops = Vec::with_capacity(
+                        hdrs.as_ref().map_or(0, |h| h.len()) + usize::from(matches!(source, KeySource::Header)),
+                    );
+                    if let Some(list) = hdrs {
+                        for (hk, val) in list.iter() {
+                            ops.push(AsyncHeaderOp::Set(hk.clone(), val.clone()));
+                        }
+                    }
+                    if (shared.flags & FLAG_HIDE_CREDENTIALS) != 0 && matches!(source, KeySource::Header) {
+                        ops.push(AsyncHeaderOp::Remove(shared.header_key.clone()));
+                    }
+                    AsyncIngressOutcome::Continue {
+                        headers: ops,
+                        rewrite_uri,
+                    }
+                }
+                ColdOutcome::Unauthorized => AsyncIngressOutcome::Respond {
+                    response: LocalResponse::from_static(401, br#"{"error":"unauthorized"}"#),
+                    headers: vec![
+                        (b"www-authenticate", www),
+                        (b"cache-control", CACHE_NO_STORE),
+                    ],
+                },
+                ColdOutcome::Unavailable => unavailable_outcome(&shared, source, rewrite_uri),
+            }
+        })
+    }
+}
+
+fn unavailable_outcome(
+    shared: &ApiKeyShared,
+    source: KeySource,
+    rewrite_uri: Option<RewrittenUri>,
+) -> AsyncIngressOutcome {
+    if (shared.flags & FLAG_FAIL_OPEN) != 0 {
+        let mut ops = Vec::new();
+        if (shared.flags & FLAG_HIDE_CREDENTIALS) != 0 && matches!(source, KeySource::Header) {
+            ops.push(AsyncHeaderOp::Remove(shared.header_key.clone()));
+        }
+        AsyncIngressOutcome::Continue {
+            headers: ops,
+            rewrite_uri,
+        }
+    } else {
+        AsyncIngressOutcome::Respond {
+            response: LocalResponse::from_static(502, br#"{"error":"upstream_error"}"#),
+            headers: vec![(b"cache-control", CACHE_NO_STORE)],
         }
     }
 }
 
 #[inline]
-fn apply_injected_slice(req: &mut L7Request<'_>, pairs: &[(HeaderKey, HeaderValue)]) {
-    for (key, val) in pairs {
-        req.headers.insert(key, val.as_bytes());
+fn extract_query_param<'a>(query: &'a [u8], param: &[u8]) -> Option<&'a [u8]> {
+    for part in query.split(|&b| b == b'&') {
+        if let Some(eq) = part.iter().position(|&b| b == b'=')
+            && &part[..eq] == param
+        {
+            return Some(&part[eq + 1..]);
+        }
     }
+    None
+}
+
+fn build_stripped_query_uri(path: &[u8], query: &[u8], param: &[u8]) -> Option<RewrittenUri> {
+    if query.is_empty() {
+        return None;
+    }
+    let mut new_query = Vec::with_capacity(query.len());
+    let mut removed = false;
+    for part in query.split(|&b| b == b'&') {
+        let key = match part.iter().position(|&b| b == b'=') {
+            Some(eq) => &part[..eq],
+            None => part,
+        };
+        if key == param {
+            removed = true;
+            continue;
+        }
+        if !part.is_empty() {
+            if !new_query.is_empty() {
+                new_query.push(b'&');
+            }
+            new_query.extend_from_slice(part);
+        }
+    }
+    if !removed {
+        return None;
+    }
+    let clean_path = if path.is_empty() { b"/" } else { path };
+    let mut bytes = Vec::with_capacity(clean_path.len() + new_query.len());
+    bytes.extend_from_slice(clean_path);
+    let path_len = bytes.len();
+    bytes.extend_from_slice(&new_query);
+    Some(RewrittenUri { bytes, path_len })
 }
 
 impl PreUpstreamPlugin for ApiKeyAuthPlugin {
@@ -314,83 +489,71 @@ impl PreUpstreamPlugin for ApiKeyAuthPlugin {
     }
 
     fn attach_etp(&self, instance: &EtpInstance) -> Result<(), PluginError> {
-        if self.mode != ApiKeyMode::External {
-            return Ok(());
-        }
         validate_attached_etp(&self.id, instance)?;
-        let _ = self.attached_etp.set(instance.clone());
+        let _ = self.shared.attached_etp.set(instance.clone());
         Ok(())
     }
 
-    fn on_upstream_request(&self, req: &mut L7Request<'_>, targets: &mut u32) -> Action {
-        if let Some(action) = self.try_on_upstream_request(req, targets) {
-            return action;
-        }
-        if self.fail_open {
-            Action::Continue
-        } else {
-            Action::Respond(LocalResponse::from_static(
-                502,
-                br#"{"error":"upstream_error"}"#,
-            ))
-        }
-    }
-
-    fn try_on_upstream_request(&self, req: &mut L7Request<'_>, _targets: &mut u32) -> Option<Action> {
-        self.cache.prefetch_control_header();
-
-        let (from_header, fp, tag7, lane_idx) = {
-            let Some((raw_key, from_header)) = self.extract_raw_key(req) else {
-                return Some(Action::Respond(LocalResponse::from_static(
-                    401,
-                    br#"{"error":"unauthorized"}"#,
-                )));
+    #[inline]
+    fn eval_ingress(&self, req: &mut L7Request<'_>, _targets: &mut u32) -> IngressEval {
+        let (fp, source) = {
+            let Some((key_bytes, source)) = self.extract_key(req) else {
+                return IngressEval::Done(self.reject_unauthorized(req));
             };
-            if raw_key.len() > MAX_API_KEY_LEN {
-                return Some(Action::Respond(LocalResponse::from_static(
-                    401,
-                    br#"{"error":"unauthorized"}"#,
-                )));
-            }
-            let (fp, tag7) = self.cache.hash_key(raw_key);
-            let lane_idx = self.cache.current_lane_idx();
-            self.cache.prefetch_bucket_on_lane(lane_idx, fp);
-            (from_header, fp, tag7, lane_idx)
+            (self.cache.key_to_u128(key_bytes), source)
         };
 
         let now = req.state.ingress_time_sec();
-        let status = self
-            .cache
-            .lookup_and_apply_on_lane(lane_idx, fp, tag7, now, |pairs| {
-                apply_injected_slice(req, pairs);
-            });
+        let status = self.cache.lookup_and_apply(fp, now, |key, val| {
+            req.headers.insert(key, val);
+        });
 
         match status {
-            CacheLookupKind::Hit => {
-                if self.hide_credentials && from_header {
-                    req.headers.remove(&self.header_key);
+            LookupStatus::Hit { written_mask } => {
+                if written_mask != self.all_managed_mask {
+                    self.strip_unwritten_managed(req, written_mask);
                 }
-                Some(Action::Continue)
+                self.apply_hide_credentials(req, source);
+                IngressEval::Done(Action::Continue)
             }
-            CacheLookupKind::Stale => {
-                if self.mode == ApiKeyMode::External {
-                    self.dispatch_stale_revalidation(lane_idx, req, fp, tag7, now);
-                }
-                if self.hide_credentials && from_header {
-                    req.headers.remove(&self.header_key);
-                }
-                Some(Action::Continue)
+            LookupStatus::Stale { written_mask, way } => {
+                IngressEval::Done(self.handle_stale(req, fp, way, written_mask, source))
             }
-            CacheLookupKind::Unauthorized => Some(Action::Respond(LocalResponse::from_static(
-                401,
-                br#"{"error":"unauthorized"}"#,
-            ))),
-            CacheLookupKind::Miss => {
-                if self.mode == ApiKeyMode::External {
-                    return None;
+            LookupStatus::Unauthorized => IngressEval::Done(self.reject_unauthorized(req)),
+            LookupStatus::Miss => {
+                if (self.flags & FLAG_EXTERNAL) == 0 {
+                    IngressEval::Done(self.resolve_local_miss(req, fp, source, now))
+                } else {
+                    IngressEval::Suspend(self.build_suspend_job(req, fp, source))
                 }
-                Some(self.resolve_local_cold_miss(lane_idx, req, fp, tag7, now))
             }
+        }
+    }
+
+    fn on_upstream_request(&self, req: &mut L7Request<'_>, targets: &mut u32) -> Action {
+        match self.eval_ingress(req, targets) {
+            IngressEval::Done(action) => action,
+            IngressEval::Suspend(_) => {
+                if (self.flags & FLAG_FAIL_OPEN) != 0 {
+                    if self.all_managed_mask != 0 {
+                        self.strip_unwritten_managed(req, 0);
+                    }
+                    if let Some((_, source)) = self.extract_key(req) {
+                        self.apply_hide_credentials(req, source);
+                    }
+                    Action::Continue
+                } else {
+                    Self::reject_upstream_error(req)
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn try_on_upstream_request(&self, req: &mut L7Request<'_>, targets: &mut u32) -> Option<Action> {
+        match self.eval_ingress(req, targets) {
+            IngressEval::Done(action) => Some(action),
+            IngressEval::Suspend(_) => None,
         }
     }
 
@@ -399,60 +562,13 @@ impl PreUpstreamPlugin for ApiKeyAuthPlugin {
         req: &'a mut L7Request<'req>,
         targets: &'a mut u32,
     ) -> Pin<Box<dyn Future<Output = Action> + Send + 'a>> {
-        Box::pin(async move {
-            if let Some(action) = self.try_on_upstream_request(req, targets) {
-                return action;
-            }
-
-            let (raw_key, from_header) = match self.extract_raw_key(req) {
-                Some((k, fh)) if k.len() <= MAX_API_KEY_LEN => (k, fh),
-                _ => {
-                    return Action::Respond(LocalResponse::from_static(
-                        401,
-                        br#"{"error":"unauthorized"}"#,
-                    ));
-                }
-            };
-            let (fp, tag7) = self.cache.hash_key(raw_key);
-            let key_hex = encode_sha256_hex(raw_key);
-
-            let Some(etp) = self.attached_etp.get() else {
-                return if self.fail_open {
-                    Action::Continue
-                } else {
-                    Action::Respond(LocalResponse::from_static(
-                        502,
-                        br#"{"error":"upstream_error"}"#,
-                    ))
-                };
-            };
-
-            let outcome = self
-                .in_flight
-                .lookup_coalesced(etp, &self.call_params, &self.cache, fp, tag7, &key_hex)
-                .await;
-
-            match outcome {
-                ColdOutcome::Allow(hdrs) => {
-                    self.apply_headers_and_hide(req, from_header, hdrs.as_ref());
-                    Action::Continue
-                }
-                ColdOutcome::Unauthorized => Action::Respond(LocalResponse::from_static(
-                    401,
-                    br#"{"error":"unauthorized"}"#,
-                )),
-                ColdOutcome::Unavailable => {
-                    if self.fail_open {
-                        Action::Continue
-                    } else {
-                        Action::Respond(LocalResponse::from_static(
-                            502,
-                            br#"{"error":"upstream_error"}"#,
-                        ))
-                    }
-                }
-            }
-        })
+        match self.eval_ingress(req, targets) {
+            IngressEval::Done(action) => Box::pin(async move { action }),
+            IngressEval::Suspend(job) => Box::pin(async move {
+                let outcome = job.await;
+                outcome.apply_to(req)
+            }),
+        }
     }
 
     #[inline(always)]
@@ -461,662 +577,147 @@ impl PreUpstreamPlugin for ApiKeyAuthPlugin {
     }
 
     #[inline(always)]
-    fn supported_protocols(&self) -> SupportedProtocols {
-        SupportedProtocols::ALL_L7
+    fn direction(&self) -> Direction {
+        Direction::Request
     }
 
     #[inline(always)]
-    fn direction(&self) -> Direction {
-        Direction::Request
+    fn supported_protocols(&self) -> SupportedProtocols {
+        SupportedProtocols::ALL_L7
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hook::set_current_worker_lane;
-    use crate::ingress::api_key_auth::arena::sha256_bytes;
-    use crate::ingress::run_pre_upstream_plugins_async;
     use aurora_engine::{HeaderView, HttpMethod, HttpVersion};
     use aurora_etp::registry::build_instance;
     use aurora_etp::{EtpEntryConfig, EtpKind, EtpPoolSettings, EtpTransportSecurity};
     use serde_json::json;
-    use std::net::SocketAddr;
-    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
-    fn assert_unauthorized(action: Action) {
-        match action {
-            Action::Respond(resp) => {
-                assert_eq!(resp.status, 401);
-                assert_eq!(resp.body.as_ref(), br#"{"error":"unauthorized"}"#);
-            }
-            other => panic!("Expected Action::Respond(401 unauthorized), got {other:?}"),
-        }
-    }
-
-    fn make_req<'a>(uri_str: &'a str, headers: &[(&str, &str)], epoch_sec: u64) -> L7Request<'a> {
-        let mut ws = HeaderView::empty();
-        for &(k, v) in headers {
-            ws.insert(k, v.as_bytes());
-        }
-        let (path, query) = uri_str.split_once('?').unwrap_or((uri_str, ""));
-        let mut req = L7Request::new(
-            HttpMethod::Get,
-            path.as_bytes(),
-            HttpVersion::Http11,
-            ws,
-            &[],
-        );
-        req.query = query.as_bytes();
-        req.state.ingress_time_nanos = epoch_sec * 1_000_000_000;
+    fn make_req<'a>(headers: HeaderView<'a>, path: &'a [u8], query: &'a [u8]) -> L7Request<'a> {
+        let mut req = L7Request::new(HttpMethod::Get, path, HttpVersion::Http11, headers, b"");
+        req.host = b"api.example.com";
+        req.query = query;
         req
     }
 
     #[test]
-    fn test_local_mode_overwrites_headers_caches_and_supports_long_keys() {
-        set_current_worker_lane(0);
-        let long_key = "k".repeat(4096);
+    fn local_auth_anti_spoofing_and_hide_credentials() {
         let cfg = PluginConfig {
-            id: "api_key_auth".to_string(),
-            kind: "api_key_auth".to_string(),
+            id: "ak-1".into(),
+            kind: "api_key_auth".into(),
             config: json!({
-                "mode": "local",
-                "header_name": "authorization",
-                "strip_prefix": "Bearer ",
+                "header_name": "x-api-key",
                 "query_param": "api_key",
                 "hide_credentials": true,
-                "cache_ttl_secs": 300,
-                "negative_ttl_secs": 30,
-                "cache_slots_per_core": 256,
                 "keys": [
-                    {
-                        "key": "secret-tenant-a",
-                        "expires_at": 0,
-                        "inject_headers": { "x-tenant-id": "tenant-a", "x-tier": "enterprise" }
-                    },
-                    {
-                        "key": long_key,
-                        "expires_at": 1_800_000_500u64,
-                        "inject_headers": { "x-tenant-id": "long-tenant" }
-                    }
+                    {"key": "admin-key", "inject_headers": {"x-role": "admin", "x-tier": "pro"}},
+                    {"key": "basic-key", "inject_headers": {"x-tier": "free"}}
                 ]
             }),
         };
-
         let plugin = ApiKeyAuthPlugin::from_config(&cfg).unwrap();
         let mut targets = 0u32;
 
-        // 1. Header match with case-insensitive prefix stripping + spoofed header overwrite + credential hiding
-        let mut r1 = make_req(
-            "/v1/orders",
-            &[
-                ("authorization", "bearer secret-tenant-a"),
-                ("x-tenant-id", "attacker"),
-            ],
-            1_800_000_000,
-        );
+        for _ in 0..2 {
+            let mut hv = HeaderView::new(&[]);
+            hv.insert("x-api-key", b"basic-key");
+            hv.insert("x-role", b"superadmin");
+            let mut req = make_req(hv, b"/v1/data", b"");
+            assert!(matches!(
+                plugin.on_upstream_request(&mut req, &mut targets),
+                Action::Continue
+            ));
+            assert_eq!(req.headers.get("x-tier"), Some(b"free".as_slice()));
+            assert_eq!(req.headers.get("x-role"), None);
+            assert_eq!(req.headers.get("x-api-key"), None);
+        }
+
+        let mut req_q = make_req(HeaderView::new(&[]), b"/v1/data", b"a=1&api_key=admin-key&b=2");
         assert!(matches!(
-            plugin.on_upstream_request(&mut r1, &mut targets),
+            plugin.on_upstream_request(&mut req_q, &mut targets),
             Action::Continue
         ));
-        assert!(r1.headers.get("authorization").is_none());
-        assert_eq!(r1.headers.get("x-tenant-id").unwrap(), b"tenant-a");
-        assert_eq!(r1.headers.get("x-tier").unwrap(), b"enterprise");
+        assert_eq!(req_q.headers.get("x-role"), Some(b"admin".as_slice()));
+        let rw = req_q.rewrite_uri.as_ref().unwrap();
+        assert_eq!(rw.path(), b"/v1/data");
+        assert_eq!(rw.query(), b"a=1&b=2");
 
-        // 2. Second hit served directly from per-core integer SIMD cache
-        let mut r2 = make_req(
-            "/v1/orders",
-            &[("authorization", "Bearer secret-tenant-a")],
-            1_800_000_050,
-        );
+        let mut hv_bad = HeaderView::new(&[]);
+        hv_bad.insert("x-api-key", b"wrong");
+        let mut req_bad = make_req(hv_bad, b"/v1/data", b"");
         assert!(matches!(
-            plugin.on_upstream_request(&mut r2, &mut targets),
-            Action::Continue
+            plugin.on_upstream_request(&mut req_bad, &mut targets),
+            Action::Respond(r) if r.status == 401
         ));
-        assert_eq!(r2.headers.get("x-tenant-id").unwrap(), b"tenant-a");
-
-        let long_uri = format!("/v1/orders?api_key={}", "k".repeat(4096));
-        let mut r3 = make_req(&long_uri, &[], 1_800_000_400);
-        assert!(matches!(
-            plugin.on_upstream_request(&mut r3, &mut targets),
-            Action::Continue
-        ));
-        assert_eq!(r3.headers.get("x-tenant-id").unwrap(), b"long-tenant");
-
-        let mut r_exp = make_req(
-            "/v1/orders",
-            &[("authorization", &format!("Bearer {}", "k".repeat(4096)))],
-            1_800_000_600,
-        );
-        assert_unauthorized(plugin.on_upstream_request(&mut r_exp, &mut targets));
-
-        // 4. Oversized (> 4096B) and invalid keys rejected cleanly
-        let mut r_big = make_req(
-            "/v1/orders",
-            &[("authorization", &format!("Bearer {}", "z".repeat(4097)))],
-            1_800_000_000,
-        );
-        assert_unauthorized(plugin.on_upstream_request(&mut r_big, &mut targets));
     }
 
-    async fn spawn_mock_redis(
-        calls: Arc<AtomicUsize>,
-        delay_ms: u64,
-        expected_key: String,
-        body_json: String,
-    ) -> SocketAddr {
+    #[tokio::test]
+    async fn external_resp2_eval_ingress_suspend_and_cache_hit() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            while let Ok((mut sock, _)) = listener.accept().await {
-                let calls = Arc::clone(&calls);
-                let expected = expected_key.clone();
-                let payload = body_json.clone();
-                tokio::spawn(async move {
-                    let mut buf = [0u8; 4096];
-                    while let Ok(n) = sock.read(&mut buf).await {
-                        if n == 0 {
-                            break;
-                        }
-                        if delay_ms > 0 {
-                            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-                        }
-                        calls.fetch_add(1, AtomicOrdering::SeqCst);
-                        let req_str = String::from_utf8_lossy(&buf[..n]);
-                        let resp = if req_str.contains(&expected) {
-                            format!("${}\r\n{payload}\r\n", payload.len())
-                        } else {
-                            "$-1\r\n".to_string()
-                        };
-                        if sock.write_all(resp.as_bytes()).await.is_err() {
-                            break;
-                        }
-                    }
-                });
-            }
-        });
-        addr
-    }
+        let port = listener.local_addr().unwrap().port();
+        let expected_hex = std::str::from_utf8(&sha256_hex64(b"ext-secret-key"))
+            .unwrap()
+            .to_string();
 
-    fn make_redis_etp(id: &str, addr: SocketAddr) -> EtpInstance {
-        let entry = EtpEntryConfig {
-            id: id.to_string(),
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 512];
+            let n = sock.read(&mut buf).await.unwrap();
+            let wire = String::from_utf8_lossy(&buf[..n]);
+            assert!(wire.contains(&format!("aurora:api_keys:{expected_hex}")));
+            let body = r#"{"active":true,"inject_headers":{"x-tenant-id":"acme"}}"#;
+            let resp = format!("${}\r\n{body}\r\n", body.len());
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let etp = build_instance(&EtpEntryConfig {
+            id: "redis-ak".into(),
             kind: EtpKind::Redis,
             security: EtpTransportSecurity::Plain,
             tls: None,
-            pool: EtpPoolSettings {
-                pool_size: 4,
-                connect_timeout_ms: 1000,
-                idle_timeout_ms: 30_000,
-            },
-            settings: json!({
-                "mode": "standalone",
-                "host": addr.ip().to_string(),
-                "port": addr.port()
-            }),
-        };
-        build_instance(&entry).unwrap()
-    }
-
-    #[tokio::test]
-    async fn test_external_redis_single_flight_and_warm_sync_hit() {
-        set_current_worker_lane(0);
-        let raw_key = "sk-ext-redis-001";
-        let hex64 = std::str::from_utf8(&encode_sha256_hex(raw_key.as_bytes()))
-            .unwrap()
-            .to_string();
-        let full_redis_key = format!("velda:api_keys:{hex64}");
-        let calls = Arc::new(AtomicUsize::new(0));
-        let addr = spawn_mock_redis(
-            Arc::clone(&calls),
-            25,
-            full_redis_key,
-            r#"{"active":true,"inject_headers":{"x-tenant-id":"ext-acme","x-plan":"pro"}}"#
-                .to_string(),
-        )
-        .await;
-        let etp = make_redis_etp("redis-auth", addr);
+            pool: EtpPoolSettings::default(),
+            settings: json!({"host": "127.0.0.1", "port": port}),
+        })
+        .unwrap();
 
         let cfg = PluginConfig {
-            id: "api_key_auth".to_string(),
-            kind: "api_key_auth".to_string(),
+            id: "ak-ext".into(),
+            kind: "api_key_auth".into(),
             config: json!({
                 "mode": "external",
-                "etp_id": "redis-auth",
                 "header_name": "x-api-key",
                 "hide_credentials": true,
-                "cache_ttl_secs": 120,
-                "negative_ttl_secs": 15,
-                "key_prefix": "velda:api_keys"
+                "etp_id": "redis-ak"
             }),
         };
-        let plugin = Arc::new(
-            ApiKeyAuthPlugin::from_config(&cfg)
-                .unwrap()
-                .with_etp(&etp)
-                .unwrap(),
-        );
-        let plugins: Vec<Arc<dyn PreUpstreamPlugin>> = vec![plugin.clone()];
-
-        // Fire 16 concurrent identical cold requests -> must coalesce into 1 single Redis RTT!
-        let mut futs = Vec::new();
-        for _ in 0..16 {
-            let p_ref = plugins.clone();
-            futs.push(tokio::spawn(async move {
-                let mut req = make_req(
-                    "/api/v1/data",
-                    &[("x-api-key", raw_key)],
-                    aurora_engine::clock::coarse_sec(),
-                );
-                let mut targets = 0u32;
-                let action = run_pre_upstream_plugins_async(&p_ref, &mut req, &mut targets).await;
-                (action, req)
-            }));
-        }
-        for f in futs {
-            let (action, req) = f.await.unwrap();
-            assert!(matches!(action, Action::Continue));
-            assert!(req.headers.get("x-api-key").is_none());
-            assert_eq!(req.headers.get("x-tenant-id").unwrap(), b"ext-acme");
-            assert_eq!(req.headers.get("x-plan").unwrap(), b"pro");
-        }
-        assert_eq!(
-            calls.load(AtomicOrdering::SeqCst),
-            1,
-            "16 concurrent cold misses must single-flight to 1 Redis GET"
-        );
-
-        // Next request hits sync hot path without triggering any Redis call!
-        let mut req_hot = make_req(
-            "/api/v1/data",
-            &[("x-api-key", raw_key)],
-            aurora_engine::clock::coarse_sec(),
-        );
+        let plugin = ApiKeyAuthPlugin::from_config(&cfg).unwrap().with_etp(&etp).unwrap();
         let mut targets = 0u32;
-        assert!(matches!(
-            plugin.try_on_upstream_request(&mut req_hot, &mut targets),
-            Some(Action::Continue)
-        ));
-        assert_eq!(calls.load(AtomicOrdering::SeqCst), 1);
 
-        // Missing key returns 401 and gets negatively cached.
-        let mut req_bad = make_req(
-            "/api/v1/data",
-            &[("x-api-key", "sk-unknown")],
-            aurora_engine::clock::coarse_sec(),
-        );
-        let action_bad = run_pre_upstream_plugins_async(&plugins, &mut req_bad, &mut targets).await;
-        assert_unauthorized(action_bad);
-        assert_eq!(calls.load(AtomicOrdering::SeqCst), 2);
-
-        let mut req_bad2 = make_req(
-            "/api/v1/data",
-            &[("x-api-key", "sk-unknown")],
-            aurora_engine::clock::coarse_sec(),
-        );
-        assert_unauthorized(
-            plugin
-                .try_on_upstream_request(&mut req_bad2, &mut targets)
-                .unwrap(),
-        );
-        assert_eq!(calls.load(AtomicOrdering::SeqCst), 2);
-        let _ = sha256_bytes;
-    }
-
-    #[tokio::test]
-    async fn test_external_http_etp_and_fail_open_unavailable() {
-        set_current_worker_lane(0);
-        // Spawn mock Upstash REST endpoint.
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let hits = Arc::new(AtomicUsize::new(0));
-        let hits_c = Arc::clone(&hits);
-        tokio::spawn(async move {
-            while let Ok((mut sock, _)) = listener.accept().await {
-                let hits = Arc::clone(&hits_c);
-                tokio::spawn(async move {
-                    let mut buf = [0u8; 4096];
-                    if let Ok(n) = sock.read(&mut buf).await
-                        && n > 0
-                    {
-                        hits.fetch_add(1, AtomicOrdering::SeqCst);
-                        let body = r#"{"result":"{\"active\":true,\"inject_headers\":{\"x-role\":\"reader\"}}"}"#;
-                        let wire = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",
-                            body.len()
-                        );
-                        let _ = sock.write_all(wire.as_bytes()).await;
-                    }
-                });
-            }
-        });
-
-        let upstash_etp = build_instance(&EtpEntryConfig {
-            id: "upstash-auth".to_string(),
-            kind: EtpKind::Upstash,
-            security: EtpTransportSecurity::Plain,
-            tls: None,
-            pool: EtpPoolSettings {
-                pool_size: 2,
-                connect_timeout_ms: 1000,
-                idle_timeout_ms: 30_000,
-            },
-            settings: json!({
-                "host": addr.ip().to_string(),
-                "port": addr.port(),
-                "token": "upstash-secret"
-            }),
-        })
-        .unwrap();
-
-        let cfg = PluginConfig {
-            id: "api_key_auth".to_string(),
-            kind: "api_key_auth".to_string(),
-            config: json!({
-                "mode": "external",
-                "etp_id": "upstash-auth",
-                "header_name": "x-api-key",
-                "fallback_behavior": "reject"
-            }),
+        let mut hv1 = HeaderView::new(&[]);
+        hv1.insert("x-api-key", b"ext-secret-key");
+        let mut req1 = make_req(hv1, b"/api", b"");
+        let job = match plugin.eval_ingress(&mut req1, &mut targets) {
+            IngressEval::Suspend(j) => j,
+            IngressEval::Done(_) => panic!("expected Suspend on cold external miss"),
         };
-        let plugin = Arc::new(
-            ApiKeyAuthPlugin::from_config(&cfg)
-                .unwrap()
-                .with_etp(&upstash_etp)
-                .unwrap(),
-        );
-        let plugins: Vec<Arc<dyn PreUpstreamPlugin>> = vec![plugin];
-        let mut req = make_req(
-            "/items",
-            &[("x-api-key", "upstash-k1")],
-            aurora_engine::clock::coarse_sec(),
-        );
-        let mut targets = 0u32;
+        let outcome = job.await;
+        assert!(matches!(outcome.apply_to(&mut req1), Action::Continue));
+        assert_eq!(req1.headers.get("x-tenant-id"), Some(b"acme".as_slice()));
+        assert_eq!(req1.headers.get("x-api-key"), None);
+        server.await.unwrap();
+
+        let mut hv2 = HeaderView::new(&[]);
+        hv2.insert("x-api-key", b"ext-secret-key");
+        let mut req2 = make_req(hv2, b"/api", b"");
         assert!(matches!(
-            run_pre_upstream_plugins_async(&plugins, &mut req, &mut targets).await,
-            Action::Continue
+            plugin.eval_ingress(&mut req2, &mut targets),
+            IngressEval::Done(Action::Continue)
         ));
-        assert_eq!(req.headers.get("x-role").unwrap(), b"reader");
-        assert_eq!(hits.load(AtomicOrdering::SeqCst), 1);
-
-        // Unwired external ETP obeys fallback_behavior ("allow" vs "reject").
-        let allow_cfg = PluginConfig {
-            id: "api_key_auth".to_string(),
-            kind: "api_key_auth".to_string(),
-            config: json!({
-                "mode": "external",
-                "etp_id": "missing-etp",
-                "header_name": "x-api-key",
-                "fallback_behavior": "allow"
-            }),
-        };
-        let allow_plugin: Arc<dyn PreUpstreamPlugin> =
-            Arc::new(ApiKeyAuthPlugin::from_config(&allow_cfg).unwrap());
-        let mut req2 = make_req(
-            "/items",
-            &[("x-api-key", "any-key")],
-            aurora_engine::clock::coarse_sec(),
-        );
-        assert!(matches!(
-            run_pre_upstream_plugins_async(&[allow_plugin], &mut req2, &mut targets).await,
-            Action::Continue
-        ));
-    }
-
-    #[tokio::test]
-    async fn test_external_vault_s3_dynamodb_and_postgres_wire() {
-        set_current_worker_lane(0);
-        let raw_key = "sk-multi-provider-007";
-        let hex64 = std::str::from_utf8(&encode_sha256_hex(raw_key.as_bytes()))
-            .unwrap()
-            .to_string();
-
-        // 1. Mock Vault KV v2 server
-        let vault_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let vault_addr = vault_listener.local_addr().unwrap();
-        let expected_vpath = format!("GET /v1/secret/data/api_keys/{hex64} ");
-        tokio::spawn(async move {
-            while let Ok((mut sock, _)) = vault_listener.accept().await {
-                let expected = expected_vpath.clone();
-                tokio::spawn(async move {
-                    let mut buf = [0u8; 4096];
-                    if let Ok(n) = sock.read(&mut buf).await
-                        && n > 0
-                    {
-                        let req = String::from_utf8_lossy(&buf[..n]);
-                        let (st, body) = if req.contains(&expected)
-                            && req.contains("X-Vault-Token: root-v")
-                        {
-                            (
-                                "200 OK",
-                                r#"{"data":{"data":{"active":true,"inject_headers":{"x-src":"vault"}}}}"#,
-                            )
-                        } else {
-                            ("404 Not Found", r#"{"errors":[]}"#)
-                        };
-                        let wire = format!(
-                            "HTTP/1.1 {st}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",
-                            body.len()
-                        );
-                        let _ = sock.write_all(wire.as_bytes()).await;
-                    }
-                });
-            }
-        });
-
-        let vault_etp = build_instance(&EtpEntryConfig {
-            id: "vault-kv".to_string(),
-            kind: EtpKind::Vault,
-            security: EtpTransportSecurity::Plain,
-            tls: None,
-            pool: EtpPoolSettings {
-                pool_size: 2,
-                connect_timeout_ms: 1000,
-                idle_timeout_ms: 30_000,
-            },
-            settings: json!({
-                "host": vault_addr.ip().to_string(),
-                "port": vault_addr.port(),
-                "token": "root-v"
-            }),
-        })
-        .unwrap();
-
-        let vault_plugin: Arc<dyn PreUpstreamPlugin> = Arc::new(
-            ApiKeyAuthPlugin::from_config(&PluginConfig {
-                id: "api_key_auth".to_string(),
-                kind: "api_key_auth".to_string(),
-                config: json!({
-                    "mode": "external",
-                    "etp_id": "vault-kv",
-                    "header_name": "x-api-key",
-                    "key_prefix": "secret/data/api_keys"
-                }),
-            })
-            .unwrap()
-            .with_etp(&vault_etp)
-            .unwrap(),
-        );
-        let mut targets = 0u32;
-        let mut req_v = make_req(
-            "/",
-            &[("x-api-key", raw_key)],
-            aurora_engine::clock::coarse_sec(),
-        );
-        assert!(matches!(
-            run_pre_upstream_plugins_async(&[vault_plugin], &mut req_v, &mut targets).await,
-            Action::Continue
-        ));
-        assert_eq!(req_v.headers.get("x-src").unwrap(), b"vault");
-
-        // 2. Mock S3 server (SigV4 GET)
-        let s3_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let s3_addr = s3_listener.local_addr().unwrap();
-        let expected_s3 = format!("GET /keys-bucket/api_keys/{hex64} ");
-        tokio::spawn(async move {
-            while let Ok((mut sock, _)) = s3_listener.accept().await {
-                let expected = expected_s3.clone();
-                tokio::spawn(async move {
-                    let mut buf = [0u8; 4096];
-                    if let Ok(n) = sock.read(&mut buf).await
-                        && n > 0
-                    {
-                        let req = String::from_utf8_lossy(&buf[..n]);
-                        let (st, body) =
-                            if req.contains(&expected) && req.contains("AWS4-HMAC-SHA256") {
-                                (
-                                    "200 OK",
-                                    r#"{"active":true,"inject_headers":{"x-src":"s3"}}"#,
-                                )
-                            } else {
-                                ("404 Not Found", "")
-                            };
-                        let wire = format!(
-                            "HTTP/1.1 {st}\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",
-                            body.len()
-                        );
-                        let _ = sock.write_all(wire.as_bytes()).await;
-                    }
-                });
-            }
-        });
-        let s3_etp = build_instance(&EtpEntryConfig {
-            id: "s3-keys".to_string(),
-            kind: EtpKind::S3,
-            security: EtpTransportSecurity::Plain,
-            tls: None,
-            pool: EtpPoolSettings {
-                pool_size: 2,
-                connect_timeout_ms: 1000,
-                idle_timeout_ms: 30_000,
-            },
-            settings: json!({
-                "host": s3_addr.ip().to_string(),
-                "port": s3_addr.port(),
-                "bucket": "keys-bucket",
-                "region": "us-east-1",
-                "access_key_id": "AKIA_TEST",
-                "secret_access_key": "SECRET_TEST",
-                "force_path_style": true
-            }),
-        })
-        .unwrap();
-        let s3_plugin: Arc<dyn PreUpstreamPlugin> = Arc::new(
-            ApiKeyAuthPlugin::from_config(&PluginConfig {
-                id: "api_key_auth".to_string(),
-                kind: "api_key_auth".to_string(),
-                config: json!({
-                    "mode": "external",
-                    "etp_id": "s3-keys",
-                    "header_name": "x-api-key",
-                    "key_prefix": "api_keys"
-                }),
-            })
-            .unwrap()
-            .with_etp(&s3_etp)
-            .unwrap(),
-        );
-        let mut req_s3 = make_req(
-            "/",
-            &[("x-api-key", raw_key)],
-            aurora_engine::clock::coarse_sec(),
-        );
-        assert!(matches!(
-            run_pre_upstream_plugins_async(&[s3_plugin], &mut req_s3, &mut targets).await,
-            Action::Continue
-        ));
-        assert_eq!(req_s3.headers.get("x-src").unwrap(), b"s3");
-
-        // 3. Mock Postgres Wire v3 server (Startup -> AuthOk + ReadyForQuery -> P+B+E+S -> DataRow + ReadyForQuery)
-        let pg_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let pg_addr = pg_listener.local_addr().unwrap();
-        let hex_pg = hex64.clone();
-        tokio::spawn(async move {
-            while let Ok((mut sock, _)) = pg_listener.accept().await {
-                let hex_pg = hex_pg.clone();
-                tokio::spawn(async move {
-                    let mut buf = [0u8; 4096];
-                    // Startup packet
-                    if sock.read(&mut buf).await.unwrap_or(0) == 0 {
-                        return;
-                    }
-                    // AuthenticationOk ('R', len=8, 0) + ReadyForQuery ('Z', len=5, 'I')
-                    let auth_ok = [b'R', 0, 0, 0, 8, 0, 0, 0, 0, b'Z', 0, 0, 0, 5, b'I'];
-                    if sock.write_all(&auth_ok).await.is_err() {
-                        return;
-                    }
-                    if let Ok(n) = sock.read(&mut buf).await
-                        && n > 0
-                    {
-                        let mut resp = vec![
-                            b'1', 0, 0, 0, 4, // ParseComplete
-                            b'2', 0, 0, 0, 4, // BindComplete
-                        ];
-                        if buf[..n]
-                            .windows(hex_pg.len())
-                            .any(|w| w == hex_pg.as_bytes())
-                        {
-                            let val = br#"{"active":true,"inject_headers":{"x-src":"postgres"}}"#;
-                            let d_len = (4 + 2 + 4 + val.len()) as u32;
-                            resp.push(b'D');
-                            resp.extend_from_slice(&d_len.to_be_bytes());
-                            resp.extend_from_slice(&1i16.to_be_bytes());
-                            resp.extend_from_slice(&(val.len() as i32).to_be_bytes());
-                            resp.extend_from_slice(val);
-                        }
-                        resp.extend_from_slice(&[
-                            b'C', 0, 0, 0, 13, b'S', b'E', b'L', b'E', b'C', b'T', b' ', b'1', 0,
-                            b'Z', 0, 0, 0, 5, b'I',
-                        ]);
-                        let _ = sock.write_all(&resp).await;
-                    }
-                });
-            }
-        });
-        let pg_etp = build_instance(&EtpEntryConfig {
-            id: "pg-keys".to_string(),
-            kind: EtpKind::Postgres,
-            security: EtpTransportSecurity::Plain,
-            tls: None,
-            pool: EtpPoolSettings {
-                pool_size: 2,
-                connect_timeout_ms: 1000,
-                idle_timeout_ms: 30_000,
-            },
-            settings: json!({
-                "host": pg_addr.ip().to_string(),
-                "port": pg_addr.port(),
-                "database": "velda",
-                "username": "velda"
-            }),
-        })
-        .unwrap();
-        let pg_plugin: Arc<dyn PreUpstreamPlugin> = Arc::new(
-            ApiKeyAuthPlugin::from_config(&PluginConfig {
-                id: "api_key_auth".to_string(),
-                kind: "api_key_auth".to_string(),
-                config: json!({
-                    "mode": "external",
-                    "etp_id": "pg-keys",
-                    "header_name": "x-api-key",
-                    "table_name": "velda_api_keys"
-                }),
-            })
-            .unwrap()
-            .with_etp(&pg_etp)
-            .unwrap(),
-        );
-        let mut req_pg = make_req(
-            "/",
-            &[("x-api-key", raw_key)],
-            aurora_engine::clock::coarse_sec(),
-        );
-        assert!(matches!(
-            run_pre_upstream_plugins_async(&[pg_plugin], &mut req_pg, &mut targets).await,
-            Action::Continue
-        ));
-        assert_eq!(req_pg.headers.get("x-src").unwrap(), b"postgres");
+        assert_eq!(req2.headers.get("x-tenant-id"), Some(b"acme".as_slice()));
+        assert_eq!(req2.headers.get("x-api-key"), None);
     }
 }

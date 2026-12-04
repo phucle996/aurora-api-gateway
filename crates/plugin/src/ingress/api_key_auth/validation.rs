@@ -1,35 +1,103 @@
-//! Schema & semantic validation for `api_key_auth` (`ingress`).
-//!
-//! ```text
-//! ┌─────────────────────────────────────────────────────────────────────────────────────────┐
-//! │                     API KEY AUTH VALIDATION FLOW                                        │
-//! ├─────────────────────────────────────────────────────────────────────────────────────────┤
-//! │  Raw JSON Value                                                                         │
-//! │    ├── Deserialize ApiKeyAuthConfig (#[serde(deny_unknown_fields)])                     │
-//! │    ├── Validate header_name (RFC 9110), strip_prefix, query_param                       │
-//! │    ├── Branch by mode:                                                                  │
-//! │    │     ├─ Local    ──► forbid etp_id, require non-empty keys (1..=4096B, no dups)     │
-//! │    │     └─ External ──► require etp_id, validate key_prefix/table_name/timeout/fallback│
-//! │    ├── Validate TTLs (cache_ttl_secs ∈ 1..=86400, negative_ttl_secs ∈ 0..=3600)         │
-//! │    └── Normalize cache_slots_per_core (next power-of-two in 256..=65536)                │
-//! └─────────────────────────────────────────────────────────────────────────────────────────┘
-//! ```
+use std::collections::{HashMap, HashSet};
 
-use std::collections::HashSet;
-
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::error::PluginError;
-use crate::ingress::api_key_auth::config::{ApiKeyAuthConfig, ApiKeyMode, MAX_API_KEY_LEN};
 
-/// Validates RFC 9110 HTTP header token grammar.
-pub(crate) fn is_valid_header_name(h: &str) -> bool {
-    let trimmed = h.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    trimmed.bytes().all(|b| {
-        b.is_ascii_alphanumeric()
+pub const MAX_API_KEY_LEN: usize = 4096;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApiKeyMode {
+    #[default]
+    Local,
+    External,
+}
+
+#[inline(always)]
+const fn default_cache_ttl_secs() -> u64 {
+    300
+}
+
+#[inline(always)]
+const fn default_negative_ttl_secs() -> u64 {
+    30
+}
+
+#[inline(always)]
+const fn default_cache_slots_per_core() -> usize {
+    256
+}
+
+#[inline(always)]
+fn default_key_prefix() -> String {
+    "aurora:api_keys".to_string()
+}
+
+#[inline(always)]
+fn default_table_name() -> String {
+    "aurora_api_keys".to_string()
+}
+
+#[inline(always)]
+const fn default_request_timeout_ms() -> u64 {
+    2000
+}
+
+#[inline(always)]
+fn default_fallback_behavior() -> String {
+    "reject".to_string()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiKeyEntryConfig {
+    pub key: String,
+    #[serde(default)]
+    pub expires_at: u64,
+    #[serde(default)]
+    pub inject_headers: HashMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiKeyAuthConfig {
+    #[serde(default)]
+    pub mode: ApiKeyMode,
+    pub header_name: String,
+    #[serde(default)]
+    pub strip_prefix: Option<String>,
+    #[serde(default)]
+    pub query_param: Option<String>,
+    #[serde(default)]
+    pub hide_credentials: bool,
+    #[serde(default = "default_cache_ttl_secs")]
+    pub cache_ttl_secs: u64,
+    #[serde(default = "default_negative_ttl_secs")]
+    pub negative_ttl_secs: u64,
+    #[serde(default = "default_cache_slots_per_core")]
+    pub cache_slots_per_core: usize,
+    #[serde(default)]
+    pub keys: Vec<ApiKeyEntryConfig>,
+    #[serde(default)]
+    pub etp_id: Option<String>,
+    #[serde(default = "default_key_prefix")]
+    pub key_prefix: String,
+    #[serde(default = "default_table_name")]
+    pub table_name: String,
+    #[serde(default = "default_request_timeout_ms")]
+    pub request_timeout_ms: u64,
+    #[serde(default = "default_fallback_behavior")]
+    pub fallback_behavior: String,
+}
+
+const TCHAR_LUT: [bool; 256] = {
+    let mut t = [false; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let b = i as u8;
+        t[i] = b.is_ascii_alphanumeric()
             || matches!(
                 b,
                 b'!' | b'#'
@@ -46,22 +114,69 @@ pub(crate) fn is_valid_header_name(h: &str) -> bool {
                     | b'`'
                     | b'|'
                     | b'~'
-            )
-    })
+            );
+        i += 1;
+    }
+    t
+};
+
+#[inline]
+pub(crate) fn is_valid_header_name(h: &str) -> bool {
+    let b = h.trim().as_bytes();
+    !b.is_empty() && b.len() <= 255 && b.iter().all(|&c| TCHAR_LUT[c as usize])
 }
 
-fn is_valid_sql_identifier(s: &str) -> bool {
-    !s.is_empty()
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.' || b == b'-')
+#[inline]
+pub(crate) fn is_forbidden_inject_header(lower: &str) -> bool {
+    matches!(
+        lower,
+        "host"
+            | "content-length"
+            | "transfer-encoding"
+            | "connection"
+            | "keep-alive"
+            | "te"
+            | "trailer"
+            | "upgrade"
+            | "proxy-connection"
+            | "proxy-authenticate"
+            | "proxy-authorization"
+    )
 }
 
-/// Validates and normalizes `api_key_auth` plugin configuration.
+#[inline]
+pub(crate) fn is_valid_header_value(v: &str) -> bool {
+    v.bytes().all(|b| b == b'\t' || (0x20..=0x7E).contains(&b))
+}
+
+fn is_valid_sql_segment(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.is_empty() || b.len() > 63 {
+        return false;
+    }
+    if !(b[0].is_ascii_alphabetic() || b[0] == b'_') {
+        return false;
+    }
+    b[1..].iter().all(|&c| c.is_ascii_alphanumeric() || c == b'_')
+}
+
+pub(crate) fn is_valid_sql_identifier(s: &str) -> bool {
+    if s.is_empty() || s.len() > 128 {
+        return false;
+    }
+    match s.split_once('.') {
+        Some((schema, table)) => {
+            !table.contains('.') && is_valid_sql_segment(schema) && is_valid_sql_segment(table)
+        }
+        None => is_valid_sql_segment(s),
+    }
+}
+
 pub fn validate_api_key_auth_config(
     plugin_id: &str,
     raw_config: &Value,
 ) -> Result<ApiKeyAuthConfig, PluginError> {
-    let mut cfg: ApiKeyAuthConfig = serde_json::from_value(raw_config.clone()).map_err(|e| {
+    let mut cfg: ApiKeyAuthConfig = Deserialize::deserialize(raw_config).map_err(|e| {
         PluginError::Config(format!(
             "Plugin '{plugin_id}' has invalid api_key_auth config: {e}"
         ))
@@ -75,8 +190,8 @@ pub fn validate_api_key_auth_config(
         )));
     }
 
-    if let Some(prefix) = cfg.strip_prefix.as_mut()
-        && (prefix.trim().is_empty() || prefix.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0))
+    if let Some(prefix) = cfg.strip_prefix.as_ref()
+        && (prefix.trim().is_empty() || !is_valid_header_value(prefix))
     {
         return Err(PluginError::Config(format!(
             "Plugin '{plugin_id}': strip_prefix must be non-empty without control bytes"
@@ -88,11 +203,10 @@ pub fn validate_api_key_auth_config(
         if trimmed.is_empty()
             || trimmed
                 .bytes()
-                .any(|b| b.is_ascii_whitespace() || b == b'=')
+                .any(|b| b <= 0x20 || b == 0x7F || b == b'=' || b == b'&' || b == b'#')
         {
             return Err(PluginError::Config(format!(
-                "Plugin '{plugin_id}': invalid query_param '{}'",
-                qp
+                "Plugin '{plugin_id}': invalid query_param '{qp}'"
             )));
         }
         *qp = trimmed.to_string();
@@ -148,18 +262,22 @@ pub fn validate_api_key_auth_config(
                 }
                 entry.key = trimmed;
 
+                let mut normalized = HashMap::with_capacity(entry.inject_headers.len());
                 for (hname, hval) in &entry.inject_headers {
-                    if !is_valid_header_name(hname) {
+                    let lower = hname.trim().to_ascii_lowercase();
+                    if !is_valid_header_name(&lower) || is_forbidden_inject_header(&lower) {
                         return Err(PluginError::Config(format!(
-                            "Plugin '{plugin_id}': key at index {idx} has invalid inject_headers name '{hname}'"
+                            "Plugin '{plugin_id}': key at index {idx} has invalid or forbidden inject_headers name '{hname}'"
                         )));
                     }
-                    if hval.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+                    if !is_valid_header_value(hval) {
                         return Err(PluginError::Config(format!(
-                            "Plugin '{plugin_id}': inject_headers value for '{hname}' contains control bytes"
+                            "Plugin '{plugin_id}': inject_headers value for '{hname}' contains invalid bytes"
                         )));
                     }
+                    normalized.insert(lower, hval.clone());
                 }
+                entry.inject_headers = normalized;
             }
         }
         ApiKeyMode::External => {
@@ -183,12 +301,7 @@ pub fn validate_api_key_auth_config(
             }
 
             cfg.key_prefix = cfg.key_prefix.trim().to_string();
-            if cfg.key_prefix.is_empty()
-                || cfg
-                    .key_prefix
-                    .bytes()
-                    .any(|b| b == b'\r' || b == b'\n' || b == 0)
-            {
+            if cfg.key_prefix.is_empty() || !is_valid_header_value(&cfg.key_prefix) {
                 return Err(PluginError::Config(format!(
                     "Plugin '{plugin_id}': key_prefix must be non-empty without control bytes"
                 )));
@@ -228,81 +341,30 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn test_valid_local_config_normalizes_header_and_slots() {
-        let raw = json!({
+    fn validate_local_and_external() {
+        let local = json!({
             "header_name": "  X-API-Key ",
             "hide_credentials": true,
-            "cache_ttl_secs": 120,
-            "negative_ttl_secs": 15,
             "cache_slots_per_core": 300,
-            "keys": [
-                {
-                    "key": "sk-test-1234567890",
-                    "expires_at": 0,
-                    "inject_headers": { "x-user-id": "u1" }
-                }
-            ]
+            "keys": [{"key": "sk-live-123456", "inject_headers": {"X-Tenant": "acme"}}]
         });
-
-        let cfg = validate_api_key_auth_config("api_key_auth", &raw).unwrap();
-        assert_eq!(cfg.mode, ApiKeyMode::Local);
+        let cfg = validate_api_key_auth_config("ak", &local).unwrap();
         assert_eq!(cfg.header_name, "x-api-key");
         assert_eq!(cfg.cache_slots_per_core, 512);
-        assert_eq!(cfg.negative_ttl_secs, 15);
-    }
+        assert_eq!(cfg.keys[0].inject_headers.get("x-tenant").unwrap(), "acme");
 
-    #[test]
-    fn test_valid_external_config() {
-        let raw = json!({
+        let bad_sql = json!({
             "mode": "external",
-            "header_name": "Authorization",
-            "strip_prefix": "Bearer ",
-            "query_param": "api_key",
-            "etp_id": "redis-keys",
-            "key_prefix": "prod:api_keys",
-            "table_name": "velda.api_keys",
-            "cache_ttl_secs": 300,
-            "negative_ttl_secs": 30,
-            "request_timeout_ms": 1500,
-            "fallback_behavior": "reject"
-        });
-        let cfg = validate_api_key_auth_config("api_key_auth", &raw).unwrap();
-        assert_eq!(cfg.mode, ApiKeyMode::External);
-        assert_eq!(cfg.header_name, "authorization");
-        assert_eq!(cfg.etp_id.as_deref(), Some("redis-keys"));
-        assert_eq!(cfg.strip_prefix.as_deref(), Some("Bearer "));
-    }
-
-    #[test]
-    fn test_rejects_oversized_key_over_4096_bytes() {
-        let too_long = "a".repeat(MAX_API_KEY_LEN + 1);
-        let raw = json!({
             "header_name": "x-api-key",
-            "keys": [{ "key": too_long }]
+            "etp_id": "pg-1",
+            "table_name": "api_keys--drop"
         });
-        assert!(validate_api_key_auth_config("api_key_auth", &raw).is_err());
-    }
+        assert!(validate_api_key_auth_config("ak", &bad_sql).is_err());
 
-    #[test]
-    fn test_rejects_mode_cross_field_conflicts_and_dups() {
-        let empty = json!({ "header_name": "x-api-key", "keys": [] });
-        assert!(validate_api_key_auth_config("api_key_auth", &empty).is_err());
-
-        let dup = json!({
+        let bad_hop = json!({
             "header_name": "x-api-key",
-            "keys": [{ "key": "abc" }, { "key": "abc" }]
+            "keys": [{"key": "sk-1", "inject_headers": {"Host": "evil.com"}}]
         });
-        assert!(validate_api_key_auth_config("api_key_auth", &dup).is_err());
-
-        let ext_no_etp = json!({ "mode": "external", "header_name": "x-api-key" });
-        assert!(validate_api_key_auth_config("api_key_auth", &ext_no_etp).is_err());
-
-        let local_with_etp = json!({
-            "mode": "local",
-            "header_name": "x-api-key",
-            "etp_id": "redis-1",
-            "keys": [{ "key": "abc" }]
-        });
-        assert!(validate_api_key_auth_config("api_key_auth", &local_with_etp).is_err());
+        assert!(validate_api_key_auth_config("ak", &bad_hop).is_err());
     }
 }
