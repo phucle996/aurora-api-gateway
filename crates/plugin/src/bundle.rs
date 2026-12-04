@@ -481,6 +481,20 @@ fn compile_space_from_parts(
         }
         background.push(loaded);
     }
+    for plug in &ingress {
+        if plug.task_weight() > 0 {
+            let loaded = match plug {
+                IngressPlugin::Guard(p) => LoadedPlugin::PreRoute(Arc::clone(p)),
+                IngressPlugin::Request(p) => LoadedPlugin::PreUpstream(Arc::clone(p)),
+            };
+            background.push(loaded);
+        }
+    }
+    for ep in &egress {
+        if ep.task_weight() > 0 {
+            background.push(LoadedPlugin::PostResponse(Arc::clone(ep)));
+        }
+    }
 
     let mut upstreams_table: Vec<Box<str>> = Vec::new();
     let mut plans = Vec::with_capacity(routes.len());
