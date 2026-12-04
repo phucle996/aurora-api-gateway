@@ -70,3 +70,7 @@ Small quotas ($C < 8W$) stay exact ($b = 1$). Large quotas batch per core and sh
 - [store.rs](store.rs) — Tier 1 TLS L1 cache and Tier 2 `MAP_SHARED` `SharedRateLimitPool`.
 - [sync.rs](sync.rs) — Unified `NodeSingleton` SoT sync loop and health-recovery probe.
 - [providers/](providers/mod.rs) — ETP validation, shared HTTP/1.1 & SigV4 primitives, unified RESP2 engine (`resp.rs`), and per-backend wire clients.
+
+## Benchmarks
+
+- [COMPARE.md](COMPARE.md) — Dual-KVM `tc netem` empirical comparison against Apache APISIX `3.21.0`, Kong `3.16.0.4`, and HAProxy `3.4.9` (local hot-key, 10k high-cardinality, flood fast-reject, and distributed Redis SoT).
