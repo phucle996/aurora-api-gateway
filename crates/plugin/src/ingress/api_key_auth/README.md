@@ -28,3 +28,5 @@ Ingress API key authentication plugin supporting static local verification and e
 | `table_name` | `string` | `"aurora_api_keys"` | Validated SQL / DynamoDB table identifier |
 | `request_timeout_ms` | `u64` | `2000` | `100..=30000` |
 | `fallback_behavior` | `"reject"` \| `"allow"` | `"reject"` | Action when ETP is unreachable on cold miss |
+
+- Benchmark report: [COMPARE.md](COMPARE.md)
