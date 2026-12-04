@@ -43,3 +43,5 @@ Ingress RFC 2104 HMAC-SHA256 / HMAC-SHA512 request authentication plugin executi
 ```bash
 cargo test -p aurora-plugin -- ingress::hmac_auth
 ```
+
+- Benchmark report: [COMPARE.md](COMPARE.md)

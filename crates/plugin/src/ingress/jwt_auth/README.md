@@ -59,3 +59,5 @@ Phase 1 ingress plugin (`NGX_HTTP_ACCESS_PHASE`) validating compact RFC 7519 JWT
   - Strips client-supplied headers configured in `claims_to_headers` when absent from the verified JWT on both cache hits and cold verifies.
   - Strips matched credentials from header, cookie, or query string when `hide_credentials: true`.
   - Emits `Cache-Control: no-store` on all `401` (`WWW-Authenticate: Bearer realm="aurora"` / `error="invalid_token"`) and `403` responses.
+
+- Benchmark report: [COMPARE.md](COMPARE.md)
