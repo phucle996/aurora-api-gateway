@@ -17,3 +17,5 @@ All fields are required (`#[serde(deny_unknown_fields)]`):
 | `allow_origins` | `string[]` | Non-empty list of `*`, `null`, exact `http(s)://host[:port]`, or `http(s)://*.domain[:port]` |
 | `allow_credentials` | `bool` | Emits `Access-Control-Allow-Credentials: true` when allowed; incompatible with `*`/`null` |
 | `expose_headers` | `string[]` | RFC 9110 header tokens (or `*` when `allow_credentials: false`) |
+
+- Benchmark report: [COMPARE.md](COMPARE.md)

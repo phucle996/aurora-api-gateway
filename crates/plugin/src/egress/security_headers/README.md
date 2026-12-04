@@ -25,3 +25,5 @@ All 11 keys must be declared explicitly:
 | `cross_origin_resource_policy` | `string \| null` | `"same-origin"`, `"same-site"`, `"cross-origin"`, `"none"`, or `null` |
 | `cross_domain_policies` | `string \| null` | `"none"`, `"master-only"`, `"by-content-type"`, `"by-ftp-filename"`, `"all"`, or `null` |
 | `xss_protection` | `string \| null` | `"0"`, `"1"`, `"1; mode=block"`, `"none"` (case-insensitive), or `null` |
+
+- Benchmark report: [COMPARE.md](COMPARE.md)

@@ -19,3 +19,5 @@ All four fields default to empty (`#[serde(default)]`, `#[serde(deny_unknown_fie
 | `set_headers` | `map<string, string>` | `{}` | Set or overwrite header values |
 | `append_headers` | `map<string, string>` | `{}` | Append multi-value headers |
 | `set_if_missing` | `map<string, string>` | `{}` | Set only when absent on response |
+
+- Benchmark report: [COMPARE.md](COMPARE.md)

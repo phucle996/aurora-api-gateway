@@ -19,3 +19,5 @@ Egress plugin that negotiates RFC 9110 `Accept-Encoding` (`zstd`, `br`, `gzip`, 
 | `zstd_level` | `i32` | yes | `1..=22` |
 | `zstd_dict` | `string?` | yes | `null`, `"common_json_rest"`, or Base64 dictionary |
 | `content_types` | `string[]` | yes | Exact MIME types or trailing-`/` prefixes (e.g. `text/`) |
+
+- Benchmark report: [COMPARE.md](COMPARE.md)
