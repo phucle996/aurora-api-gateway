@@ -123,10 +123,14 @@ fn ffi_pipeline_lifecycle() {
     assert_eq!(out.respond_status, 401);
     assert_eq!(out.www_authenticate, 0);
 
-    let bad_uri_in = base_ingress_input(&mut arena, b"/allow/bad uri");
+    let bad_uri_in = base_ingress_input(&mut arena, b"/allow/bad\r\nuri");
     assert_eq!(unsafe { aurora_phase_ingress(&bad_uri_in, &raw mut out) }, 0);
     assert_eq!(out.action, AURORA_INGRESS_RESPOND);
     assert_eq!(out.respond_status, 400);
+
+    let space_uri_in = base_ingress_input(&mut arena, b"/allow/my file.txt");
+    assert_eq!(unsafe { aurora_phase_ingress(&space_uri_in, &raw mut out) }, 0);
+    assert_eq!(out.action, AURORA_INGRESS_ALLOW);
 
     let mut max_sha = 0u64;
     let policy = unsafe {

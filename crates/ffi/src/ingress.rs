@@ -351,7 +351,7 @@ unsafe fn run_ingress_plugins(ctx: &IngressExecCtx<'_>, out: &mut AuroraIngressO
     let method = HttpMethod::from_bytes(unsafe { c_slice(input.method, input.method_len) });
     let query_bytes = unsafe { c_slice(input.query, input.query_len) };
     let path_clean = if path_bytes.is_empty() { b"/".as_slice() } else { path_bytes };
-    if path_clean[0] != b'/' || path_clean.iter().any(|&b| b <= 0x20 || b == 0x7f) {
+    if path_clean[0] != b'/' || path_clean.iter().any(|&b| b < 0x20 || b == 0x7f) {
         return unsafe { emit_bad_request(input, out, req_id_hdr) };
     }
 
