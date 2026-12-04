@@ -25,6 +25,8 @@ const HDR_PROMPT: HeaderKey = HeaderKey::from_static("x-ai-prompt-tokens");
 const HDR_COMPLETION: HeaderKey = HeaderKey::from_static("x-ai-completion-tokens");
 const HDR_TOTAL: HeaderKey = HeaderKey::from_static("x-ai-total-tokens");
 const HDR_CACHED: HeaderKey = HeaderKey::from_static("x-ai-cached-tokens");
+const HDR_CONTENT_ENCODING: HeaderKey = HeaderKey::from_static("content-encoding");
+const HDR_CONTENT_TYPE: HeaderKey = HeaderKey::from_static("content-type");
 const CONSUMER_SEP: u8 = 0x1f;
 const OVERFLOW_TAG: u8 = 0x1e;
 const OVERFLOW_HASH_BYTES: usize = 33;
@@ -254,6 +256,35 @@ impl PostResponsePlugin for OpenAiTokenQuotaPlugin {
     }
 
     #[inline]
+    fn wants_response_body(
+        &self,
+        _req_state: &aurora_engine::RequestState,
+        _req_headers: &HeaderView<'_>,
+        resp: &L7Response<'_>,
+        content_length: usize,
+    ) -> bool {
+        if content_length == 0 || !(200..300).contains(&resp.status) || resp.status == 204 {
+            return false;
+        }
+        if let Some(ce) = resp.headers.get(&HDR_CONTENT_ENCODING) {
+            let trimmed = ce.trim_ascii();
+            if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case(b"identity") {
+                return false;
+            }
+        }
+        if let Some(ct) = resp.headers.get(&HDR_CONTENT_TYPE) {
+            let mime = match ct.iter().position(|&b| b == b';') {
+                Some(i) => ct[..i].trim_ascii(),
+                None => ct.trim_ascii(),
+            };
+            return mime.eq_ignore_ascii_case(b"application/json")
+                || mime.eq_ignore_ascii_case(b"text/event-stream")
+                || mime.eq_ignore_ascii_case(b"text/plain");
+        }
+        true
+    }
+
+    #[inline]
     fn on_response(
         &self,
         _req_state: &aurora_engine::RequestState,
@@ -324,6 +355,12 @@ mod tests {
         let req_state = aurora_engine::RequestState::default();
 
         let mut head_resp = L7Response::empty(200);
+        head_resp
+            .headers
+            .insert("content-type", b"application/json; charset=utf-8");
+        assert!(plugin.wants_response_body(&req_state, &HeaderView::empty(), &head_resp, 256));
+        head_resp.headers.insert("content-encoding", b"gzip");
+        assert!(!plugin.wants_response_body(&req_state, &HeaderView::empty(), &head_resp, 256));
         plugin.on_response(&req_state, &HeaderView::empty(), &mut head_resp);
         assert!(head_resp.headers.get("x-ai-metering-status").is_none());
 
