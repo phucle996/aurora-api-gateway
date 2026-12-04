@@ -52,6 +52,7 @@ All fields are optional and reject unknown keys (`#[serde(deny_unknown_fields)]`
 - **Anti-CPDoS**: Every `411`, `413`, `414`, and `431` response emits `Cache-Control: no-store`.
 - **Client-header isolation**: Header counts and byte totals read `HeaderView::raw_base()`, so Aurora's own `x-request-id` directive never causes false `431` rejections or extra `ops` traversal.
 - **Fast-path header aggregation**: When `total_header_bytes <= max_single_header_bytes`, duplicate-name aggregation is mathematically unreachable and skipped (`0` name comparisons, `0` hashing). When `total_header_bytes > max_single_header_bytes`, a cold stack hash table (`<= 128` headers, `0` heap allocs) detects both consecutive and interleaved header fragmentation.
+- **Sentinel bounds & query pigeonhole short-circuit**: Disabled limits (`0`) are compiled to `u32::MAX` / `u64::MAX` sentinels so hot comparisons execute without `limit > 0` guard branches. Because `p > max_query_params` requires at least `max_query_params` bytes of `'&'` delimiters (`|query| >= max_query_params`), queries shorter than `max_query_params` skip the cold `memchr_iter(b'&', ...)` scan completely.
 - **Multiple plugins on one route**: Bundle compilation selects the strictest (`min`) non-zero `max_body_bytes` and bitwise-ORs `require_content_length` for NGINX pre-read enforcement.
 
 ## Verification

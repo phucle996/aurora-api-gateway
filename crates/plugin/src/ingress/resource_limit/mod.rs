@@ -146,24 +146,35 @@ pub struct ResourceLimitPlugin {
     max_header_bytes: u32,
     max_single_header_bytes: u32,
     require_content_length: bool,
-    _pad: [u8; 3],
+    check_header_bytes: bool,
+    _pad: [u8; 2],
     max_body_bytes: u64,
     id: Box<str>,
 }
 
 const _: () = assert!(std::mem::size_of::<ResourceLimitPlugin>() == 64);
 
+#[inline(always)]
+const fn limit_or_sentinel_u32(v: usize) -> u32 {
+    if v == 0 { u32::MAX } else { v as u32 }
+}
+
 impl ResourceLimitPlugin {
     pub fn new(id: impl Into<String>, cfg: ResourceLimitConfig) -> Self {
         Self {
-            max_uri_length: cfg.max_uri_length as u32,
-            max_query_params: cfg.max_query_params as u32,
-            max_headers_count: cfg.max_headers_count as u32,
-            max_header_bytes: cfg.max_header_bytes as u32,
-            max_single_header_bytes: cfg.max_single_header_bytes as u32,
+            max_uri_length: limit_or_sentinel_u32(cfg.max_uri_length),
+            max_query_params: limit_or_sentinel_u32(cfg.max_query_params),
+            max_headers_count: limit_or_sentinel_u32(cfg.max_headers_count),
+            max_header_bytes: limit_or_sentinel_u32(cfg.max_header_bytes),
+            max_single_header_bytes: limit_or_sentinel_u32(cfg.max_single_header_bytes),
             require_content_length: cfg.require_content_length,
-            _pad: [0; 3],
-            max_body_bytes: cfg.max_body_bytes,
+            check_header_bytes: cfg.max_header_bytes > 0 || cfg.max_single_header_bytes > 0,
+            _pad: [0; 2],
+            max_body_bytes: if cfg.max_body_bytes == 0 {
+                u64::MAX
+            } else {
+                cfg.max_body_bytes
+            },
             id: id.into().into_boxed_str(),
         }
     }
@@ -181,13 +192,10 @@ fn reject(req: &mut L7Request<'_>, status: u16, body: &'static [u8]) -> Action {
     Action::Respond(LocalResponse::from_static(status, body))
 }
 
+#[cold]
 #[inline(never)]
 fn exceeds_query_params(query: &[u8], limit: usize) -> bool {
-    let mut params = 1usize;
-    for &b in query {
-        params += usize::from(b == b'&');
-    }
-    params > limit
+    memchr::memchr_iter(b'&', query).nth(limit - 1).is_some()
 }
 
 #[derive(Clone, Copy)]
@@ -277,7 +285,11 @@ impl PreRoutePlugin for ResourceLimitPlugin {
 
     #[inline(always)]
     fn max_body_bytes(&self) -> u64 {
-        self.max_body_bytes
+        if self.max_body_bytes == u64::MAX {
+            0
+        } else {
+            self.max_body_bytes
+        }
     }
 
     #[inline(always)]
@@ -286,57 +298,50 @@ impl PreRoutePlugin for ResourceLimitPlugin {
     }
 
     fn on_request(&self, req: &mut L7Request<'_>) -> Action {
-        if self.require_content_length && req.body_chunked {
+        if self.require_content_length & req.body_chunked {
             return reject(req, 411, br#"{"error":"length_required"}"#);
         }
 
-        let body_limit = self.max_body_bytes;
-        if body_limit > 0 {
-            let body_bytes = req.content_length.max(req.body.len() as u64);
-            if body_bytes > body_limit {
-                return reject(req, 413, br#"{"error":"payload_too_large"}"#);
-            }
+        let body_bytes = req.content_length.max(req.body.len() as u64);
+        if body_bytes > self.max_body_bytes {
+            return reject(req, 413, br#"{"error":"payload_too_large"}"#);
         }
 
-        let max_uri = self.max_uri_length as usize;
-        if max_uri > 0 {
-            let qlen = req.query.len();
-            let uri_len = req.path.len().saturating_add(qlen + usize::from(qlen > 0));
-            if uri_len > max_uri {
-                return reject(req, 414, br#"{"error":"uri_too_long"}"#);
-            }
+        let qlen = req.query.len();
+        let uri_len = req.path.len().saturating_add(qlen + usize::from(qlen > 0));
+        if uri_len > self.max_uri_length as usize {
+            return reject(req, 414, br#"{"error":"uri_too_long"}"#);
         }
 
         let max_qp = self.max_query_params as usize;
-        if max_qp > 0 && !req.query.is_empty() && exceeds_query_params(req.query, max_qp) {
+        if qlen >= max_qp && exceeds_query_params(req.query, max_qp) {
             return reject(req, 414, br#"{"error":"uri_too_long"}"#);
         }
 
         let raw = req.headers.raw_base();
-        let max_hdrs = self.max_headers_count as usize;
-        if max_hdrs > 0 && raw.len() > max_hdrs {
+        let n = raw.len();
+        if n > self.max_headers_count as usize {
             return reject(req, 431, br#"{"error":"header_fields_too_large"}"#);
         }
 
-        let max_total = self.max_header_bytes as usize;
-        let max_single = self.max_single_header_bytes as usize;
-        if (max_total | max_single) != 0 {
-            let mut total = 0usize;
-            let mut max_line = 0usize;
-            for h in raw {
-                let line = h.name.len().saturating_add(h.value.len()).saturating_add(4);
-                total = total.saturating_add(line);
-                max_line = max_line.max(line);
+        if self.check_header_bytes && n > 0 {
+            let mut total_kv = 0usize;
+            let mut max_kv = 0usize;
+            let mut i = 0usize;
+            while i < n {
+                let h = &raw[i];
+                let kv = h.name.len().saturating_add(h.value.len());
+                total_kv = total_kv.saturating_add(kv);
+                max_kv = max_kv.max(kv);
+                i += 1;
             }
-            let total_over = max_total > 0 && total > max_total;
-            let line_over = max_single > 0 && max_line > max_single;
-            if total_over | line_over {
+            let total = total_kv.saturating_add(n.saturating_mul(4));
+            let max_line = max_kv.saturating_add(4);
+            let max_single = self.max_single_header_bytes as usize;
+            if (max_line > max_single) | (total > self.max_header_bytes as usize) {
                 return reject(req, 431, br#"{"error":"header_fields_too_large"}"#);
             }
-            if max_single > 0
-                && total > max_single
-                && has_aggregated_header_overflow(raw, max_single)
-            {
+            if total > max_single && has_aggregated_header_overflow(raw, max_single) {
                 return reject(req, 431, br#"{"error":"header_fields_too_large"}"#);
             }
         }
