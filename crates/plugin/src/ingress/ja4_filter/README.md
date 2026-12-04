@@ -13,3 +13,5 @@ Ingress request guard that blocks connections matching a deny list of JA4 TLS cl
 | Field | Type | Required | Notes |
 | --- | --- | --- | --- |
 | `deny` | `string[]` | yes | Non-empty list of JA4 strings or `0x<hex>` IDs |
+
+- Benchmark report: [COMPARE.md](COMPARE.md)

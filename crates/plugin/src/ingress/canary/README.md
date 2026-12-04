@@ -15,3 +15,5 @@ Ingress traffic-splitting plugin that routes matching requests to a configured `
 | `ratio` | `u32` | yes | Permille traffic ratio (`1..=999`) |
 | `rules` | `{ name, value }[]` | no | Exact case-insensitive header overrides |
 | `hash_headers` | `string[]` | yes | 1–16 headers hashed for sticky splitting |
+
+- Benchmark report: [COMPARE.md](COMPARE.md)

@@ -12,3 +12,5 @@ Ingress pre-route guard that restricts requests to an allowlist of standard RFC 
 | Field | Type | Required | Notes |
 | --- | --- | --- | --- |
 | `allowed_methods` | `string[]` | yes | Non-empty list of standard HTTP methods |
+
+- Benchmark report: [COMPARE.md](COMPARE.md)

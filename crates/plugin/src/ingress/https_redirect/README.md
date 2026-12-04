@@ -16,3 +16,5 @@ Ingress pre-route guard that redirects plaintext HTTP requests to HTTPS.
 | `status_code` | `u16` | `308` | `301`, `302`, `307`, or `308` |
 | `https_port` | `u16` | `443` | Omitted from `Location` when `443` |
 | `trust_x_forwarded_proto` | `bool` | `false` | Opt-in behind trusted TLS terminators |
+
+- Benchmark report: [COMPARE.md](COMPARE.md)

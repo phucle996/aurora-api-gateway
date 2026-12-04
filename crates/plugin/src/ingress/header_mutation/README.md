@@ -14,3 +14,5 @@ Ingress plugin that mutates request headers before upstream dispatch in determin
 | `remove_headers` | `string[]` | `[]` | RFC 9110 header names to remove |
 | `set_headers` | `map<string, string>` | `{}` | Overwrite/set header values |
 | `append_headers` | `map<string, string>` | `{}` | Append header values |
+
+- Benchmark report: [COMPARE.md](COMPARE.md)
