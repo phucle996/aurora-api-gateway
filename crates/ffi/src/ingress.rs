@@ -1,10 +1,11 @@
 use crate::abi::{
     AURORA_INGRESS_ALLOW, AURORA_INGRESS_IN_BODY_TRUNCATED, AURORA_INGRESS_IN_CHUNKED,
     AURORA_INGRESS_IN_HTTP_VER_MASK, AURORA_INGRESS_IN_HTTP_VER_SHIFT, AURORA_INGRESS_IN_HTTPS,
-    AURORA_INGRESS_MAX_BODY_BYTES, AURORA_INGRESS_RESPOND, AURORA_RESPOND_CACHE_HIT,
-    AURORA_RESPOND_REDIRECT, AURORA_RESPOND_STATUS, AuroraIngressInput, AuroraIngressOutcome,
-    AuroraSha256Ctx,
+    AURORA_INGRESS_MAX_BODY_BYTES, AURORA_INGRESS_PENDING, AURORA_INGRESS_RESPOND,
+    AURORA_RESPOND_CACHE_HIT, AURORA_RESPOND_REDIRECT, AURORA_RESPOND_STATUS, AuroraIngressInput,
+    AuroraIngressOutcome, AuroraSha256Ctx,
 };
+use crate::async_hub::{submit_pending, take_completed};
 use crate::lifecycle::with_active_space;
 use crate::marshal::{
     DropInPlace, RawHeaderStorage, alloc_and_copy, c_slice, emit_directives, emit_single_header,
@@ -13,13 +14,14 @@ use crate::marshal::{
 use aurora_engine::request_id::format_hex32_bytes;
 use aurora_engine::{
     Action, HEADER_FLAG_BYPASS, HEADER_OP_SET, HeaderDirectiveItem, HttpMethod, HttpVersion,
-    L7Request, L7RequestInit, LocalResponse, RequestState, X_REQUEST_ID_NAME,
+    L7Request, L7RequestInit, LocalResponse, RequestState, UNASSIGNED_UPSTREAM_ID,
+    X_REQUEST_ID_NAME,
 };
 use aurora_observability::global_metrics_ref;
-use aurora_plugin::CompiledGatewaySpace;
 use aurora_plugin::ingress::hmac_auth::canonical::{
     streaming_sha256_finish, streaming_sha256_init, streaming_sha256_update,
 };
+use aurora_plugin::{CompiledGatewaySpace, SpaceIngressStep, target_init};
 use std::mem::MaybeUninit;
 
 /// # Safety
@@ -357,6 +359,113 @@ unsafe fn handle_respond_action(
     0
 }
 
+struct SuspendedCall<'a> {
+    next_idx: usize,
+    targets: u32,
+    job: aurora_plugin::AsyncIngressJob,
+    chosen_upstream: Option<&'a str>,
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn handle_suspend_action(
+    ctx: &IngressExecCtx<'_>,
+    req: &L7Request<'_>,
+    suspended: SuspendedCall<'_>,
+    out: &mut AuroraIngressOutcome,
+) -> u32 {
+    let input = ctx.input;
+    let Some(pending_id) = submit_pending(
+        ctx.plan_id,
+        suspended.next_idx,
+        suspended.targets,
+        suspended.job,
+    ) else {
+        out.action = AURORA_INGRESS_RESPOND;
+        out.respond_kind = AURORA_RESPOND_STATUS;
+        out.respond_status = 503;
+        global_metrics_ref().ingress_reject();
+        if let Ok((cp, cl)) =
+            unsafe { alloc_and_copy(input.alloc_ctx, input.alloc_fn, b"application/json") }
+        {
+            out.content_type = cp;
+            out.content_type_len = cl;
+        }
+        if let Ok((bp, bl)) = unsafe {
+            alloc_and_copy(
+                input.alloc_ctx,
+                input.alloc_fn,
+                br#"{"error":"service_unavailable"}"#,
+            )
+        } {
+            out.respond_body = bp;
+            out.respond_body_len = bl;
+        }
+        let items = [
+            HeaderDirectiveItem {
+                name: X_REQUEST_ID_NAME,
+                value: ctx.req_id_hdr,
+                op: HEADER_OP_SET,
+                flags: HEADER_FLAG_BYPASS,
+            },
+            HeaderDirectiveItem {
+                name: b"cache-control",
+                value: b"no-store",
+                op: HEADER_OP_SET,
+                flags: HEADER_FLAG_BYPASS,
+            },
+        ];
+        let _ = unsafe {
+            emit_directives(
+                input.alloc_ctx,
+                input.alloc_fn,
+                items.into_iter(),
+                &mut out.headers,
+                &mut out.headers_count,
+            )
+        };
+        return 0;
+    };
+
+    out.action = AURORA_INGRESS_PENDING;
+    out.pending_id = pending_id;
+    if let Some(up) = suspended.chosen_upstream {
+        let Ok((p, l)) =
+            (unsafe { alloc_and_copy(input.alloc_ctx, input.alloc_fn, up.as_bytes()) })
+        else {
+            crate::async_hub::cancel_pending(pending_id);
+            return 1;
+        };
+        out.target_upstream = p;
+        out.target_upstream_len = l;
+    }
+    if let Some(ref rw) = req.rewrite_uri {
+        let Ok((p, l)) = (unsafe { alloc_and_copy(input.alloc_ctx, input.alloc_fn, &rw.bytes) })
+        else {
+            crate::async_hub::cancel_pending(pending_id);
+            return 1;
+        };
+        out.rewrite_uri = p;
+        out.rewrite_path_len = rw.path_len;
+        out.rewrite_uri_len = l;
+    }
+    if unsafe {
+        emit_directives(
+            input.alloc_ctx,
+            input.alloc_fn,
+            req.headers.non_bypass_directives(),
+            &mut out.headers,
+            &mut out.headers_count,
+        )
+    }
+    .is_err()
+    {
+        crate::async_hub::cancel_pending(pending_id);
+        return 1;
+    }
+    0
+}
+
 #[inline(never)]
 unsafe fn run_ingress_plugins(ctx: &IngressExecCtx<'_>, out: &mut AuroraIngressOutcome) -> u32 {
     let input = ctx.input;
@@ -441,7 +550,64 @@ unsafe fn run_ingress_plugins(ctx: &IngressExecCtx<'_>, out: &mut AuroraIngressO
         req.body_sha256 = Some(digest);
     }
 
-    let (mut action, chosen_upstream) = space.run_ingress(plan_id, req);
+    let (start_idx, init_targets) = if input.resume_token != 0 {
+        let Some(completed) = take_completed(input.resume_token) else {
+            return unsafe {
+                handle_respond_action(
+                    input,
+                    req,
+                    LocalResponse::from_static(502, br#"{"error":"upstream_error"}"#),
+                    req_id_hdr,
+                    out,
+                )
+            };
+        };
+        match completed.outcome.apply_to(req) {
+            Action::Continue => {
+                if completed.plan_id == plan_id {
+                    (completed.next_idx, completed.targets)
+                } else {
+                    (usize::MAX, completed.targets)
+                }
+            }
+            Action::Respond(resp) => {
+                return unsafe { handle_respond_action(input, req, resp, req_id_hdr, out) };
+            }
+            Action::Delay { and_then, .. } => match *and_then {
+                Action::Respond(resp) => {
+                    return unsafe { handle_respond_action(input, req, resp, req_id_hdr, out) };
+                }
+                _ => (completed.next_idx, completed.targets),
+            },
+        }
+    } else {
+        (0, target_init(UNASSIGNED_UPSTREAM_ID))
+    };
+
+    let (mut action, chosen_upstream) =
+        match space.run_ingress_from(plan_id, start_idx, init_targets, req) {
+            SpaceIngressStep::Finished(action, chosen_upstream) => (action, chosen_upstream),
+            SpaceIngressStep::Suspended {
+                next_idx,
+                targets,
+                job,
+                upstream,
+            } => {
+                return unsafe {
+                    handle_suspend_action(
+                        ctx,
+                        req,
+                        SuspendedCall {
+                            next_idx,
+                            targets,
+                            job,
+                            chosen_upstream: upstream,
+                        },
+                        out,
+                    )
+                };
+            }
+        };
     while let Action::Delay { and_then, .. } = action {
         action = *and_then;
     }

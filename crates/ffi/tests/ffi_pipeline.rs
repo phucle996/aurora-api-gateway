@@ -41,6 +41,7 @@ fn base_ingress_input(arena: &mut VecArena, path: &[u8]) -> AuroraIngressInput {
         tls_traits: 0,
         wire_traits: 0,
         _pad_fp: 0,
+        resume_token: 0,
     }
 }
 

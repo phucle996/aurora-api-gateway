@@ -3,7 +3,7 @@
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L && defined(__LP64__)
 _Static_assert(offsetof(ngx_http_gateway_ctx_t, req_body) == 64,
                "Hot ctx fields must fit inside a single 64-byte cache line");
-_Static_assert(sizeof(ngx_http_gateway_ctx_t) == 80,
+_Static_assert(sizeof(ngx_http_gateway_ctx_t) == 88,
                "ngx_http_gateway_ctx_t size regression");
 #endif
 
@@ -52,6 +52,13 @@ static void pool_cleanup_handler(void *data) {
   ngx_http_gateway_ctx_t *ctx = data;
   if (AURORA_UNLIKELY(ctx == NULL)) {
     return;
+  }
+  if (AURORA_UNLIKELY(ctx->state_flags & (AURORA_CTX_ASYNC_PENDING | AURORA_CTX_ASYNC_READY))) {
+    ctx->state_flags &= (uint16_t)~(AURORA_CTX_ASYNC_PENDING | AURORA_CTX_ASYNC_READY);
+    if (ctx->pending_id != 0ULL) {
+      ngx_http_gateway_async_cancel(ctx->pending_id);
+      ctx->pending_id = 0ULL;
+    }
   }
   if (ctx->state_flags & AURORA_CTX_IN_FLIGHT) {
     ctx->state_flags &= (uint16_t)~AURORA_CTX_IN_FLIGHT;

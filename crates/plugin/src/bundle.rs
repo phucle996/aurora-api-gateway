@@ -244,13 +244,22 @@ pub struct CompiledGatewaySpace {
     pub background: Vec<LoadedPlugin>,
 }
 
+pub enum SpaceIngressStep<'a> {
+    Finished(Action, Option<&'a str>),
+    Suspended {
+        next_idx: usize,
+        targets: u32,
+        job: crate::ingress::AsyncIngressJob,
+        upstream: Option<&'a str>,
+    },
+}
+
 impl CompiledGatewaySpace {
     #[inline]
     pub fn lookup_plan(&self, host: &[u8], path: &[u8]) -> Option<u32> {
         self.router.lookup(host, path)
     }
 
-    /// Executes Phase 1 `ingress_slice()` straight through until `Respond`/`Status` or completion.
     #[inline]
     pub fn run_ingress(&self, plan_id: u32, req: &mut L7Request<'_>) -> (Action, Option<&str>) {
         let Some(plan) = self.plans.get(plan_id as usize) else {
@@ -265,6 +274,49 @@ impl CompiledGatewaySpace {
         let upstream = crate::ingress::target_primary(targets)
             .and_then(|idx| self.upstreams[us..ue].get(idx as usize).map(|b| b.as_ref()));
         (action, upstream)
+    }
+
+    #[inline]
+    pub fn run_ingress_from(
+        &self,
+        plan_id: u32,
+        start_idx: usize,
+        mut targets: u32,
+        req: &mut L7Request<'_>,
+    ) -> SpaceIngressStep<'_> {
+        let Some(plan) = self.plans.get(plan_id as usize) else {
+            return SpaceIngressStep::Finished(Action::Continue, None);
+        };
+        let ids = plan.ingress_slice();
+        let us = plan.upstream_off as usize;
+        let ue = us + plan.upstream_len as usize;
+
+        for (offset, &pid) in ids.get(start_idx..).unwrap_or(&[]).iter().enumerate() {
+            let Some(plugin) = self.ingress.get(pid as usize) else {
+                continue;
+            };
+            match plugin.evaluate_step(req, &mut targets) {
+                crate::ingress::IngressEval::Done(Action::Continue) => continue,
+                crate::ingress::IngressEval::Done(other) => {
+                    crate::ingress::target_cancel_all(&mut targets);
+                    return SpaceIngressStep::Finished(other, None);
+                }
+                crate::ingress::IngressEval::Suspend(job) => {
+                    let upstream = crate::ingress::target_primary(targets)
+                        .and_then(|idx| self.upstreams[us..ue].get(idx as usize).map(|b| b.as_ref()));
+                    return SpaceIngressStep::Suspended {
+                        next_idx: start_idx + offset + 1,
+                        targets,
+                        job,
+                        upstream,
+                    };
+                }
+            }
+        }
+
+        let upstream = crate::ingress::target_primary(targets)
+            .and_then(|idx| self.upstreams[us..ue].get(idx as usize).map(|b| b.as_ref()));
+        SpaceIngressStep::Finished(Action::Continue, upstream)
     }
 
     /// Executes Phase 2 `egress_slice()` straight through on `L7Response`.

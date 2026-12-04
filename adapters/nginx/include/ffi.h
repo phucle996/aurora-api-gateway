@@ -4,11 +4,14 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define AURORA_ABI_VERSION 11
+#define AURORA_ABI_VERSION 12
 #define AURORA_MAX_HEADERS 64
 
 #define AURORA_INGRESS_ALLOW 0
 #define AURORA_INGRESS_RESPOND 1
+#define AURORA_INGRESS_PENDING 2
+
+#define AURORA_ASYNC_MAX_PENDING 4096U
 
 #define AURORA_RESPOND_STATUS 0
 #define AURORA_RESPOND_REDIRECT 1
@@ -120,6 +123,7 @@ typedef struct {
   uint16_t            tls_traits;
   uint16_t            wire_traits;
   uint32_t            _pad_fp;
+  uint64_t            resume_token;
 } AuroraIngressInput;
 
 typedef struct {
@@ -147,6 +151,7 @@ typedef struct {
   size_t         location_len;
 
   AuroraHeader   headers[AURORA_MAX_HEADERS];
+  uint64_t       pending_id;
 } AuroraIngressOutcome;
 
 typedef struct {
@@ -214,8 +219,8 @@ typedef struct {
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L && defined(__LP64__)
 _Static_assert(sizeof(AuroraHeader) == 40, "AuroraHeader ABI size mismatch");
 _Static_assert(sizeof(AuroraSha256Ctx) == 256, "AuroraSha256Ctx ABI size mismatch");
-_Static_assert(sizeof(AuroraIngressInput) == 176, "AuroraIngressInput ABI size mismatch");
-_Static_assert(sizeof(AuroraIngressOutcome) == 2680, "AuroraIngressOutcome ABI size mismatch");
+_Static_assert(sizeof(AuroraIngressInput) == 184, "AuroraIngressInput ABI size mismatch");
+_Static_assert(sizeof(AuroraIngressOutcome) == 2688, "AuroraIngressOutcome ABI size mismatch");
 _Static_assert(sizeof(AuroraEgressInput) == 168, "AuroraEgressInput ABI size mismatch");
 _Static_assert(sizeof(AuroraEgressOutcome) == 2592, "AuroraEgressOutcome ABI size mismatch");
 _Static_assert(sizeof(AuroraLogInput) == 128, "AuroraLogInput ABI size mismatch");
@@ -225,7 +230,9 @@ _Static_assert(offsetof(AuroraIngressInput, request_id) == 152, "AuroraIngressIn
 _Static_assert(offsetof(AuroraIngressInput, ja4) == 160, "AuroraIngressInput ja4 offset mismatch");
 _Static_assert(offsetof(AuroraIngressInput, tls_traits) == 168, "AuroraIngressInput tls_traits offset mismatch");
 _Static_assert(offsetof(AuroraIngressInput, wire_traits) == 170, "AuroraIngressInput wire_traits offset mismatch");
+_Static_assert(offsetof(AuroraIngressInput, resume_token) == 176, "AuroraIngressInput resume_token offset mismatch");
 _Static_assert(offsetof(AuroraIngressOutcome, headers) == 120, "AuroraIngressOutcome offset mismatch");
+_Static_assert(offsetof(AuroraIngressOutcome, pending_id) == 2680, "AuroraIngressOutcome pending_id offset mismatch");
 _Static_assert(offsetof(AuroraEgressInput, body) == 128, "AuroraEgressInput body offset mismatch");
 _Static_assert(offsetof(AuroraEgressInput, now_unix_nanos) == 160, "AuroraEgressInput offset mismatch");
 _Static_assert(offsetof(AuroraEgressOutcome, headers) == 16, "AuroraEgressOutcome headers offset mismatch");
@@ -255,6 +262,10 @@ void     aurora_sha256_finish(AuroraSha256Ctx *ctx, uint8_t out32[32]);
 uint32_t aurora_phase_ingress(const AuroraIngressInput *in, AuroraIngressOutcome *out);
 uint32_t aurora_phase_egress(const AuroraEgressInput *in, AuroraEgressOutcome *out);
 uint32_t aurora_phase_log(const AuroraLogInput *in);
+
+int32_t  aurora_async_eventfd(void);
+uint32_t aurora_async_poll_ready(uint64_t *out_ids, uint32_t cap);
+void     aurora_async_cancel(uint64_t pending_id);
 
 void     aurora_in_flight_enter(void);
 void     aurora_in_flight_leave(void);

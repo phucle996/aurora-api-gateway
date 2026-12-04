@@ -92,11 +92,12 @@ fn ensure_shadow_started(worker_id: u32, topology: WorkerTopology) {
 
     let (reconcile_tx, mut reconcile_rx) = mpsc::unbounded_channel::<Vec<LoadedPlugin>>();
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+    let (ready_tx, ready_rx) =
+        std::sync::mpsc::sync_channel::<(tokio::runtime::Handle, aurora_plugin::TaskHandle)>(1);
 
     let thread = std::thread::Builder::new()
         .name(format!("aurora-shadow-{worker_id}"))
         .spawn(move || {
-            aurora_engine::sys::set_thread_idle_priority();
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -104,9 +105,10 @@ fn ensure_shadow_started(worker_id: u32, topology: WorkerTopology) {
 
             let rt_handle = rt.handle().clone();
             let sup_handle = create_task_handle(rt_handle.clone(), 64);
-            let shadow_handle = create_task_handle(rt_handle, 128);
+            let shadow_handle = create_task_handle(rt_handle.clone(), 512);
             set_supervisor_handle(sup_handle.clone());
             set_core_shadow_handle(shadow_handle.clone());
+            let _ = ready_tx.send((rt_handle, shadow_handle.clone()));
 
             rt.block_on(async move {
                 let mut task_state = create_plugin_task_state();
@@ -160,6 +162,11 @@ fn ensure_shadow_started(worker_id: u32, topology: WorkerTopology) {
             });
         })
         .ok();
+
+    if let Ok((rt_handle, shadow_handle)) = ready_rx.recv() {
+        set_core_shadow_handle(shadow_handle);
+        crate::async_hub::init_async_hub(rt_handle);
+    }
 
     *guard = Some(ShadowController {
         reconcile_tx,
@@ -347,6 +354,7 @@ pub extern "C" fn aurora_process_exit() {
             let _ = t.join();
         }
     }
+    crate::async_hub::shutdown_async_hub();
 }
 
 #[cold]

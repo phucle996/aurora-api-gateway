@@ -118,10 +118,69 @@ pub trait PreRoutePlugin: Send + Sync {
     }
 }
 
+pub enum AsyncHeaderOp {
+    Set(aurora_engine::HeaderKey, Box<[u8]>),
+    Remove(aurora_engine::HeaderKey),
+}
+
+pub enum AsyncIngressOutcome {
+    Continue {
+        headers: Vec<AsyncHeaderOp>,
+        rewrite_uri: Option<aurora_engine::RewrittenUri>,
+    },
+    Respond {
+        response: aurora_engine::LocalResponse,
+        headers: Vec<(&'static [u8], &'static [u8])>,
+    },
+}
+
+impl AsyncIngressOutcome {
+    #[cold]
+    #[inline(never)]
+    pub fn apply_to(self, req: &mut L7Request<'_>) -> Action {
+        match self {
+            Self::Continue {
+                headers,
+                rewrite_uri,
+            } => {
+                for op in headers {
+                    match op {
+                        AsyncHeaderOp::Set(key, val) => req.headers.insert(&key, &val),
+                        AsyncHeaderOp::Remove(key) => req.headers.remove(&key),
+                    }
+                }
+                if let Some(rw) = rewrite_uri {
+                    req.rewrite_uri = Some(rw);
+                }
+                Action::Continue
+            }
+            Self::Respond { response, headers } => {
+                for (name, val) in headers {
+                    req.headers.insert_bypass_static(name, val);
+                }
+                Action::Respond(response)
+            }
+        }
+    }
+}
+
+pub type AsyncIngressJob =
+    std::pin::Pin<Box<dyn std::future::Future<Output = AsyncIngressOutcome> + Send + 'static>>;
+
+pub enum IngressEval {
+    Done(Action),
+    Suspend(AsyncIngressJob),
+}
+
 /// Sub-trait implemented by routing/auth/rate-limit ingress plugins.
 pub trait PreUpstreamPlugin: Send + Sync {
     fn id(&self) -> &str;
     fn on_upstream_request(&self, req: &mut L7Request<'_>, targets: &mut u32) -> Action;
+
+    #[inline(always)]
+    fn eval_ingress(&self, req: &mut L7Request<'_>, targets: &mut u32) -> IngressEval {
+        IngressEval::Done(self.on_upstream_request(req, targets))
+    }
 
     #[inline(always)]
     fn try_on_upstream_request(&self, req: &mut L7Request<'_>, targets: &mut u32) -> Option<Action> {
@@ -301,6 +360,14 @@ impl IngressPlugin {
         match self {
             Self::Guard(p) => p.on_request(req),
             Self::Request(p) => p.on_upstream_request(req, targets),
+        }
+    }
+
+    #[inline]
+    pub fn evaluate_step(&self, req: &mut L7Request<'_>, targets: &mut u32) -> IngressEval {
+        match self {
+            Self::Guard(p) => IngressEval::Done(p.on_request(req)),
+            Self::Request(p) => p.eval_ingress(req, targets),
         }
     }
 }

@@ -1,6 +1,111 @@
 #include "gateway.h"
 
+#include <unistd.h>
+
 #define AURORA_VAR_MAX_LEN ((1U << 28) - 1U)
+#define AURORA_ASYNC_SLOT_MASK (AURORA_ASYNC_MAX_PENDING - 1U)
+
+static ngx_connection_t   *g_async_conn = NULL;
+static int32_t             g_async_efd  = -1;
+static ngx_http_request_t *g_pending_reqs[AURORA_ASYNC_MAX_PENDING];
+
+static AURORA_COLD void aurora_async_wakeup_handler(ngx_event_t *ev) {
+  (void)ev;
+  if (AURORA_UNLIKELY(g_async_efd < 0)) {
+    return;
+  }
+
+  uint64_t counter = 0;
+  while (read(g_async_efd, &counter, sizeof(counter)) > 0) {
+  }
+
+  uint64_t ready_ids[64];
+  uint32_t count;
+  while ((count = aurora_async_poll_ready(ready_ids, 64)) > 0) {
+    for (uint32_t i = 0; i < count; i++) {
+      uint64_t            pid  = ready_ids[i];
+      uint32_t            slot = (uint32_t)(pid & AURORA_ASYNC_SLOT_MASK);
+      ngx_http_request_t *r    = g_pending_reqs[slot];
+      if (AURORA_UNLIKELY(r == NULL)) {
+        aurora_async_cancel(pid);
+        continue;
+      }
+
+      ngx_http_gateway_ctx_t *ctx = ngx_http_get_module_ctx(r, ngx_http_gateway_module);
+      if (AURORA_UNLIKELY(ctx == NULL || !(ctx->state_flags & AURORA_CTX_ASYNC_PENDING)
+                          || ctx->pending_id != pid)) {
+        aurora_async_cancel(pid);
+        continue;
+      }
+
+      g_pending_reqs[slot] = NULL;
+      ctx->state_flags     = (uint16_t)((ctx->state_flags & ~AURORA_CTX_ASYNC_PENDING)
+                                        | AURORA_CTX_ASYNC_READY);
+
+      ngx_connection_t *c = r->connection;
+      ngx_http_set_log_request(c->log, r);
+      r->read_event_handler  = ngx_http_block_reading;
+      r->write_event_handler = ngx_http_core_run_phases;
+      ngx_http_core_run_phases(r);
+      ngx_http_run_posted_requests(c);
+    }
+  }
+}
+
+AURORA_COLD ngx_int_t ngx_http_gateway_async_init(ngx_cycle_t *cycle, int32_t efd) {
+  ngx_memzero(g_pending_reqs, sizeof(g_pending_reqs));
+  g_async_conn = NULL;
+  g_async_efd  = efd;
+  if (efd < 0) {
+    return NGX_OK;
+  }
+
+  ngx_connection_t *c = ngx_get_connection((ngx_socket_t)efd, cycle->log);
+  if (c == NULL) {
+    return NGX_ERROR;
+  }
+  c->pool          = cycle->pool;
+  c->read->log     = cycle->log;
+  c->write->log    = cycle->log;
+  c->read->channel = 1;
+  c->write->channel = 1;
+  c->read->handler = aurora_async_wakeup_handler;
+
+  if (ngx_add_event(c->read, NGX_READ_EVENT, 0) == NGX_ERROR) {
+    ngx_free_connection(c);
+    return NGX_ERROR;
+  }
+
+  g_async_conn = c;
+  return NGX_OK;
+}
+
+AURORA_COLD void ngx_http_gateway_async_exit(void) {
+  if (g_async_conn != NULL) {
+    if (g_async_conn->read != NULL && g_async_conn->read->active) {
+      ngx_del_event(g_async_conn->read, NGX_READ_EVENT, 0);
+    }
+    ngx_free_connection(g_async_conn);
+    g_async_conn = NULL;
+  }
+  g_async_efd = -1;
+  ngx_memzero(g_pending_reqs, sizeof(g_pending_reqs));
+}
+
+AURORA_COLD void ngx_http_gateway_async_cancel(uint64_t pending_id) {
+  if (pending_id == 0ULL) {
+    return;
+  }
+  uint32_t            slot = (uint32_t)(pending_id & AURORA_ASYNC_SLOT_MASK);
+  ngx_http_request_t *r    = g_pending_reqs[slot];
+  if (r != NULL) {
+    ngx_http_gateway_ctx_t *ctx = ngx_http_get_module_ctx(r, ngx_http_gateway_module);
+    if (ctx == NULL || ctx->pending_id == pending_id) {
+      g_pending_reqs[slot] = NULL;
+    }
+  }
+  aurora_async_cancel(pending_id);
+}
 
 /* QUIRK: NGINX workers are single-threaded and aurora_phase_ingress() borrows req_body
  * synchronously, so coalescing multi-chain/file body prefixes here avoids per-request mmap. */
@@ -410,10 +515,47 @@ static AURORA_COLD void apply_rewrite_uri(ngx_http_request_t *r,
   r->valid_unparsed_uri = 0;
 }
 
+static AURORA_COLD ngx_int_t suspend_ingress_request(ngx_http_request_t *r,
+                                                     ngx_http_gateway_ctx_t *ctx,
+                                                     const AuroraIngressOutcome *out,
+                                                     uint64_t t0) {
+  if (out->target_upstream != NULL && out->target_upstream_len > 0) {
+    ctx->upstream_target.data = (u_char *)out->target_upstream;
+    ctx->upstream_target.len  = out->target_upstream_len;
+  }
+  if (AURORA_UNLIKELY(out->rewrite_uri != NULL && out->rewrite_path_len > 0)) {
+    apply_rewrite_uri(r, out->rewrite_uri, out->rewrite_path_len, out->rewrite_uri_len);
+  }
+  if (out->headers_count > 0) {
+    ngx_http_gateway_apply_header_mutations(r, out->headers, out->headers_count);
+  }
+
+  uint32_t slot        = (uint32_t)(out->pending_id & AURORA_ASYNC_SLOT_MASK);
+  g_pending_reqs[slot] = r;
+  ctx->pending_id      = out->pending_id;
+  ctx->state_flags    |= AURORA_CTX_ASYNC_PENDING;
+
+  if (r->connection->read->ready) {
+    ngx_post_event(r->connection->read, &ngx_posted_events);
+  } else if (ngx_handle_read_event(r->connection->read, 0) != NGX_OK) {
+    ctx->state_flags &= (uint16_t)~AURORA_CTX_ASYNC_PENDING;
+    ctx->pending_id   = 0ULL;
+    g_pending_reqs[slot] = NULL;
+    aurora_async_cancel(out->pending_id);
+    aurora_add_elapsed_ns(&ctx->gateway_ns, t0);
+    return NGX_HTTP_INTERNAL_SERVER_ERROR;
+  }
+
+  r->read_event_handler  = ngx_http_test_reading;
+  r->write_event_handler = ngx_http_request_empty_handler;
+  aurora_add_elapsed_ns(&ctx->gateway_ns, t0);
+  return NGX_AGAIN;
+}
+
 static AURORA_NOINLINE ngx_int_t execute_ingress_phase(ngx_http_request_t *r,
                                                        ngx_http_gateway_ctx_t *ctx) {
   uint64_t t0 =
-      (ctx->gateway_ns == 0 && !(ctx->state_flags & AURORA_CTX_BODY_READ_DONE))
+      (ctx->gateway_ns == 0 && !(ctx->state_flags & (AURORA_CTX_BODY_READ_DONE | AURORA_CTX_ASYNC_READY)))
           ? ctx->start_ns
           : aurora_monotonic_ns();
   if (!(ctx->state_flags & AURORA_CTX_IN_FLIGHT)) {
@@ -424,7 +566,7 @@ static AURORA_NOINLINE ngx_int_t execute_ingress_phase(ngx_http_request_t *r,
   ngx_str_t host = ngx_http_gateway_extract_host(r);
   if (AURORA_UNLIKELY(r == r->main
                       && (r->headers_in.content_length_n > 0 || r->headers_in.chunked)
-                      && !(ctx->state_flags & AURORA_CTX_BODY_READ_DONE))) {
+                      && !(ctx->state_flags & (AURORA_CTX_BODY_READ_DONE | AURORA_CTX_ASYNC_READY)))) {
     ngx_flag_t deferred = 0;
     ngx_int_t  brc      = start_ingress_body_capture(r, ctx, host, t0, &deferred);
     if (deferred) {
@@ -504,6 +646,11 @@ static AURORA_NOINLINE ngx_int_t execute_ingress_phase(ngx_http_request_t *r,
   }
   in.now_unix_nanos = ctx->ingress_time_nanos;
   in.request_id     = ctx->request_id;
+  if (AURORA_UNLIKELY(ctx->state_flags & AURORA_CTX_ASYNC_READY)) {
+    in.resume_token   = ctx->pending_id;
+    ctx->pending_id   = 0ULL;
+    ctx->state_flags &= (uint16_t)~AURORA_CTX_ASYNC_READY;
+  }
 
   /* QUIRK: aurora_phase_ingress unconditionally zero-initializes out on entry and on panic. */
   AuroraIngressOutcome out;
@@ -513,10 +660,15 @@ static AURORA_NOINLINE ngx_int_t execute_ingress_phase(ngx_http_request_t *r,
     return NGX_HTTP_INTERNAL_SERVER_ERROR;
   }
 
-  ctx->state_flags  |= AURORA_CTX_INGRESS_DONE;
   ctx->plan_id       = out.plan_id;
   ctx->egress_flags  = out.egress_flags;
   ctx->generation    = out.generation;
+
+  if (AURORA_UNLIKELY(out.action == AURORA_INGRESS_PENDING)) {
+    return suspend_ingress_request(r, ctx, &out, t0);
+  }
+
+  ctx->state_flags  |= AURORA_CTX_INGRESS_DONE;
 
   if (AURORA_UNLIKELY(out.action == AURORA_INGRESS_RESPOND)) {
     return send_ingress_response(r, ctx, &out);
@@ -530,8 +682,7 @@ static AURORA_NOINLINE ngx_int_t execute_ingress_phase(ngx_http_request_t *r,
     apply_rewrite_uri(r, out.rewrite_uri, out.rewrite_path_len, out.rewrite_uri_len);
   }
   if (out.headers_count > 0) {
-    ngx_http_gateway_apply_header_mutations(
-        r->pool, &r->headers_in.headers, out.headers, out.headers_count);
+    ngx_http_gateway_apply_header_mutations(r, out.headers, out.headers_count);
   }
 
   aurora_add_elapsed_ns(&ctx->gateway_ns, t0);
@@ -554,6 +705,9 @@ ngx_int_t ngx_http_gateway_ingress_handler(ngx_http_request_t *r) {
   if (AURORA_UNLIKELY(ctx->state_flags & AURORA_CTX_BODY_WAIT_PENDING)) {
     return NGX_DONE;
   }
+  if (AURORA_UNLIKELY(ctx->state_flags & AURORA_CTX_ASYNC_PENDING)) {
+    return NGX_AGAIN;
+  }
 
   return execute_ingress_phase(r, ctx);
 }
@@ -573,12 +727,12 @@ ngx_int_t ngx_http_gateway_variable_upstream(ngx_http_request_t *r,
     return NGX_ERROR;
   }
   if (!(ctx->state_flags & AURORA_CTX_INGRESS_DONE)) {
-    if (ctx->state_flags & AURORA_CTX_BODY_WAIT_PENDING) {
+    if (ctx->state_flags & (AURORA_CTX_BODY_WAIT_PENDING | AURORA_CTX_ASYNC_PENDING)) {
       v->not_found = 1;
       return NGX_ERROR;
     }
     ngx_int_t rc = execute_ingress_phase(r, ctx);
-    if (rc == NGX_ERROR || rc == NGX_DONE || rc >= NGX_HTTP_SPECIAL_RESPONSE
+    if (rc == NGX_ERROR || rc == NGX_DONE || rc == NGX_AGAIN || rc >= NGX_HTTP_SPECIAL_RESPONSE
         || (ctx->state_flags & AURORA_CTX_INGRESS_RESPONDED)) {
       v->not_found = 1;
       return NGX_ERROR;

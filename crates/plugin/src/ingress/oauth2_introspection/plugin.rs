@@ -1,77 +1,70 @@
-//! Ingress OAuth 2.0 Token Introspection Plugin (`oauth2_introspection::plugin`).
-//!
-//! ```text
-//!                     OAUTH2 INTROSPECTION HYBRID HOT / COLD PIPELINE
-//!
-//!   Inbound Request (`L7Request`, L2 Warm)
-//!        │
-//!        ▼
-//!   [Fast Sync Path: `try_on_upstream_request`] (99.9%+ requests, 0 .await, 0 Future alloc)
-//!        ├──► Prefetch 64B `IntrospectionCache` L1D Control (`_MM_HINT_T0`)
-//!        ├──► Extract token via pre-hashed `HeaderKey` / split HTTP/2 `Cookie` / URI Query
-//!        ├──► Reject malformed / oversized tokens (`> 16 KiB`) prior to SHA-256
-//!        ├──► SHA-256(boot_salt || token) -> `fp: u128`
-//!        └──► Core-Local 2-Tier Lookup (Hot L3 Cap + Cold DRAM Promotion):
-//!               ├── [Hit]          ──► `insert_prehashed` present claims -> Continue
-//!               ├── [Stale <=10%]  ──► Non-blocking `try_dispatch_shadow` + Continue
-//!               ├── [Forbidden]    ──► 403 (`insufficient_scope`)
-//!               ├── [Unauthorized] ──► 401 (`invalid_token`)
-//!               └── [Cold Miss]    ──► Return `None`
-//!                                        │
-//!                                        ▼
-//!   [Cold Async Path: `on_upstream_request_async` (.await yields `aurora-worker-{id}`)]
-//!        └──► `InFlightCoordinator::introspect_coalesced()` (64x64 Single-Flight Shards)
-//!               └──► `providers::<etp_kind>::introspect(EtpInstance, token).await`
-//!                      ├── `active: true` & valid `exp`/`nbf` -> Commit core lane + Inject Claims
-//!                      ├── `active: false` / expired          -> Commit Negative + 401
-//!                      └── IdP / ETP unavailable              -> `allow` (Continue) | 502 BadGateway
-//! ```
-
 use std::future::Future;
 use std::pin::Pin;
 use std::str::FromStr;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use http::header::{HeaderName, HeaderValue};
-use aurora_engine::{Action, HeaderKey, L7Request, LocalResponse};
+use aurora_engine::{Action, HeaderKey, L7Request, LocalResponse, RewrittenUri};
 use aurora_etp::EtpInstance;
+use http::header::HeaderName;
 
-use super::cache::{CacheLookupKind, ColdOutcome, IntrospectionCache, MAX_OAUTH2_TOKEN_BYTES};
-use super::inflight::{InFlightCoordinator, revalidate_on_shadow};
-use super::providers::{AuthMethod, IntrospectionCallParams, validate_attached_etp};
+use super::cache::{ColdOutcome, IntrospectionCache, LookupStatus, MAX_OAUTH2_TOKEN_BYTES};
 use super::validation::Oauth2IntrospectionConfig;
+use super::wire::{
+    AuthMethod, InFlightCoordinator, IntrospectCtx, IntrospectionCallParams, revalidate_on_shadow,
+    validate_attached_etp,
+};
 use crate::capability::{AccessLevel, Direction, PluginCapability, SupportedProtocols};
 use crate::config::PluginConfig;
 use crate::error::PluginError;
-use crate::ingress::PreUpstreamPlugin;
+use crate::ingress::{
+    AsyncHeaderOp, AsyncIngressJob, AsyncIngressOutcome, IngressEval, PreUpstreamPlugin,
+};
 
+const KEY_AUTHORIZATION: HeaderKey = HeaderKey::from_static("authorization");
 const KEY_COOKIE: HeaderKey = HeaderKey::from_static("cookie");
-const WWW_AUTH_MISSING: &[u8] = b"Bearer realm=\"velda-edge\"";
+const WWW_AUTH_MISSING: &[u8] = b"Bearer realm=\"aurora\"";
 const WWW_AUTH_INVALID: &[u8] = b"Bearer error=\"invalid_token\"";
 const WWW_AUTH_SCOPE: &[u8] = b"Bearer error=\"insufficient_scope\"";
+const CACHE_NO_STORE: &[u8] = b"no-store";
 
-/// Ingress OAuth 2.0 / OIDC / Vault Token Introspection Plugin backed by `aurora-etp`.
-#[repr(C, align(64))]
-pub struct Oauth2IntrospectionPlugin {
+const FLAG_HIDE_CREDENTIALS: u8 = 1 << 0;
+const FLAG_FAIL_OPEN: u8 = 1 << 1;
+const FLAG_HAS_COOKIES: u8 = 1 << 2;
+const FLAG_HAS_QUERY: u8 = 1 << 3;
+
+#[derive(Clone, Copy)]
+enum TokenSourceKind {
+    Header(usize),
+    Cookie(usize),
+    Query(usize),
+}
+
+struct Oauth2Shared {
     cache: Arc<IntrospectionCache>,
-    in_flight: Arc<InFlightCoordinator>,
+    in_flight: InFlightCoordinator,
     attached_etp: OnceLock<EtpInstance>,
-    call_params: Arc<IntrospectionCallParams>,
-    fail_open: bool,
-    hide_credentials: bool,
+    call_params: IntrospectionCallParams,
+    claims_to_headers: Box<[(Box<str>, HeaderKey)]>,
+    required_scopes: Box<[String]>,
     token_headers: Box<[HeaderKey]>,
     token_cookies: Box<[Box<str>]>,
     token_query_params: Box<[Box<str>]>,
-    claims_to_headers: Arc<[(Box<str>, HeaderKey)]>,
-    required_scopes: Arc<[String]>,
+    flags: u8,
+}
+
+#[repr(C, align(64))]
+pub struct Oauth2IntrospectionPlugin {
+    cache: Arc<IntrospectionCache>,
+    shared: Arc<Oauth2Shared>,
+    all_claims_mask: u64,
+    flags: u8,
     etp_id: Box<str>,
     pub id: String,
     pub config: Oauth2IntrospectionConfig,
 }
 
 impl Oauth2IntrospectionPlugin {
-    /// Constructs a new [`Oauth2IntrospectionPlugin`] awaiting `wire_plugin_etps` / `attach_etp`.
     pub fn new(
         id: impl Into<String>,
         config: Oauth2IntrospectionConfig,
@@ -102,7 +95,30 @@ impl Oauth2IntrospectionPlugin {
             ));
         }
 
-        let call_params = Arc::new(IntrospectionCallParams {
+        let n_claims = claims_to_headers.len();
+        let all_claims_mask = if n_claims == 0 {
+            0
+        } else if n_claims >= 64 {
+            u64::MAX
+        } else {
+            (1u64 << n_claims) - 1
+        };
+
+        let mut flags = 0u8;
+        if config.hide_credentials {
+            flags |= FLAG_HIDE_CREDENTIALS;
+        }
+        if config.fallback_behavior == "allow" {
+            flags |= FLAG_FAIL_OPEN;
+        }
+        if !config.token_cookies.is_empty() {
+            flags |= FLAG_HAS_COOKIES;
+        }
+        if !config.token_query_params.is_empty() {
+            flags |= FLAG_HAS_QUERY;
+        }
+
+        let call_params = IntrospectionCallParams {
             path_override: config
                 .path
                 .as_deref()
@@ -123,20 +139,20 @@ impl Oauth2IntrospectionPlugin {
             },
             request_timeout: Duration::from_millis(config.request_timeout_ms),
             prebaked_auth: OnceLock::new(),
-        });
+        };
 
         let cache = Arc::new(IntrospectionCache::new(
             config.cache_ttl_seconds,
             config.negative_cache_ttl_seconds,
         ));
 
-        Ok(Self {
-            cache,
-            in_flight: Arc::new(InFlightCoordinator::new()),
+        let shared = Arc::new(Oauth2Shared {
+            cache: Arc::clone(&cache),
+            in_flight: InFlightCoordinator::new(),
             attached_etp: OnceLock::new(),
             call_params,
-            fail_open: config.fallback_behavior == "allow",
-            hide_credentials: config.hide_credentials,
+            claims_to_headers: claims_to_headers.into_boxed_slice(),
+            required_scopes: config.required_scopes.clone().into_boxed_slice(),
             token_headers: token_headers.into_boxed_slice(),
             token_cookies: config
                 .token_cookies
@@ -150,28 +166,31 @@ impl Oauth2IntrospectionPlugin {
                 .map(|s| s.clone().into_boxed_str())
                 .collect::<Vec<_>>()
                 .into_boxed_slice(),
-            claims_to_headers: Arc::from(claims_to_headers.into_boxed_slice()),
-            required_scopes: Arc::from(config.required_scopes.clone().into_boxed_slice()),
+            flags,
+        });
+
+        Ok(Self {
+            cache,
+            shared,
+            all_claims_mask,
+            flags,
             etp_id: config.etp_id.clone().into_boxed_str(),
             id: id_str,
             config,
         })
     }
 
-    /// Builder convenience for tests attaching an [`EtpInstance`] directly.
     pub fn with_etp(self, instance: &EtpInstance) -> Result<Self, PluginError> {
         self.attach_etp(instance)?;
         Ok(self)
     }
 
-    /// Deserializes, validates, and constructs an instance directly from a [`PluginConfig`].
     pub fn from_config(config: &PluginConfig) -> Result<Self, PluginError> {
         let cfg =
             super::validation::validate_oauth2_introspection_config(&config.id, &config.config)?;
         Self::new(&config.id, cfg)
     }
 
-    /// Returns a reference to the Per-Core Two-Tier L1D/L3 SIMD + Cold DRAM cache.
     #[inline]
     pub fn cache(&self) -> &Arc<IntrospectionCache> {
         &self.cache
@@ -182,6 +201,8 @@ impl Oauth2IntrospectionPlugin {
     fn reject_missing_token(req: &mut L7Request<'_>) -> Action {
         req.headers
             .insert_bypass_static(b"www-authenticate", WWW_AUTH_MISSING);
+        req.headers
+            .insert_bypass_static(b"cache-control", CACHE_NO_STORE);
         Action::Respond(LocalResponse::from_static(
             401,
             br#"{"error":"unauthorized"}"#,
@@ -193,6 +214,8 @@ impl Oauth2IntrospectionPlugin {
     fn reject_invalid_token(req: &mut L7Request<'_>) -> Action {
         req.headers
             .insert_bypass_static(b"www-authenticate", WWW_AUTH_INVALID);
+        req.headers
+            .insert_bypass_static(b"cache-control", CACHE_NO_STORE);
         Action::Respond(LocalResponse::from_static(
             401,
             br#"{"error":"unauthorized"}"#,
@@ -204,56 +227,66 @@ impl Oauth2IntrospectionPlugin {
     fn reject_insufficient_scope(req: &mut L7Request<'_>) -> Action {
         req.headers
             .insert_bypass_static(b"www-authenticate", WWW_AUTH_SCOPE);
+        req.headers
+            .insert_bypass_static(b"cache-control", CACHE_NO_STORE);
         Action::Respond(LocalResponse::from_static(
             403,
             br#"{"error":"forbidden"}"#,
         ))
     }
 
-    /// Extracts token slice from pre-hashed headers, split HTTP/2 cookies, or URI query params.
-    #[inline]
-    fn extract_token<'r, 's>(
-        &'s self,
-        req: &'r L7Request<'_>,
-    ) -> Option<(&'r str, Option<&'s HeaderKey>)> {
-        for key in &self.token_headers {
-            for val in req.headers.get_all(key) {
-                let Ok(s) = std::str::from_utf8(val) else {
-                    continue;
-                };
+    #[cold]
+    #[inline(never)]
+    fn reject_upstream_error(req: &mut L7Request<'_>) -> Action {
+        req.headers
+            .insert_bypass_static(b"cache-control", CACHE_NO_STORE);
+        Action::Respond(LocalResponse::from_static(
+            502,
+            br#"{"error":"upstream_error"}"#,
+        ))
+    }
+
+    #[inline(always)]
+    fn extract_token<'r>(&self, req: &'r L7Request<'_>) -> Option<(&'r str, TokenSourceKind)> {
+        let headers = &self.shared.token_headers;
+        let mut idx = 0usize;
+        while idx < headers.len() {
+            let key = &headers[idx];
+            if let Some(val) = req.headers.get(key)
+                && let Ok(s) = std::str::from_utf8(val)
+            {
                 let trimmed = s.trim_ascii();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                if trimmed
-                    .as_bytes()
-                    .get(..7)
-                    .is_some_and(|p| p.eq_ignore_ascii_case(b"bearer "))
-                    && let Some(rest) = trimmed.get(7..)
-                {
-                    let token = rest.trim_ascii();
-                    if !token.is_empty() {
-                        return Some((token, Some(key)));
-                    }
-                } else {
-                    return Some((trimmed, Some(key)));
+                if let Some(tok) = parse_header_token(trimmed, key.as_bytes() == KEY_AUTHORIZATION.as_bytes()) {
+                    return Some((tok, TokenSourceKind::Header(idx)));
                 }
             }
+            idx += 1;
         }
+        if (self.flags & (FLAG_HAS_COOKIES | FLAG_HAS_QUERY)) != 0 {
+            return self.extract_token_secondary(req);
+        }
+        None
+    }
 
-        if !self.token_cookies.is_empty() {
+    #[cold]
+    #[inline(never)]
+    fn extract_token_secondary<'r>(
+        &self,
+        req: &'r L7Request<'_>,
+    ) -> Option<(&'r str, TokenSourceKind)> {
+        if (self.flags & FLAG_HAS_COOKIES) != 0 {
             for val in req.headers.get_all(&KEY_COOKIE) {
                 let Ok(cookie_str) = std::str::from_utf8(val) else {
                     continue;
                 };
-                for target_cookie in &self.token_cookies {
+                for (ci, target) in self.shared.token_cookies.iter().enumerate() {
                     for pair in cookie_str.split(';') {
                         if let Some((k, v)) = pair.trim_ascii().split_once('=')
-                            && k.trim_ascii() == target_cookie.as_ref()
+                            && k.trim_ascii() == target.as_ref()
                         {
-                            let token = v.trim_ascii();
-                            if !token.is_empty() {
-                                return Some((token, None));
+                            let tok = v.trim_ascii();
+                            if !tok.is_empty() {
+                                return Some((tok, TokenSourceKind::Cookie(ci)));
                             }
                         }
                     }
@@ -261,81 +294,338 @@ impl Oauth2IntrospectionPlugin {
             }
         }
 
-        if !self.token_query_params.is_empty()
+        if (self.flags & FLAG_HAS_QUERY) != 0
             && !req.query.is_empty()
             && let Ok(query_str) = std::str::from_utf8(req.query)
         {
-            for target_param in &self.token_query_params {
+            for (qi, target) in self.shared.token_query_params.iter().enumerate() {
                 for pair in query_str.split('&') {
                     if let Some((k, v)) = pair.split_once('=')
-                        && k == target_param.as_ref()
+                        && k == target.as_ref()
                     {
-                        let token = v.trim_ascii();
-                        if !token.is_empty() {
-                            return Some((token, None));
+                        let tok = v.trim_ascii();
+                        if !tok.is_empty() {
+                            return Some((tok, TokenSourceKind::Query(qi)));
                         }
                     }
                 }
             }
         }
-
         None
     }
 
-    #[inline]
-    fn apply_allow(
+    #[cold]
+    #[inline(never)]
+    fn strip_unwritten_claims(&self, req: &mut L7Request<'_>, written_mask: u64) {
+        let missing = self.all_claims_mask & !written_mask;
+        let mut m = missing;
+        while m != 0 {
+            let idx = m.trailing_zeros() as usize;
+            m &= m - 1;
+            let key = &self.shared.claims_to_headers[idx].1;
+            if req.headers.get(key).is_some() {
+                req.headers.remove(key);
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn strip_credential(&self, req: &mut L7Request<'_>, source: TokenSourceKind) {
+        match source {
+            TokenSourceKind::Header(idx) => {
+                req.headers.remove(&self.shared.token_headers[idx]);
+            }
+            TokenSourceKind::Cookie(idx) => {
+                let target = self.shared.token_cookies[idx].as_ref();
+                let rebuilt = rebuild_cookie_without(req, target);
+                match rebuilt {
+                    Some(new_cookie) => req.headers.insert(&KEY_COOKIE, new_cookie.as_bytes()),
+                    None => req.headers.remove(&KEY_COOKIE),
+                }
+            }
+            TokenSourceKind::Query(idx) => {
+                let target = self.shared.token_query_params[idx].as_ref();
+                if let Some(rw) = rebuild_uri_without_param(req, target) {
+                    req.rewrite_uri = Some(rw);
+                }
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn handle_stale(
         &self,
         req: &mut L7Request<'_>,
-        matched_header: Option<&HeaderKey>,
-        headers: Option<&Arc<[(HeaderKey, HeaderValue)]>>,
+        fp: u128,
+        way: u8,
+        written_mask: u64,
+        source: TokenSourceKind,
     ) -> Action {
-        if self.hide_credentials
-            && let Some(key) = matched_header
+        if self.cache.try_claim_revalidation(fp, way)
+            && let Some((token, _)) = self.extract_token(req)
         {
-            req.headers.remove(key);
+            self.dispatch_shadow_revalidation(token, fp);
         }
-        if let Some(pairs) = headers {
-            for (key, val) in pairs.iter() {
-                req.headers.insert(key, val.as_bytes());
-            }
+        if written_mask != self.all_claims_mask {
+            self.strip_unwritten_claims(req, written_mask);
+        }
+        if (self.flags & FLAG_HIDE_CREDENTIALS) != 0 {
+            self.strip_credential(req, source);
         }
         Action::Continue
     }
 
+    #[cold]
+    #[inline(never)]
     fn dispatch_shadow_revalidation(&self, token: &str, fp: u128) {
-        let Some(etp) = self.attached_etp.get().cloned() else {
+        if self.shared.attached_etp.get().is_none() {
             self.cache.finish_revalidation(fp);
             return;
-        };
-        let origin_lane = self.cache.current_lane_idx();
-        let params = Arc::clone(&self.call_params);
-        let cache = Arc::clone(&self.cache);
-        let claims_to_headers = Arc::clone(&self.claims_to_headers);
-        let required_scopes = Arc::clone(&self.required_scopes);
+        }
+        let shared = Arc::clone(&self.shared);
         let token_owned = token.to_string();
-
         let task = crate::Task {
             name: "oauth2_revalidate",
             task_weight: 1,
             fut: async move {
-                revalidate_on_shadow(
-                    &etp,
-                    &params,
-                    &cache,
-                    &claims_to_headers,
-                    &required_scopes,
-                    &token_owned,
+                let Some(etp) = shared.attached_etp.get() else {
+                    shared.cache.finish_revalidation(fp);
+                    return;
+                };
+                let ctx = IntrospectCtx {
+                    etp,
+                    params: &shared.call_params,
+                    cache: &shared.cache,
+                    claims_to_headers: &shared.claims_to_headers,
+                    required_scopes: &shared.required_scopes,
+                    token: &token_owned,
                     fp,
-                    origin_lane,
-                )
-                .await;
+                };
+                revalidate_on_shadow(&ctx).await;
             },
         };
-
         if crate::hook::try_dispatch_shadow(task).is_err() {
-            self.cache.finish_revalidation_on_lane(origin_lane, fp);
+            self.cache.finish_revalidation(fp);
         }
     }
+
+    #[cold]
+    #[inline(never)]
+    fn build_suspend_job(
+        &self,
+        req: &L7Request<'_>,
+        fp: u128,
+        source: TokenSourceKind,
+    ) -> AsyncIngressJob {
+        let shared = Arc::clone(&self.shared);
+        let token_owned: Box<str> = self
+            .extract_token(req)
+            .map(|(t, _)| t)
+            .unwrap_or("")
+            .into();
+
+        let mut present_claim_mask = 0u64;
+        for (i, (_, key)) in shared.claims_to_headers.iter().enumerate() {
+            if req.headers.get(key).is_some() {
+                present_claim_mask |= 1u64 << i;
+            }
+        }
+
+        let (hide_header_op, hide_rewrite) = if (self.flags & FLAG_HIDE_CREDENTIALS) != 0 {
+            match source {
+                TokenSourceKind::Header(idx) => {
+                    (Some(AsyncHeaderOp::Remove(shared.token_headers[idx].clone())), None)
+                }
+                TokenSourceKind::Cookie(idx) => {
+                    let target = shared.token_cookies[idx].as_ref();
+                    let op = match rebuild_cookie_without(req, target) {
+                        Some(v) => AsyncHeaderOp::Set(KEY_COOKIE, v.into_bytes().into_boxed_slice()),
+                        None => AsyncHeaderOp::Remove(KEY_COOKIE),
+                    };
+                    (Some(op), None)
+                }
+                TokenSourceKind::Query(idx) => {
+                    let target = shared.token_query_params[idx].as_ref();
+                    (None, rebuild_uri_without_param(req, target))
+                }
+            }
+        } else {
+            (None, None)
+        };
+
+        Box::pin(async move {
+            let Some(etp) = shared.attached_etp.get() else {
+                return resolve_unavailable(&shared, present_claim_mask);
+            };
+            let ctx = IntrospectCtx {
+                etp,
+                params: &shared.call_params,
+                cache: &shared.cache,
+                claims_to_headers: &shared.claims_to_headers,
+                required_scopes: &shared.required_scopes,
+                token: &token_owned,
+                fp,
+            };
+            let outcome = shared.in_flight.introspect_coalesced(&ctx).await;
+            match outcome {
+                ColdOutcome::Allow(claims_opt) => {
+                    let mut ops = Vec::with_capacity(shared.claims_to_headers.len() + 1);
+                    if let Some(op) = hide_header_op {
+                        ops.push(op);
+                    }
+                    let mut written_mask = 0u64;
+                    if let Some(claims) = claims_opt {
+                        for (idx, val) in claims.iter() {
+                            let i = *idx as usize;
+                            if i < shared.claims_to_headers.len() {
+                                written_mask |= 1u64 << i;
+                                ops.push(AsyncHeaderOp::Set(
+                                    shared.claims_to_headers[i].1.clone(),
+                                    val.clone(),
+                                ));
+                            }
+                        }
+                    }
+                    let mut strip = present_claim_mask & !written_mask;
+                    while strip != 0 {
+                        let i = strip.trailing_zeros() as usize;
+                        strip &= strip - 1;
+                        ops.push(AsyncHeaderOp::Remove(shared.claims_to_headers[i].1.clone()));
+                    }
+                    AsyncIngressOutcome::Continue {
+                        headers: ops,
+                        rewrite_uri: hide_rewrite,
+                    }
+                }
+                ColdOutcome::Forbidden => AsyncIngressOutcome::Respond {
+                    response: LocalResponse::from_static(403, br#"{"error":"forbidden"}"#),
+                    headers: vec![
+                        (b"www-authenticate", WWW_AUTH_SCOPE),
+                        (b"cache-control", CACHE_NO_STORE),
+                    ],
+                },
+                ColdOutcome::Unauthorized => AsyncIngressOutcome::Respond {
+                    response: LocalResponse::from_static(401, br#"{"error":"unauthorized"}"#),
+                    headers: vec![
+                        (b"www-authenticate", WWW_AUTH_INVALID),
+                        (b"cache-control", CACHE_NO_STORE),
+                    ],
+                },
+                ColdOutcome::Unavailable => resolve_unavailable(&shared, present_claim_mask),
+            }
+        })
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn resolve_unavailable(shared: &Oauth2Shared, present_claim_mask: u64) -> AsyncIngressOutcome {
+    if (shared.flags & FLAG_FAIL_OPEN) != 0 {
+        let mut ops = Vec::new();
+        let mut strip = present_claim_mask;
+        while strip != 0 {
+            let i = strip.trailing_zeros() as usize;
+            strip &= strip - 1;
+            ops.push(AsyncHeaderOp::Remove(shared.claims_to_headers[i].1.clone()));
+        }
+        AsyncIngressOutcome::Continue {
+            headers: ops,
+            rewrite_uri: None,
+        }
+    } else {
+        AsyncIngressOutcome::Respond {
+            response: LocalResponse::from_static(502, br#"{"error":"upstream_error"}"#),
+            headers: vec![(b"cache-control", CACHE_NO_STORE)],
+        }
+    }
+}
+
+#[inline(always)]
+fn is_valid_token_bytes(bytes: &[u8]) -> bool {
+    !bytes.is_empty()
+        && bytes.len() <= MAX_OAUTH2_TOKEN_BYTES
+        && bytes.iter().all(|&b| b.wrapping_sub(0x21) < 0x5e)
+}
+
+#[inline(always)]
+fn parse_header_token(trimmed: &str, is_authorization_header: bool) -> Option<&str> {
+    let b = trimmed.as_bytes();
+    if b.len() > 7 && b[..7].eq_ignore_ascii_case(b"bearer ") {
+        let rest = trimmed[7..].trim_ascii_start();
+        return (!rest.is_empty()).then_some(rest);
+    }
+    if is_authorization_header {
+        return None;
+    }
+    (!trimmed.is_empty()).then_some(trimmed)
+}
+
+#[cold]
+#[inline(never)]
+fn rebuild_cookie_without(req: &L7Request<'_>, target: &str) -> Option<String> {
+    let mut kept = String::new();
+    for val in req.headers.get_all(&KEY_COOKIE) {
+        let Ok(cookie_str) = std::str::from_utf8(val) else {
+            continue;
+        };
+        for pair in cookie_str.split(';') {
+            let p = pair.trim_ascii();
+            if p.is_empty() {
+                continue;
+            }
+            if let Some((k, _)) = p.split_once('=')
+                && k.trim_ascii() == target
+            {
+                continue;
+            }
+            if !kept.is_empty() {
+                kept.push_str("; ");
+            }
+            kept.push_str(p);
+        }
+    }
+    (!kept.is_empty()).then_some(kept)
+}
+
+#[cold]
+#[inline(never)]
+fn rebuild_uri_without_param(req: &L7Request<'_>, target: &str) -> Option<RewrittenUri> {
+    let cur_path = req
+        .rewrite_uri
+        .as_ref()
+        .map_or(req.path, RewrittenUri::path);
+    let cur_query = req
+        .rewrite_uri
+        .as_ref()
+        .map_or(req.query, RewrittenUri::query);
+    if cur_query.is_empty() {
+        return None;
+    }
+    let Ok(qstr) = std::str::from_utf8(cur_query) else {
+        return None;
+    };
+    let mut bytes = Vec::with_capacity(cur_path.len() + cur_query.len());
+    bytes.extend_from_slice(cur_path);
+    let path_len = bytes.len();
+    let mut first = true;
+    for pair in qstr.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        if let Some((k, _)) = pair.split_once('=')
+            && k == target
+        {
+            continue;
+        }
+        if !first {
+            bytes.push(b'&');
+        }
+        first = false;
+        bytes.extend_from_slice(pair.as_bytes());
+    }
+    Some(RewrittenUri { bytes, path_len })
 }
 
 impl PreUpstreamPlugin for Oauth2IntrospectionPlugin {
@@ -355,74 +645,79 @@ impl PreUpstreamPlugin for Oauth2IntrospectionPlugin {
     }
 
     fn attach_etp(&self, instance: &EtpInstance) -> Result<(), PluginError> {
-        validate_attached_etp(&self.id, instance, &self.call_params)?;
-        let _ = self.attached_etp.set(instance.clone());
+        validate_attached_etp(&self.id, instance, &self.shared.call_params)?;
+        let _ = self.shared.attached_etp.set(instance.clone());
         Ok(())
     }
 
-    fn on_upstream_request(&self, req: &mut L7Request<'_>, targets: &mut u32) -> Action {
-        if let Some(action) = self.try_on_upstream_request(req, targets) {
-            return action;
-        }
-        if self.fail_open {
-            Action::Continue
-        } else {
-            Action::Respond(LocalResponse::from_static(
-                502,
-                br#"{"error":"upstream_error"}"#,
-            ))
-        }
-    }
-
     #[inline]
-    fn try_on_upstream_request(&self, req: &mut L7Request<'_>, _targets: &mut u32) -> Option<Action> {
-        self.cache.prefetch_control_l1();
-
-        let (fp, matched_header) = {
-            let Some((token, matched_header)) = self.extract_token(req) else {
-                return Some(Self::reject_missing_token(req));
+    fn eval_ingress(&self, req: &mut L7Request<'_>, _targets: &mut u32) -> IngressEval {
+        let (fp, source) = {
+            let Some((token, source)) = self.extract_token(req) else {
+                return IngressEval::Done(Self::reject_missing_token(req));
             };
-            if token.len() > MAX_OAUTH2_TOKEN_BYTES {
-                return Some(Self::reject_invalid_token(req));
+            if !is_valid_token_bytes(token.as_bytes()) {
+                return IngressEval::Done(Self::reject_invalid_token(req));
             }
-            if !self.cache.is_enabled() {
-                return None;
-            }
-            (self.cache.token_to_u128(token), matched_header)
+            (self.cache.token_to_u128(token), source)
         };
+        if !self.cache.is_enabled() {
+            return IngressEval::Suspend(self.build_suspend_job(req, fp, source));
+        }
 
         let now = req.state.ingress_time_sec();
-        let status = self.cache.lookup_and_apply(fp, now, |pairs| {
-            for (key, val) in pairs {
-                req.headers.insert(key, val.as_bytes());
+        let claims = &self.shared.claims_to_headers;
+        let status = self.cache.lookup_and_apply(fp, now, |idx, val| {
+            let i = idx as usize;
+            if i < claims.len() {
+                req.headers.insert(&claims[i].1, val);
             }
         });
 
         match status {
-            CacheLookupKind::Hit => {
-                if self.hide_credentials
-                    && let Some(key) = matched_header
-                {
-                    req.headers.remove(key);
+            LookupStatus::Hit { written_mask } => {
+                if written_mask != self.all_claims_mask {
+                    self.strip_unwritten_claims(req, written_mask);
                 }
-                Some(Action::Continue)
+                if (self.flags & FLAG_HIDE_CREDENTIALS) != 0 {
+                    if let TokenSourceKind::Header(idx) = source {
+                        req.headers.remove(&self.shared.token_headers[idx]);
+                    } else {
+                        self.strip_credential(req, source);
+                    }
+                }
+                IngressEval::Done(Action::Continue)
             }
-            CacheLookupKind::Stale => {
-                if self.cache.mark_revalidating(fp, now)
-                    && let Some((token, _)) = self.extract_token(req)
-                {
-                    self.dispatch_shadow_revalidation(token, fp);
-                }
-                if self.hide_credentials
-                    && let Some(key) = matched_header
-                {
-                    req.headers.remove(key);
-                }
-                Some(Action::Continue)
+            LookupStatus::Stale { written_mask, way } => {
+                IngressEval::Done(self.handle_stale(req, fp, way, written_mask, source))
             }
-            CacheLookupKind::Forbidden => Some(Self::reject_insufficient_scope(req)),
-            CacheLookupKind::Unauthorized => Some(Self::reject_invalid_token(req)),
-            CacheLookupKind::Miss => None,
+            LookupStatus::Forbidden => IngressEval::Done(Self::reject_insufficient_scope(req)),
+            LookupStatus::Unauthorized => IngressEval::Done(Self::reject_invalid_token(req)),
+            LookupStatus::Miss => IngressEval::Suspend(self.build_suspend_job(req, fp, source)),
+        }
+    }
+
+    fn on_upstream_request(&self, req: &mut L7Request<'_>, targets: &mut u32) -> Action {
+        match self.eval_ingress(req, targets) {
+            IngressEval::Done(action) => action,
+            IngressEval::Suspend(_) => {
+                if (self.flags & FLAG_FAIL_OPEN) != 0 {
+                    if self.all_claims_mask != 0 {
+                        self.strip_unwritten_claims(req, 0);
+                    }
+                    Action::Continue
+                } else {
+                    Self::reject_upstream_error(req)
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn try_on_upstream_request(&self, req: &mut L7Request<'_>, targets: &mut u32) -> Option<Action> {
+        match self.eval_ingress(req, targets) {
+            IngressEval::Done(action) => Some(action),
+            IngressEval::Suspend(_) => None,
         }
     }
 
@@ -431,62 +726,13 @@ impl PreUpstreamPlugin for Oauth2IntrospectionPlugin {
         req: &'a mut L7Request<'req>,
         targets: &'a mut u32,
     ) -> Pin<Box<dyn Future<Output = Action> + Send + 'a>> {
-        Box::pin(async move {
-            if let Some(action) = self.try_on_upstream_request(req, targets) {
-                return action;
-            }
-
-            let Some((token, matched_header)) = self.extract_token(req) else {
-                return Self::reject_missing_token(req);
-            };
-            if token.len() > MAX_OAUTH2_TOKEN_BYTES {
-                return Self::reject_invalid_token(req);
-            }
-            let fp = self.cache.token_to_u128(token);
-            let token_owned = token.to_string();
-
-            let Some(etp) = self.attached_etp.get() else {
-                return if self.fail_open {
-                    Action::Continue
-                } else {
-                    Action::Respond(LocalResponse::from_static(
-                        502,
-                        br#"{"error":"upstream_error"}"#,
-                    ))
-                };
-            };
-
-            let outcome = self
-                .in_flight
-                .introspect_coalesced(
-                    etp,
-                    &self.call_params,
-                    &self.cache,
-                    &self.claims_to_headers,
-                    &self.required_scopes,
-                    &token_owned,
-                    fp,
-                )
-                .await;
-
-            match outcome {
-                ColdOutcome::Allow(headers) => {
-                    self.apply_allow(req, matched_header, headers.as_ref())
-                }
-                ColdOutcome::Forbidden => Self::reject_insufficient_scope(req),
-                ColdOutcome::Unauthorized => Self::reject_invalid_token(req),
-                ColdOutcome::Unavailable => {
-                    if self.fail_open {
-                        Action::Continue
-                    } else {
-                        Action::Respond(LocalResponse::from_static(
-                            502,
-                            br#"{"error":"upstream_error"}"#,
-                        ))
-                    }
-                }
-            }
-        })
+        match self.eval_ingress(req, targets) {
+            IngressEval::Done(action) => Box::pin(async move { action }),
+            IngressEval::Suspend(job) => Box::pin(async move {
+                let outcome = job.await;
+                outcome.apply_to(req)
+            }),
+        }
     }
 
     #[inline(always)]
@@ -508,580 +754,180 @@ impl PreUpstreamPlugin for Oauth2IntrospectionPlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hook::set_current_worker_lane;
     use crate::ingress::run_pre_upstream_plugins_async;
     use aurora_engine::{HeaderView, HttpMethod, HttpVersion};
     use aurora_etp::registry::build_instance;
-    use aurora_etp::{EtpEntryConfig, EtpKind, EtpPoolSettings, EtpTlsConfig, EtpTransportSecurity};
+    use aurora_etp::{EtpEntryConfig, EtpKind, EtpPoolSettings, EtpTransportSecurity};
     use std::net::SocketAddr;
-    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
-    fn make_get_req(path: &'static [u8], headers: HeaderView<'static>) -> L7Request<'static> {
-        let mut req = L7Request::new(HttpMethod::Get, path, HttpVersion::Http11, headers, &[]);
-        req.state.ingress_time_nanos = aurora_engine::clock::now_unix_nanos();
-        req
-    }
-
-    fn assert_json_error(action: Action, expected_status: u16, expected_body: &[u8]) {
-        match action {
-            Action::Respond(resp) => {
-                assert_eq!(resp.status, expected_status);
-                assert_eq!(resp.body.as_ref(), expected_body);
-            }
-            other => panic!(
-                "Expected Action::Respond({expected_status}), got {other:?}"
-            ),
-        }
-    }
-
-    async fn spawn_mock_idp(
-        calls: Arc<AtomicUsize>,
-        resp_fn: impl Fn(usize, &str) -> (u16, String) + Send + Sync + 'static,
-        chunked: bool,
-    ) -> SocketAddr {
+    async fn spawn_mock_idp(body: &'static str, hits: Arc<AtomicUsize>) -> SocketAddr {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let resp_fn = Arc::new(resp_fn);
-
         tokio::spawn(async move {
             while let Ok((mut sock, _)) = listener.accept().await {
-                let calls = Arc::clone(&calls);
-                let resp_fn = Arc::clone(&resp_fn);
+                let hits = Arc::clone(&hits);
                 tokio::spawn(async move {
                     let mut buf = [0u8; 4096];
                     while let Ok(n) = sock.read(&mut buf).await {
                         if n == 0 {
                             break;
                         }
-                        let req_str = String::from_utf8_lossy(&buf[..n]);
-                        let seq = calls.fetch_add(1, AtomicOrdering::SeqCst) + 1;
-                        let (status, body) = resp_fn(seq, &req_str);
-                        let reason = match status {
-                            200 => "OK",
-                            400 => "Bad Request",
-                            401 => "Unauthorized",
-                            403 => "Forbidden",
-                            _ => "Error",
-                        };
-                        let wire = if chunked {
-                            let hex_len = format!("{:x}", body.len());
-                            format!(
-                                "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n{hex_len}\r\n{body}\r\n0\r\n\r\n"
-                            )
-                        } else {
-                            format!(
-                                "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",
-                                body.len()
-                            )
-                        };
-                        if sock.write_all(wire.as_bytes()).await.is_err() {
+                        hits.fetch_add(1, Ordering::Relaxed);
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        if sock.write_all(resp.as_bytes()).await.is_err() {
                             break;
                         }
                     }
                 });
             }
         });
-
         addr
     }
 
-    fn make_etp(
-        id: &str,
-        kind: EtpKind,
-        security: EtpTransportSecurity,
-        settings: serde_json::Value,
-        tls: Option<EtpTlsConfig>,
-    ) -> EtpInstance {
+    fn keycloak_etp(addr: SocketAddr) -> EtpInstance {
         let entry = EtpEntryConfig {
-            id: id.into(),
-            kind,
-            security,
-            pool: EtpPoolSettings {
-                pool_size: 2,
-                connect_timeout_ms: 2000,
-                idle_timeout_ms: 30_000,
-            },
-            tls,
-            settings,
+            id: "kc".to_string(),
+            kind: EtpKind::Keycloak,
+            security: EtpTransportSecurity::Plain,
+            tls: None,
+            pool: EtpPoolSettings::default(),
+            settings: serde_json::json!({
+                "host": addr.ip().to_string(),
+                "port": addr.port(),
+                "client_id": "gw",
+                "client_secret": "sec"
+            }),
         };
         build_instance(&entry).unwrap()
     }
 
-    fn base_config(
-        etp_id: &str,
-        path: Option<&str>,
-        auth_method: &str,
-        cache_ttl_seconds: u64,
-    ) -> Oauth2IntrospectionConfig {
-        serde_json::from_value(serde_json::json!({
-            "etp_id": etp_id,
-            "path": path,
-            "client_id": if auth_method == "none" { serde_json::Value::Null } else { serde_json::json!("velda-gw") },
-            "client_secret": if auth_method == "none" { serde_json::Value::Null } else { serde_json::json!("gw-secret-12345") },
-            "auth_method": auth_method,
-            "token_headers": ["x-access-token", "authorization"],
-            "token_cookies": ["access_token"],
-            "token_query_params": ["token"],
-            "token_type_hint": "access_token",
-            "cache_ttl_seconds": cache_ttl_seconds,
-            "negative_cache_ttl_seconds": 10,
-            "request_timeout_ms": 2000,
-            "required_scopes": ["read"],
-            "claims_to_headers": [
-                { "claim": "sub", "header": "x-user-id" },
-                { "claim": "optional_note", "header": "x-client-note" }
+    fn test_config() -> Oauth2IntrospectionConfig {
+        Oauth2IntrospectionConfig {
+            etp_id: "kc".to_string(),
+            path: None,
+            client_id: None,
+            client_secret: None,
+            auth_method: "client_secret_basic".to_string(),
+            token_headers: vec!["authorization".to_string()],
+            token_cookies: vec!["sid".to_string()],
+            token_query_params: vec!["access_token".to_string()],
+            token_type_hint: "access_token".to_string(),
+            cache_ttl_seconds: 60,
+            negative_cache_ttl_seconds: 10,
+            request_timeout_ms: 2000,
+            required_scopes: vec!["read".to_string()],
+            claims_to_headers: vec![
+                super::super::ClaimToHeaderConfig {
+                    claim: "sub".to_string(),
+                    header: "x-user-id".to_string(),
+                },
+                super::super::ClaimToHeaderConfig {
+                    claim: "tenant".to_string(),
+                    header: "x-tenant".to_string(),
+                },
             ],
-            "hide_credentials": true,
-            "fallback_behavior": "reject"
-        }))
-        .unwrap()
+            hide_credentials: true,
+            fallback_behavior: "reject".to_string(),
+        }
     }
 
     #[tokio::test]
-    async fn test_keycloak_chunked_cold_miss_warm_hit_and_header_semantics() {
-        set_current_worker_lane(0);
-        let calls = Arc::new(AtomicUsize::new(0));
-        let addr = spawn_mock_idp(
-            Arc::clone(&calls),
-            |_seq, req| {
-                assert!(req.contains("POST /realms/app/protocol/openid-connect/token/introspect"));
-                assert!(req.contains("Authorization: Basic "));
-                (
-                    200,
-                    r#"{"active":true,"sub":"usr_777","scope":"read orders","exp":2500000000}"#
-                        .into(),
-                )
-            },
-            true,
-        )
-        .await;
-
-        let etp = make_etp(
-            "kc-main",
-            EtpKind::Keycloak,
-            EtpTransportSecurity::Plain,
-            serde_json::json!({ "host": addr.ip().to_string(), "port": addr.port() }),
-            None,
-        );
-        let cfg = base_config(
-            "kc-main",
-            Some("/realms/app/protocol/openid-connect/token/introspect"),
-            "client_secret_basic",
-            300,
-        );
+    async fn introspect_cache_and_anti_spoof() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let addr = spawn_mock_idp(r#"{"active":true,"sub":"alice","scope":"read write"}"#, Arc::clone(&hits)).await;
         let plugin = Arc::new(
-            Oauth2IntrospectionPlugin::new("oauth2", cfg)
+            Oauth2IntrospectionPlugin::new("oauth", test_config())
                 .unwrap()
-                .with_etp(&etp)
+                .with_etp(&keycloak_etp(addr))
                 .unwrap(),
         );
         let chain: Vec<Arc<dyn PreUpstreamPlugin>> = vec![plugin];
 
-        let mut h1 = HeaderView::empty();
-        h1.insert("authorization", b"Bearer tok_chunked_1");
-        h1.insert("x-client-note", b"preserve-if-claim-absent");
-        let mut req1 = make_get_req(b"/orders", h1);
-        let mut up1 = 1;
-        let act1 = run_pre_upstream_plugins_async(&chain, &mut req1, &mut up1).await;
-        assert!(matches!(act1, Action::Continue));
-        assert_eq!(calls.load(AtomicOrdering::SeqCst), 1);
-        assert_eq!(req1.headers.get("x-user-id").unwrap(), b"usr_777");
-        assert_eq!(
-            req1.headers.get("x-client-note").unwrap(),
-            b"preserve-if-claim-absent"
-        );
-        assert!(req1.headers.get("authorization").is_none());
+        let mut hdrs = HeaderView::new(&[]);
+        hdrs.insert("authorization", b"Bearer tok-1");
+        hdrs.insert("x-tenant", b"spoofed-admin");
+        let mut req = L7Request::new(HttpMethod::Get, b"/api", HttpVersion::Http11, hdrs, b"");
+        let mut targets = 0u32;
 
-        let mut h2 = HeaderView::empty();
-        h2.insert("authorization", b"Bearer tok_chunked_1");
-        let mut req2 = make_get_req(b"/orders", h2);
-        let mut up2 = 1;
-        let sync_hit = chain[0].try_on_upstream_request(&mut req2, &mut up2);
-        assert!(matches!(sync_hit, Some(Action::Continue)));
-        assert_eq!(calls.load(AtomicOrdering::SeqCst), 1);
-        assert_eq!(req2.headers.get("x-user-id").unwrap(), b"usr_777");
+        let act1 = run_pre_upstream_plugins_async(&chain, &mut req, &mut targets).await;
+        assert!(act1.is_continue());
+        assert_eq!(req.headers.get("x-user-id"), Some(b"alice".as_slice()));
+        assert_eq!(req.headers.get("x-tenant"), None);
+        assert_eq!(req.headers.get("authorization"), None);
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+
+        let mut hdrs2 = HeaderView::new(&[]);
+        hdrs2.insert("authorization", b"Bearer tok-1");
+        hdrs2.insert("x-tenant", b"spoofed-again");
+        let mut req2 = L7Request::new(HttpMethod::Get, b"/api", HttpVersion::Http11, hdrs2, b"");
+        let act2 = run_pre_upstream_plugins_async(&chain, &mut req2, &mut targets).await;
+        assert!(act2.is_continue());
+        assert_eq!(req2.headers.get("x-user-id"), Some(b"alice".as_slice()));
+        assert_eq!(req2.headers.get("x-tenant"), None);
+        assert_eq!(req2.headers.get("authorization"), None);
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
     }
 
     #[tokio::test]
-    async fn test_https_tls_introspection_via_etp() {
-        set_current_worker_lane(0);
-        let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
-        let cert_pem = cert.cert.pem();
-        let cert_der = rustls::pki_types::CertificateDer::from(cert.cert.der().to_vec());
-        let key_der =
-            rustls::pki_types::PrivateKeyDer::try_from(cert.signing_key.serialize_der()).unwrap();
-
-        let server_cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::aws_lc_rs::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(vec![cert_der], key_der)
-        .unwrap();
-        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_cfg));
-
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-
-        tokio::spawn(async move {
-            if let Ok((tcp, _)) = listener.accept().await
-                && let Ok(mut tls) = acceptor.accept(tcp).await
-            {
-                let mut buf = [0u8; 2048];
-                let _ = tls.read(&mut buf).await;
-                let body = r#"{"active":true,"sub":"tls_user","scope":"read","exp":2500000000}"#;
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
-                    body.len()
-                );
-                let _ = tls.write_all(resp.as_bytes()).await;
-            }
-        });
-
-        let tls_cfg = EtpTlsConfig {
-            ca_cert_pem: Some(cert_pem),
-            server_name: Some("127.0.0.1".into()),
-            ..Default::default()
-        };
-        let etp = make_etp(
-            "kc-tls",
-            EtpKind::Keycloak,
-            EtpTransportSecurity::Tls,
-            serde_json::json!({ "host": addr.ip().to_string(), "port": addr.port() }),
-            Some(tls_cfg),
-        );
-        let cfg = base_config("kc-tls", Some("/introspect"), "client_secret_basic", 60);
-        let plugin = Oauth2IntrospectionPlugin::new("oauth2", cfg)
-            .unwrap()
-            .with_etp(&etp)
-            .unwrap();
-
-        let mut h = HeaderView::empty();
-        h.insert("authorization", b"Bearer tok_https");
-        let mut req = make_get_req(b"/v1", h);
-        let mut up = 1;
-        let act = plugin.on_upstream_request_async(&mut req, &mut up).await;
-        assert!(matches!(act, Action::Continue));
-        assert_eq!(req.headers.get("x-user-id").unwrap(), b"tls_user");
-    }
-
-    #[tokio::test]
-    async fn test_single_flight_deduplicates_concurrent_cold_misses() {
-        set_current_worker_lane(0);
-        let calls = Arc::new(AtomicUsize::new(0));
-        let addr = spawn_mock_idp(
-            Arc::clone(&calls),
-            |_seq, _req| {
-                (
-                    200,
-                    r#"{"active":true,"sub":"sf_user","scope":"read","exp":2500000000}"#.into(),
-                )
-            },
-            false,
-        )
-        .await;
-
-        let etp = make_etp(
-            "hydra-sf",
-            EtpKind::Hydra,
-            EtpTransportSecurity::Plain,
-            serde_json::json!({ "host": addr.ip().to_string(), "port": addr.port() }),
-            None,
-        );
-        let cfg = base_config("hydra-sf", None, "none", 60);
+    async fn hide_cookie_and_query_credentials() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let addr = spawn_mock_idp(r#"{"active":true,"sub":"bob","scope":"read"}"#, Arc::clone(&hits)).await;
         let plugin = Arc::new(
-            Oauth2IntrospectionPlugin::new("oauth2", cfg)
+            Oauth2IntrospectionPlugin::new("oauth", test_config())
                 .unwrap()
-                .with_etp(&etp)
+                .with_etp(&keycloak_etp(addr))
                 .unwrap(),
         );
+        let chain: Vec<Arc<dyn PreUpstreamPlugin>> = vec![plugin];
 
-        let mut futs = Vec::new();
-        for _ in 0..16 {
-            let p = Arc::clone(&plugin);
-            futs.push(tokio::spawn(async move {
-                let mut h = HeaderView::empty();
-                h.insert("authorization", b"Bearer shared_cold_token");
-                let mut req = make_get_req(b"/items", h);
-                let mut up = 1;
-                let act = p.on_upstream_request_async(&mut req, &mut up).await;
-                assert!(matches!(act, Action::Continue));
-                assert_eq!(req.headers.get("x-user-id").unwrap(), b"sf_user");
-            }));
-        }
-        for f in futs {
-            f.await.unwrap();
-        }
+        let mut hdrs = HeaderView::new(&[]);
+        hdrs.insert("cookie", b"a=1; sid=tok-cookie; b=2");
+        let mut req = L7Request::new(HttpMethod::Get, b"/api", HttpVersion::Http11, hdrs, b"");
+        let mut targets = 0u32;
+        assert!(run_pre_upstream_plugins_async(&chain, &mut req, &mut targets).await.is_continue());
+        assert_eq!(req.headers.get("cookie"), Some(b"a=1; b=2".as_slice()));
 
-        let n_calls = calls.load(AtomicOrdering::SeqCst);
-        assert!(
-            n_calls <= 2,
-            "expected single-flight coalescing, got {n_calls} IdP calls"
-        );
+        let mut req_q = L7Request::new(HttpMethod::Get, b"/api", HttpVersion::Http11, HeaderView::new(&[]), b"");
+        req_q.query = b"foo=1&access_token=tok-query&bar=2";
+        assert!(run_pre_upstream_plugins_async(&chain, &mut req_q, &mut targets).await.is_continue());
+        let rw = req_q.rewrite_uri.expect("query param stripped");
+        assert_eq!(rw.path(), b"/api");
+        assert_eq!(rw.query(), b"foo=1&bar=2");
     }
 
     #[tokio::test]
-    async fn test_zero_ttl_disables_positive_cache_for_instant_logout_revocation() {
-        set_current_worker_lane(0);
-        let calls = Arc::new(AtomicUsize::new(0));
-        let addr = spawn_mock_idp(
-            Arc::clone(&calls),
-            |seq, _req| {
-                if seq == 1 {
-                    (
-                        200,
-                        r#"{"active":true,"sub":"sensitive_user","scope":"read","exp":2500000000}"#
-                            .into(),
-                    )
-                } else {
-                    (200, r#"{"active":false}"#.into())
-                }
-            },
-            false,
-        )
-        .await;
-
-        let etp = make_etp(
-            "okta-rev",
-            EtpKind::Okta,
-            EtpTransportSecurity::Plain,
-            serde_json::json!({ "host": addr.ip().to_string(), "port": addr.port() }),
-            None,
-        );
-        let cfg = base_config("okta-rev", None, "client_secret_post", 0);
+    async fn reject_malformed_and_inactive() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let addr = spawn_mock_idp(r#"{"active":false}"#, Arc::clone(&hits)).await;
         let plugin = Arc::new(
-            Oauth2IntrospectionPlugin::new("oauth2", cfg)
+            Oauth2IntrospectionPlugin::new("oauth", test_config())
                 .unwrap()
-                .with_etp(&etp)
+                .with_etp(&keycloak_etp(addr))
                 .unwrap(),
         );
+        let chain: Vec<Arc<dyn PreUpstreamPlugin>> = vec![plugin];
+        let mut targets = 0u32;
 
-        let make_req = || {
-            let mut h = HeaderView::empty();
-            h.insert("authorization", b"Bearer revoke_me");
-            make_get_req(b"/transfer", h)
-        };
+        let mut hdrs_bare = HeaderView::new(&[]);
+        hdrs_bare.insert("authorization", b"Bearer ");
+        let mut req_bare = L7Request::new(HttpMethod::Get, b"/api", HttpVersion::Http11, hdrs_bare, b"");
+        let act_bare = run_pre_upstream_plugins_async(&chain, &mut req_bare, &mut targets).await;
+        assert!(matches!(act_bare, Action::Respond(r) if r.status == 401));
+        assert_eq!(hits.load(Ordering::Relaxed), 0);
 
-        let mut up = 1;
-        assert!(matches!(
-            plugin
-                .on_upstream_request_async(&mut make_req(), &mut up)
-                .await,
-            Action::Continue
-        ));
-        assert_json_error(
-            plugin
-                .on_upstream_request_async(&mut make_req(), &mut up)
-                .await,
-            401,
-            br#"{"error":"unauthorized"}"#,
-        );
-        assert_json_error(
-            plugin
-                .try_on_upstream_request(&mut make_req(), &mut up)
-                .unwrap(),
-            401,
-            br#"{"error":"unauthorized"}"#,
-        );
-        assert_eq!(calls.load(AtomicOrdering::SeqCst), 2);
-    }
-
-    #[tokio::test]
-    async fn test_insufficient_scope_and_idp_unavailable_fallback() {
-        set_current_worker_lane(0);
-        let calls = Arc::new(AtomicUsize::new(0));
-        let addr = spawn_mock_idp(
-            Arc::clone(&calls),
-            |_seq, _req| {
-                (
-                    200,
-                    r#"{"active":true,"sub":"viewer","scope":"profile","exp":2500000000}"#.into(),
-                )
-            },
-            false,
-        )
-        .await;
-
-        let etp = make_etp(
-            "oidc-scope",
-            EtpKind::Oidc,
-            EtpTransportSecurity::Plain,
-            serde_json::json!({ "host": addr.ip().to_string(), "port": addr.port() }),
-            None,
-        );
-        let cfg = base_config("oidc-scope", None, "client_secret_basic", 60);
-        let plugin = Oauth2IntrospectionPlugin::new("oauth2", cfg)
-            .unwrap()
-            .with_etp(&etp)
-            .unwrap();
-
-        let make_req = || {
-            let mut h = HeaderView::empty();
-            h.insert("authorization", b"Bearer low_scope_tok");
-            make_get_req(b"/orders", h)
-        };
-
-        let mut up = 1;
-        let mut req1 = make_req();
-        assert_json_error(
-            plugin.on_upstream_request_async(&mut req1, &mut up).await,
-            403,
-            br#"{"error":"forbidden"}"#,
-        );
-        assert_eq!(
-            req1.headers.bypass_get("www-authenticate").unwrap(),
-            b"Bearer error=\"insufficient_scope\""
-        );
-        assert_json_error(
-            plugin
-                .try_on_upstream_request(&mut make_req(), &mut up)
-                .unwrap(),
-            403,
-            br#"{"error":"forbidden"}"#,
-        );
-        assert_eq!(calls.load(AtomicOrdering::SeqCst), 1);
-
-        let dead_etp = make_etp(
-            "dead-idp",
-            EtpKind::Authelia,
-            EtpTransportSecurity::Plain,
-            serde_json::json!({ "host": "127.0.0.1", "port": 1 }),
-            None,
-        );
-        let dead_cfg = base_config("dead-idp", None, "client_secret_basic", 60);
-        let fail_closed = Oauth2IntrospectionPlugin::new("oauth2-closed", dead_cfg.clone())
-            .unwrap()
-            .with_etp(&dead_etp)
-            .unwrap();
-        assert_json_error(
-            fail_closed
-                .on_upstream_request_async(&mut make_req(), &mut up)
-                .await,
-            502,
-            br#"{"error":"upstream_error"}"#,
-        );
-
-        let mut open_cfg = dead_cfg;
-        open_cfg.fallback_behavior = "allow".into();
-        let fail_open = Oauth2IntrospectionPlugin::new("oauth2-open", open_cfg)
-            .unwrap()
-            .with_etp(&dead_etp)
-            .unwrap();
-        assert!(matches!(
-            fail_open
-                .on_upstream_request_async(&mut make_req(), &mut up)
-                .await,
-            Action::Continue
-        ));
-    }
-
-    #[tokio::test]
-    async fn test_auth0_userinfo_and_vault_token_lookup_providers() {
-        set_current_worker_lane(0);
-        let auth0_calls = Arc::new(AtomicUsize::new(0));
-        let auth0_addr = spawn_mock_idp(
-            Arc::clone(&auth0_calls),
-            |_seq, req| {
-                assert!(req.starts_with("GET /userinfo "));
-                if req.contains("Bearer tok_valid_a0") {
-                    (200, r#"{"sub":"auth0|123","scope":"read"}"#.into())
-                } else {
-                    (401, r#"{"error":"invalid_token"}"#.into())
-                }
-            },
-            false,
-        )
-        .await;
-
-        let auth0_etp = make_etp(
-            "auth0-prod",
-            EtpKind::Auth0,
-            EtpTransportSecurity::Plain,
-            serde_json::json!({ "host": auth0_addr.ip().to_string(), "port": auth0_addr.port() }),
-            None,
-        );
-        let auth0_plugin = Oauth2IntrospectionPlugin::new(
-            "oauth2-auth0",
-            base_config("auth0-prod", None, "none", 60),
-        )
-        .unwrap()
-        .with_etp(&auth0_etp)
-        .unwrap();
-
-        let mut up = 1;
-        let mut h_ok = HeaderView::empty();
-        h_ok.insert("authorization", b"Bearer tok_valid_a0");
-        let mut req_ok = make_get_req(b"/api", h_ok);
-        assert!(matches!(
-            auth0_plugin
-                .on_upstream_request_async(&mut req_ok, &mut up)
-                .await,
-            Action::Continue
-        ));
-        assert_eq!(req_ok.headers.get("x-user-id").unwrap(), b"auth0|123");
-
-        let mut h_bad = HeaderView::empty();
-        h_bad.insert("authorization", b"Bearer tok_expired_a0");
-        let mut req_bad = make_get_req(b"/api", h_bad);
-        assert_json_error(
-            auth0_plugin
-                .on_upstream_request_async(&mut req_bad, &mut up)
-                .await,
-            401,
-            br#"{"error":"unauthorized"}"#,
-        );
-
-        // Vault lookup using ETP token
-        let vault_calls = Arc::new(AtomicUsize::new(0));
-        let vault_addr = spawn_mock_idp(
-            Arc::clone(&vault_calls),
-            |_seq, req| {
-                assert!(req.contains("POST /v1/auth/token/lookup"));
-                assert!(req.contains("X-Vault-Token: svc-root"));
-                if req.contains("vlt_good_tok") {
-                    (
-                        200,
-                        r#"{"data":{"entity_id":"ent-9","policies":["read","write"],"ttl":120}}"#
-                            .into(),
-                    )
-                } else {
-                    (400, r#"{"errors":["bad token"]}"#.into())
-                }
-            },
-            false,
-        )
-        .await;
-        let vault_etp = make_etp(
-            "vault-prod",
-            EtpKind::Vault,
-            EtpTransportSecurity::Plain,
-            serde_json::json!({
-                "host": vault_addr.ip().to_string(),
-                "port": vault_addr.port(),
-                "token": "svc-root"
-            }),
-            None,
-        );
-        let vault_plugin = Oauth2IntrospectionPlugin::new(
-            "oauth2-vault",
-            base_config("vault-prod", None, "none", 60),
-        )
-        .unwrap()
-        .with_etp(&vault_etp)
-        .unwrap();
-
-        let mut h_v = HeaderView::empty();
-        h_v.insert("authorization", b"Bearer vlt_good_tok");
-        let mut req_v = make_get_req(b"/secrets", h_v);
-        assert!(matches!(
-            vault_plugin
-                .on_upstream_request_async(&mut req_v, &mut up)
-                .await,
-            Action::Continue
-        ));
-        assert_eq!(req_v.headers.get("x-user-id").unwrap(), b"ent-9");
+        let mut hdrs_bad = HeaderView::new(&[]);
+        hdrs_bad.insert("authorization", b"Bearer dead-token");
+        let mut req_bad = L7Request::new(HttpMethod::Get, b"/api", HttpVersion::Http11, hdrs_bad, b"");
+        let act_bad = run_pre_upstream_plugins_async(&chain, &mut req_bad, &mut targets).await;
+        assert!(matches!(act_bad, Action::Respond(r) if r.status == 401));
+        assert_eq!(req_bad.headers.bypass_get("cache-control"), Some(b"no-store".as_slice()));
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
     }
 }

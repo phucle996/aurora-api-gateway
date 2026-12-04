@@ -109,6 +109,118 @@ void ngx_http_gateway_collect_headers(ngx_pool_t *pool,
   }
 }
 
+static ngx_int_t ensure_fresh_last_part(ngx_pool_t *pool,
+                                        ngx_list_t *list,
+                                        ngx_list_part_t *after) {
+  ngx_list_part_t *fresh = ngx_palloc(pool, sizeof(ngx_list_part_t));
+  if (AURORA_UNLIKELY(fresh == NULL)) {
+    return NGX_ERROR;
+  }
+  fresh->elts = ngx_palloc(pool, list->nalloc * list->size);
+  if (AURORA_UNLIKELY(fresh->elts == NULL)) {
+    return NGX_ERROR;
+  }
+  fresh->nelts = 0;
+  fresh->next  = NULL;
+  after->next  = fresh;
+  list->last   = fresh;
+  return NGX_OK;
+}
+
+static void sync_request_shortcut_remove(ngx_http_request_t *r,
+                                         const u_char *name,
+                                         uint32_t name_len) {
+  if (name_len == sizeof("authorization") - 1
+      && ngx_strncasecmp((u_char *)name, (u_char *)"authorization", name_len) == 0) {
+    r->headers_in.authorization = NULL;
+  } else if (name_len == sizeof("cookie") - 1
+             && ngx_strncasecmp((u_char *)name, (u_char *)"cookie", name_len) == 0) {
+    r->headers_in.cookie = NULL;
+  }
+}
+
+/* QUIRK: ngx_http_proxy_create_request ignores header[i].hash == 0 on r->headers_in.headers,
+ * so request header removal must physically unlink slots from the ngx_list_t without moving
+ * surviving ngx_table_elt_t entries (preserving r->headers_in.* shortcut pointers). */
+static void remove_request_header_matches(ngx_http_request_t *r,
+                                          const u_char *name,
+                                          uint32_t name_len) {
+  ngx_list_t      *list = &r->headers_in.headers;
+  ngx_list_part_t *prev = NULL;
+  ngx_list_part_t *part = &list->part;
+  ngx_uint_t       i    = 0;
+
+  while (part != NULL) {
+    if (i >= part->nelts) {
+      prev = part;
+      part = part->next;
+      i    = 0;
+      continue;
+    }
+
+    ngx_table_elt_t *elts = part->elts;
+    if (elts[i].hash == 0 || elts[i].key.len != name_len
+        || ngx_strncasecmp(elts[i].key.data, (u_char *)name, name_len) != 0) {
+      i++;
+      continue;
+    }
+
+    elts[i].hash = 0;
+    if (part->nelts == 1) {
+      if (part->next != NULL) {
+        if (prev != NULL) {
+          prev->next = part->next;
+          part       = part->next;
+          i          = 0;
+        } else {
+          ngx_list_part_t *nxt = part->next;
+          *part                = *nxt;
+          if (list->last == nxt) {
+            list->last = part;
+          }
+          i = 0;
+        }
+      } else {
+        part->nelts = 0;
+        break;
+      }
+    } else if (i == part->nelts - 1) {
+      part->nelts--;
+      prev = part;
+      part = part->next;
+      i    = 0;
+    } else if (i == 0) {
+      part->elts = elts + 1;
+      part->nelts--;
+      if (list->last == part) {
+        if (AURORA_UNLIKELY(ensure_fresh_last_part(r->pool, list, part) != NGX_OK)) {
+          return;
+        }
+      }
+    } else {
+      ngx_list_part_t *tail = ngx_palloc(r->pool, sizeof(ngx_list_part_t));
+      if (AURORA_UNLIKELY(tail == NULL)) {
+        return;
+      }
+      tail->elts  = &elts[i + 1];
+      tail->nelts = part->nelts - i - 1;
+      tail->next  = part->next;
+      part->nelts = i;
+      part->next  = tail;
+      if (list->last == part) {
+        if (AURORA_UNLIKELY(ensure_fresh_last_part(r->pool, list, tail) != NGX_OK)) {
+          return;
+        }
+      }
+      prev = part;
+      part = tail;
+      i    = 0;
+    }
+  }
+
+  sync_request_shortcut_remove(r, name, name_len);
+}
+
 static void invalidate_header_matches(ngx_list_t *list, const u_char *name, uint32_t name_len) {
   ngx_list_part_t *part = &list->part;
   ngx_table_elt_t *elts = part->elts;
@@ -142,7 +254,7 @@ static ngx_table_elt_t *push_mutated_header(ngx_pool_t *pool,
     return NULL;
   }
   ngx_memzero(h, sizeof(*h));
-  h->hash        = 1;
+  h->hash        = ngx_hash_key(lc, m->name_len);
   h->key.len     = m->name_len;
   h->key.data    = (u_char *)m->name;
   h->value.len   = m->value_len;
@@ -151,8 +263,7 @@ static ngx_table_elt_t *push_mutated_header(ngx_pool_t *pool,
   return h;
 }
 
-void ngx_http_gateway_apply_header_mutations(ngx_pool_t *pool,
-                                             ngx_list_t *list,
+void ngx_http_gateway_apply_header_mutations(ngx_http_request_t *r,
                                              const AuroraHeader *hdrs,
                                              uint32_t count) {
   for (uint32_t k = 0; k < count; k++) {
@@ -165,13 +276,18 @@ void ngx_http_gateway_apply_header_mutations(ngx_pool_t *pool,
     }
 
     if (m->op == AURORA_HEADER_OP_REMOVE || m->op == AURORA_HEADER_OP_SET) {
-      invalidate_header_matches(list, m->name, m->name_len);
+      remove_request_header_matches(r, m->name, m->name_len);
     }
     if (m->op == AURORA_HEADER_OP_REMOVE) {
       continue;
     }
-    if (AURORA_UNLIKELY(push_mutated_header(pool, list, m) == NULL)) {
+    ngx_table_elt_t *h = push_mutated_header(r->pool, &r->headers_in.headers, m);
+    if (AURORA_UNLIKELY(h == NULL)) {
       return;
+    }
+    if (m->name_len == sizeof("cookie") - 1
+        && ngx_strncasecmp((u_char *)m->name, (u_char *)"cookie", m->name_len) == 0) {
+      r->headers_in.cookie = h;
     }
   }
 }

@@ -67,6 +67,8 @@ static ngx_inline void aurora_add_elapsed_ns(uint64_t *acc, uint64_t t0) {
 #define AURORA_CTX_BODY_WAIT_PENDING ((uint16_t)(1U << 6))
 #define AURORA_CTX_BODY_NEED_PREFIX  ((uint16_t)(1U << 7))
 #define AURORA_CTX_BODY_NEED_FULL    ((uint16_t)(1U << 8))
+#define AURORA_CTX_ASYNC_PENDING     ((uint16_t)(1U << 9))
+#define AURORA_CTX_ASYNC_READY       ((uint16_t)(1U << 10))
 
 #define AURORA_BODY_CAPTURE_SHA256   ((uint8_t)(1U << 0))
 #define AURORA_BODY_HAS_SHA256       ((uint8_t)(1U << 1))
@@ -108,6 +110,7 @@ typedef struct {
   uint16_t             state_flags;
   aurora_req_body_t   *req_body;
   aurora_egress_buf_t *egress_buf;
+  uint64_t             pending_id;
 } ngx_http_gateway_ctx_t;
 
 extern ngx_module_t                    ngx_http_gateway_module;
@@ -138,13 +141,16 @@ void ngx_http_gateway_collect_headers(ngx_pool_t *pool,
                                       uint32_t stack_cap,
                                       const AuroraHeader **out_ptr,
                                       uint32_t *out_count);
-void ngx_http_gateway_apply_header_mutations(ngx_pool_t *pool,
-                                             ngx_list_t *list,
+void ngx_http_gateway_apply_header_mutations(ngx_http_request_t *r,
                                              const AuroraHeader *hdrs,
                                              uint32_t count);
 void ngx_http_gateway_apply_response_header_mutations(ngx_http_request_t *r,
                                                       const AuroraHeader *hdrs,
                                                       uint32_t count);
+
+ngx_int_t ngx_http_gateway_async_init(ngx_cycle_t *cycle, int32_t efd);
+void      ngx_http_gateway_async_exit(void);
+void      ngx_http_gateway_async_cancel(uint64_t pending_id);
 
 ngx_int_t ngx_http_gateway_ingress_handler(ngx_http_request_t *r);
 ngx_int_t ngx_http_gateway_request_body_filter(ngx_http_request_t *r, ngx_chain_t *in);

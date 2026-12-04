@@ -180,6 +180,11 @@ static ngx_int_t ngx_http_gateway_init_process(ngx_cycle_t *cycle) {
     return NGX_ERROR;
   }
 
+  if (ngx_http_gateway_async_init(cycle, aurora_async_eventfd()) != NGX_OK) {
+    ngx_log_error(NGX_LOG_EMERG, cycle->log, 0, "aurora async eventfd init failed");
+    return NGX_ERROR;
+  }
+
 #if (NGX_HTTP_SSL) && defined(AURORA_NGX_FINGERPRINT) && defined(SSL_CLIENT_HELLO_SUCCESS)
   ngx_ssl_aurora_client_hello_hook = ngx_http_gateway_capture_client_hello;
 #endif
@@ -200,6 +205,7 @@ static void ngx_http_gateway_exit_process(ngx_cycle_t *cycle) {
   if (sync_timer.timer_set) {
     ngx_del_timer(&sync_timer);
   }
+  ngx_http_gateway_async_exit();
   aurora_process_exit();
 }
 

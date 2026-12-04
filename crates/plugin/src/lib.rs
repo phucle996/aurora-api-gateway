@@ -25,8 +25,8 @@ pub use bundle::{
     BUNDLE_SCHEMA_VERSION, BUNDLE_SHM_WIRE_MAGIC, CompiledBundlePayload, CompiledBundleSnapshot,
     CompiledGatewaySpace, CompiledRoutePlan, DEFAULT_MAX_COMPRESS_BODY_BYTES, EGRESS_FLAG_BODY,
     EGRESS_FLAG_HEAD, INGRESS_FLAG_BODY, INGRESS_FLAG_BODY_SHA256, MAX_INLINE_PLUGINS_PER_ROUTE,
-    RoutePlanConfig, compile_bundle, compile_bundle_from_shm, pack_compiled_bundle_shm,
-    pack_snapshot_to_shm,
+    RoutePlanConfig, SpaceIngressStep, compile_bundle, compile_bundle_from_shm,
+    pack_compiled_bundle_shm, pack_snapshot_to_shm,
 };
 pub use capability::{AccessLevel, Direction, PluginCapability, SupportedProtocols};
 pub use config::{OutboundTlsConfig, PluginConfig};
@@ -44,10 +44,11 @@ pub use hook::{
 };
 pub use ingress::rate_limit::{SharedRateLimitPool, init_global_rate_limit_pool};
 pub use ingress::{
-    IngressPlugin, PreRoutePlugin, PreUpstreamPlugin, TARGET_UNASSIGNED, TARGETS_CANCELLED,
-    run_ingress_ids, run_pre_route_plugins, run_pre_upstream_plugins,
-    run_pre_upstream_plugins_async, target_cancel_all, target_init, target_mirror, target_pair,
-    target_primary, target_set_mirror, target_set_primary,
+    AsyncHeaderOp, AsyncIngressJob, AsyncIngressOutcome, IngressEval, IngressPlugin,
+    PreRoutePlugin, PreUpstreamPlugin, TARGET_UNASSIGNED, TARGETS_CANCELLED, run_ingress_ids,
+    run_pre_route_plugins, run_pre_upstream_plugins, run_pre_upstream_plugins_async,
+    target_cancel_all, target_init, target_mirror, target_pair, target_primary, target_set_mirror,
+    target_set_primary,
 };
 pub use task::{
     Task, TaskHandle, create_task_handle, current_task_handle, select_lightest_handle, spawn_task,

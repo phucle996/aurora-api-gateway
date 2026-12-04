@@ -1,4 +1,5 @@
 pub mod abi;
+pub mod async_hub;
 pub mod egress;
 pub mod ingress;
 pub mod lifecycle;
@@ -6,6 +7,7 @@ pub mod log;
 mod marshal;
 
 pub use abi::*;
+pub use async_hub::{aurora_async_cancel, aurora_async_eventfd, aurora_async_poll_ready};
 pub use egress::aurora_phase_egress;
 pub use ingress::{
     aurora_ingress_body_policy, aurora_phase_ingress, aurora_sha256_finish, aurora_sha256_init,
