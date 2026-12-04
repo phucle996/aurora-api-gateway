@@ -21,3 +21,5 @@ Every field inside `thresholds`, non-null `escalation`, and each rule's `when` o
 | `thresholds` | `object` | yes | `delay_score`, `min_delay_ms`, `max_delay_ms` (`<= 10000`), `block_score` |
 | `escalation` | `object \| null` | yes | `window_secs` (`1..=3600`), `decay_secs`, `max_entries` (`256..=1048576`), `strike_block_threshold` (`1..=15`) |
 | `rules` | `BotRuleConfig[]` | yes | Custom rules; matching `id` overrides preset rule |
+
+- Benchmark report: [COMPARE.md](COMPARE.md)

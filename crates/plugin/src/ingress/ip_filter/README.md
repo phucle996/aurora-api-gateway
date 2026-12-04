@@ -21,3 +21,5 @@ Phase 1 ingress `PreRoutePlugin` enforcing IPv4/IPv6 CIDR allow/deny access cont
 | `deny_cidrs` | `string[]` | yes | Blocked CIDRs (`deny` mode) or exceptions (`allow` mode) |
 | `client_ip_source` | `"peer_ip" \| "x_forwarded_for" \| "x_real_ip"` | yes | Client IP extraction source |
 | `trusted_proxies` | `string[]` | no | Trusted proxy CIDRs authorized to supply forwarded client IP headers (default `[]`) |
+
+- Benchmark report: [COMPARE.md](COMPARE.md)

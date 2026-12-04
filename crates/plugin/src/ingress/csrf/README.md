@@ -17,3 +17,5 @@ Ingress Cross-Site Request Forgery (CSRF) defense plugin for state-changing HTTP
 | `allow_same_site` | `bool` | yes | Permit `Sec-Fetch-Site: same-site` |
 | `enforce_origin` | `bool` | yes | Require `Origin`/`Referer` when `Sec-Fetch-Site` is absent |
 | `double_submit` | `{ cookie_name, header_name }?` | yes | Optional double-submit cookie/header verification |
+
+- Benchmark report: [COMPARE.md](COMPARE.md)

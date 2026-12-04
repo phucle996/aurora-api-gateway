@@ -19,3 +19,5 @@ Ingress chaos-testing plugin that injects deterministic percentage-based latency
 | `scope.max_override_delay_ms` | `u64` | `5000` | `1..=60000` |
 | `delay` | `{ enabled, fixed_delay_ms, percentage }` | required | `fixed_delay_ms` in `1..=60000`, `percentage` in `0..=100` |
 | `abort` | `{ enabled, http_status, percentage }` | required | `http_status` in `400..=599`, `percentage` in `0..=100` |
+
+- Benchmark report: [COMPARE.md](COMPARE.md)

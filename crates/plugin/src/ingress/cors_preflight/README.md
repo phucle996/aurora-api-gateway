@@ -17,3 +17,5 @@ Ingress pre-route guard that terminates RFC 9110 / Fetch CORS preflight `OPTIONS
 | `allowed_headers` | `string[]` | yes | Header names or `["*"]` |
 | `allow_credentials` | `bool` | yes | Emits `Access-Control-Allow-Credentials: true` |
 | `max_age_secs` | `u64` | yes | `0..=86400` |
+
+- Benchmark report: [COMPARE.md](COMPARE.md)
