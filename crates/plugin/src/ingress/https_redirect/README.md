@@ -1,52 +1,18 @@
-# HTTPS Redirect (`https_redirect`)
+# `https_redirect`
 
-```text
-+-----------------------------------------------------------------------------------+
-|                        HTTPS REDIRECT IN PRE-ROUTE PHASE                          |
-+-----------------------------------------------------------------------------------+
-|                                                                                   |
-|  Inbound L7Request ──► [https_redirect] (ingress, before Router)                |
-|                             │                                                     |
-|         ┌───────────────────┴───────────────────┐                                 |
-|         ▼                                       ▼                                 |
-|  x-forwarded-proto == "https"            Plaintext HTTP                           |
-|  OR uri.scheme == "https"                  ├── Missing/Invalid Host -> 400        |
-|         │                                  └── Valid Host -> 301 / 308            |
-|         ▼                                      Location: https://<host>[:port]... |
-|   Action::Continue                                                                |
-+-----------------------------------------------------------------------------------+
-```
+Ingress pre-route guard that redirects plaintext HTTP requests to HTTPS.
 
-## 1. What This Plugin Does
+## Behavior
 
-`https_redirect` enforces HTTPS upgrades at the edge boundary before route matching or upstream forwarding. Plaintext HTTP requests receive an immediate `301 Moved Permanently` or `308 Permanent Redirect` pointing to `https://<host>[:port]<path_and_query>`.
+- Passes TLS requests (`req.state.is_tls`) with a single branch and zero header lookups.
+- Plaintext requests validate `Host`, `path`, and `query` strictly as RFC 3986 bytes, rejecting invalid/injected authorities with `400 Bad Request` (`Cache-Control: no-store`).
+- Formats `Location: https://<host>[:<port>]<path>[?<query>]` on an uninitialized stack buffer (zero heap allocation up to 2 KiB) and responds with `status_code`.
+- Does not trust `X-Forwarded-Proto` unless `trust_x_forwarded_proto: true` is explicitly enabled.
 
-## 2. Where It Sits in Aurora Edge
+## Configuration
 
-- **Execution Phase**: `ingress` (runs **before** route matching on HTTP listeners).
-- **Thread Placement**: Inline on Frontline Traffic Workers (`aurora-worker-{i}`).
-- **Supported Protocols**: HTTP/1.1, HTTP/2, HTTP/3 (`SupportedProtocols::ALL_HTTP`).
-- **Capability**: `PluginCapability::header_only(AccessLevel::Read)` (zero payload buffering; HTTPS requests stream zero-copy).
-
-## 3. Requirements & Prerequisites
-
-- `aurora-gateway` authoritatively populates `x-forwarded-proto` from the socket's actual TLS state (`meta.is_tls`) **before** `ingress` plugins execute, preventing client header spoofing on plaintext listeners.
-
-## 4. Quick Start Configuration
-
-```json
-{
-  "id": "https_redirect",
-  "config": {
-    "status_code": 308,
-    "https_port": 443
-  }
-}
-```
-
-## 5. Documentation Directory
-
-- [**RUNBOOK.md**](RUNBOOK.md): Configuration parameters, `301` vs `308` guidance, and incident triage.
-- [**ARCHITECTURE.md**](ARCHITECTURE.md): Cold-path split, `2048B` stack `Location` formatter, CRLF/IPv6 sanitization, and ASM audit.
-- [**BENCHMARK.md**](BENCHMARK.md): Verified release assembly profile and KVM `119K req/s` benchmark results.
-- [**TEST.md**](TEST.md): Verified unit tests and live KVM redirect checks.
+| Field | Type | Default | Notes |
+| --- | --- | --- | --- |
+| `status_code` | `u16` | `308` | `301`, `302`, `307`, or `308` |
+| `https_port` | `u16` | `443` | Omitted from `Location` when `443` |
+| `trust_x_forwarded_proto` | `bool` | `false` | Opt-in behind trusted TLS terminators |
